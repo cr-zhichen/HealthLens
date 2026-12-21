@@ -20,7 +20,9 @@
 			"/mcp*",
 			"/authorize*",
 			"/oauth/*",
-			"/.well-known/*"
+			"/.well-known/*",
+			"/hl_conn_*",
+			"/downloads/*"
 		]
 	},
 	"observability": {

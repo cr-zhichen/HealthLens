@@ -11,8 +11,14 @@
 		"dev": "pnpm run build && wrangler dev",
 		"deploy": "pnpm run build && wrangler deploy",
 		"cf-types": "wrangler types",
-		"typecheck": "tsc -p .",
-		"test": "node --test test/*.test.ts"
+		"typecheck": "tsc -p . && tsc -p web/tsconfig.json",
+		"test": "node --no-warnings --import ./test/cf-loader.mjs --test test/*.test.ts"
+	},
+	"dependencies": {
+		"@cloudflare/workers-oauth-provider": "1.2.4",
+		"@modelcontextprotocol/server": "^2.4.0",
+		"uqr": "^0.1.2",
+		"zod": "^4.6.7"
 	},
 	"devDependencies": {
 		"@types/node": "^24.0.0",

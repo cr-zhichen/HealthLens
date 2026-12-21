@@ -1,0 +1,164 @@
+import Foundation
+import HealthKit
+
+/// 持久化同步配置、各 HealthKit 类型增量 Anchor、离线重试队列、历史回填进度与同步日志。
+final class SyncStateStore {
+    private let defaults: UserDefaults
+    private let prefix: String
+
+    init(defaults: UserDefaults = .standard, prefix: String = "hl_state_") {
+        self.defaults = defaults
+        self.prefix = prefix
+    }
+
+    var onboardingCompleted: Bool {
+        get { defaults.bool(forKey: prefix + "onboarding_done") }
+        set { defaults.set(newValue, forKey: prefix + "onboarding_done") }
+    }
+
+    var deviceName: String {
+        get { defaults.string(forKey: prefix + "device_name") ?? "" }
+        set { defaults.set(newValue, forKey: prefix + "device_name") }
+    }
+
+    var enabledCategories: Set<HealthCategory> {
+        get {
+            guard let raw = defaults.stringArray(forKey: prefix + "enabled_cats") else {
+                return HealthCategory.defaultSet
+            }
+            return Set(raw.compactMap(HealthCategory.init(rawValue:)))
+        }
+        set {
+            defaults.set(newValue.map(\.rawValue), forKey: prefix + "enabled_cats")
+        }
+    }
+
+    var lastSyncDate: Date? {
+        get {
+            let ts = defaults.double(forKey: prefix + "last_sync_ts")
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }
+        set {
+            defaults.set(newValue?.timeIntervalSince1970 ?? 0, forKey: prefix + "last_sync_ts")
+        }
+    }
+
+    var todayUploadedCount: Int {
+        get {
+            let today = Self.todayYmd()
+            guard defaults.string(forKey: prefix + "today_count_date") == today else {
+                return 0
+            }
+            return defaults.integer(forKey: prefix + "today_count")
+        }
+        set {
+            defaults.set(Self.todayYmd(), forKey: prefix + "today_count_date")
+            defaults.set(newValue, forKey: prefix + "today_count")
+        }
+    }
+
+    private static func todayYmd() -> String {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = .current
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: Date())
+    }
+
+    var backfillCompletedMonths: Int {
+        get { defaults.integer(forKey: prefix + "backfill_months") }
+        set { defaults.set(min(12, max(0, newValue)), forKey: prefix + "backfill_months") }
+    }
+
+    var backfillProgress: Int {
+        Int((Double(backfillCompletedMonths) / 12.0 * 100.0).rounded())
+    }
+
+    var backfillDone: Bool {
+        backfillCompletedMonths >= 12
+    }
+
+    var categoryLastSync: [String: Date] {
+        get {
+            guard let data = defaults.data(forKey: prefix + "cat_sync_map"),
+                  let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
+                return [:]
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: prefix + "cat_sync_map")
+            }
+        }
+    }
+
+    var syncLogs: [SyncLogEntry] {
+        get {
+            guard let data = defaults.data(forKey: prefix + "sync_logs"),
+                  let decoded = try? JSONDecoder().decode([SyncLogEntry].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            let trimmed = Array(newValue.prefix(30))
+            if let data = try? JSONEncoder().encode(trimmed) {
+                defaults.set(data, forKey: prefix + "sync_logs")
+            }
+        }
+    }
+
+    func appendLog(_ entry: SyncLogEntry) {
+        var logs = syncLogs
+        logs.insert(entry, at: 0)
+        syncLogs = logs
+    }
+
+    func loadAnchor(for key: String) -> HKQueryAnchor? {
+        guard let data = defaults.data(forKey: prefix + "anchor_" + key) else { return nil }
+        return try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: data)
+    }
+
+    func saveAnchor(_ anchor: HKQueryAnchor, for key: String) {
+        if let data = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) {
+            defaults.set(data, forKey: prefix + "anchor_" + key)
+        }
+    }
+
+    func clearAnchors() {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix + "anchor_") {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    func loadPendingBatches() -> [SyncUploadBatch] {
+        guard let data = defaults.data(forKey: prefix + "retry_queue"),
+              let decoded = try? JSONDecoder().decode([SyncUploadBatch].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    func enqueuePendingBatch(_ batch: SyncUploadBatch) {
+        var queue = loadPendingBatches()
+        guard !queue.contains(where: { $0.batchId == batch.batchId }) else { return }
+        queue.append(batch)
+        // 最多缓存 20 个失败批次，避免占用过多本地空间
+        if queue.count > 20 { queue.removeFirst(queue.count - 20) }
+        savePendingBatches(queue)
+    }
+
+    func savePendingBatches(_ batches: [SyncUploadBatch]) {
+        if let data = try? JSONEncoder().encode(batches) {
+            defaults.set(data, forKey: prefix + "retry_queue")
+        }
+    }
+
+    func resetAll() {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # HealthLens
 
-HealthLens 是一个自托管、面向 AI 的个人健康数据中心。它通过原生 iOS 应用同步 Apple Health 健康数据，并在用户自己的 Cloudflare 账号中提供健康数据看板与远程 MCP 服务，让不同的 AI Agent 在授权范围内查询、分析健康状态，并在数据过期时主动请求手机刷新。项目由服务端（`packages/server`）和 iOS 客户端（`ios`）组成，适合希望完全掌控个人健康数据并与 AI 持续协作的用户。
+HealthLens 是一个自托管、面向 AI 的个人健康数据中心。它通过原生 iOS 应用同步 Apple Health 健康数据，并在用户自己的 Cloudflare 账号中提供健康数据看板与远程 MCP 服务，让不同的 AI 应用在授权范围内查询、分析健康状态，并在数据过期时主动请求手机刷新。项目由服务端（`packages/server`）和 iOS 客户端（`ios`）组成，适合希望完全掌控个人健康数据并与 AI 持续协作的用户。
 
 ## 服务端部署
 
@@ -16,6 +16,18 @@ HealthLens 是一个自托管、面向 AI 的个人健康数据中心。它通�
 2. 在 Cloudflare 控制台新建 Worker 并连接该仓库。
 3. 将 **Root directory** 设为 `packages/server`，**Build command** 设为 `pnpm run build`，**Deploy command** 设为 `npx wrangler deploy`，生产分支设为 `main`。
 4. 在 Worker 的环境变量中配置下表所需的密钥。
+
+## 快速开始
+
+1. 访问服务端 `/admin`，使用 `ADMIN_KEY` 登录管理台并创建个人用户账号。
+2. 使用创建的账号登录首页并完成首次密码修改。
+3. 在「设备与同步」中点击「添加设备」，打开 HealthLens iOS 客户端扫描二维码完成配对，随后选择需要同步的健康分类并授权 Apple 健康读取权限。
+
+## 接入 AI 应用
+
+在控制台「AI 应用」页面复制远程 MCP 地址（`https://<你的域名>/mcp`），在支持标准远程 MCP 与 OAuth 的客户端（如 Claude、ChatGPT、Gemini、Claude Code、Cursor）中添加连接，并在授权页勾选允许读取的健康分类与同步权限。
+
+不支持 OAuth 的客户端可在「AI 应用」页面展开「生成带密钥的专属地址」获取一次性专属连接器地址。
 
 ## 配置项
 

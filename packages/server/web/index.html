@@ -1,119 +1,15 @@
 <!doctype html>
 <html lang="zh-CN">
 	<head>
-		<meta charset="UTF-8" />
-		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-		<title>HealthLens</title>
-		<style>
-			:root {
-				color-scheme: light dark;
-				--bg: #f6f7f9;
-				--card: #ffffff;
-				--border: rgba(15, 23, 42, 0.08);
-				--text: #111827;
-				--muted: #5b6474;
-				--accent: #0f766e;
-				--accent-soft: rgba(15, 118, 110, 0.1);
-			}
-
-			@media (prefers-color-scheme: dark) {
-				:root {
-					--bg: #0c0f12;
-					--card: #151a20;
-					--border: rgba(255, 255, 255, 0.1);
-					--text: #f3f4f6;
-					--muted: #9ca3af;
-					--accent: #2dd4bf;
-					--accent-soft: rgba(45, 212, 191, 0.14);
-				}
-			}
-
-			* {
-				box-sizing: border-box;
-			}
-
-			body {
-				margin: 0;
-				min-height: 100vh;
-				display: grid;
-				place-items: center;
-				padding: 24px;
-				background: var(--bg);
-				color: var(--text);
-				font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif;
-				-webkit-font-smoothing: antialiased;
-			}
-
-			main {
-				width: 100%;
-				max-width: 460px;
-				padding: 32px;
-				border-radius: 20px;
-				background: var(--card);
-				border: 1px solid var(--border);
-			}
-
-			.badge {
-				display: inline-flex;
-				align-items: center;
-				gap: 8px;
-				padding: 5px 12px;
-				border-radius: 999px;
-				background: var(--accent-soft);
-				color: var(--accent);
-				font-size: 13px;
-				font-weight: 500;
-			}
-
-			.dot {
-				width: 8px;
-				height: 8px;
-				border-radius: 50%;
-				background: currentColor;
-			}
-
-			h1 {
-				margin: 18px 0 8px;
-				font-size: 28px;
-				letter-spacing: -0.02em;
-			}
-
-			p {
-				margin: 0;
-				line-height: 1.6;
-				color: var(--muted);
-				font-size: 15px;
-			}
-
-			.meta {
-				margin-top: 24px;
-				padding-top: 18px;
-				border-top: 1px solid var(--border);
-				display: flex;
-				justify-content: space-between;
-				font-size: 13px;
-				color: var(--muted);
-			}
-
-			a {
-				color: var(--accent);
-				text-decoration: none;
-			}
-
-			a:hover {
-				text-decoration: underline;
-			}
-		</style>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>HealthLens — 个人健康数据中心</title>
+		<link rel="stylesheet" href="/src/styles.css" />
 	</head>
 	<body>
-		<main>
-			<span class="badge"><span class="dot"></span>服务运行中</span>
-			<h1>HealthLens</h1>
-			<p>自托管、面向 AI 的个人健康数据中心。</p>
-			<div class="meta">
-				<span>版本 0.1.0</span>
-				<a href="/api/health">查看运行状态</a>
-			</div>
-		</main>
+		<div id="app"></div>
+		<div id="modal-root" class="modal-bg" hidden></div>
+		<div id="toast-root" class="toast-wrap"></div>
+		<script type="module" src="/src/main.ts"></script>
 	</body>
 </html>

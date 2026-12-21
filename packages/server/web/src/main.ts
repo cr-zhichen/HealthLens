@@ -1,0 +1,1598 @@
+import { mountAdminApp } from "./admin.ts";
+import { apiFetch, type CategoryMeta, type UserInfo } from "./api.ts";
+import {
+	buildLineChart,
+	escapeHtml,
+	formatBytes,
+	formatClock,
+	formatDateTimeShort,
+	formatDurationSec,
+	formatPace,
+	formatShortHm,
+} from "./charts.ts";
+
+type WebTab = "overview" | "trends" | "devices" | "agents" | "data";
+
+const TREND_METRICS = [
+	{ key: "hrv_sdnn", name: "心率变异性 HRV", color: "var(--recovery)" },
+	{ key: "sleep_duration", name: "睡眠时长", color: "var(--sleep-deep)" },
+	{ key: "resting_heart_rate", name: "静息心率", color: "var(--heart)" },
+	{ key: "steps", name: "每日步数", color: "var(--text)" },
+	{ key: "body_mass", name: "体重", color: "var(--sleep-rem)" },
+] as const;
+
+const MCP_GUIDES: Record<string, string> = {
+	claude:
+		"在 Claude 网页版或桌面端打开「设置 → 连接器 → 添加自定义连接器」，粘贴下方地址并按页面提示完成授权。",
+	chatgpt:
+		"在 ChatGPT 中打开「应用与连接器 → 新建连接器」，填入下方地址，身份验证选择 OAuth。",
+	gemini:
+		"在支持远程 MCP 的 Gemini 客户端中添加下方地址并完成 OAuth 登录授权。",
+	code: "在 Claude Code、Codex 或 Cursor 的 MCP 配置中添加远程地址（type: http），首次连接会自动拉起授权页。",
+};
+
+const SYNC_STATUS_LABEL: Record<string, { text: string; cls: string }> = {
+	completed: { text: "已完成", cls: "ok" },
+	silent_sent: { text: "已发静默唤醒", cls: "" },
+	notified_user: { text: "已发解锁通知", cls: "warn" },
+	skipped_dnd: { text: "免打扰跳过", cls: "warn" },
+	skipped_cooldown: { text: "冷却跳过", cls: "warn" },
+	no_push_channel: { text: "等待客户端拉取", cls: "" },
+	failed: { text: "发送失败", cls: "danger" },
+};
+
+const appRoot = document.getElementById("app") as HTMLElement;
+const modalRoot = document.getElementById("modal-root") as HTMLElement;
+const toastRoot = document.getElementById("toast-root") as HTMLElement;
+
+let theme: "light" | "dark" =
+	(localStorage.getItem("hl_theme") as "light" | "dark" | null) ??
+	(window.matchMedia("(prefers-color-scheme: dark)").matches
+		? "dark"
+		: "light");
+
+function applyTheme() {
+	document.documentElement.setAttribute("data-theme", theme);
+}
+function toggleTheme() {
+	theme = theme === "dark" ? "light" : "dark";
+	localStorage.setItem("hl_theme", theme);
+	applyTheme();
+	const btn = document.getElementById("theme-toggle-btn");
+	if (btn) btn.textContent = theme === "dark" ? "切换浅色" : "切换深色";
+}
+function themeButtonHtml() {
+	return `<button class="btn small" id="theme-toggle-btn" type="button">${theme === "dark" ? "切换浅色" : "切换深色"}</button>`;
+}
+function bindThemeToggle() {
+	document
+		.getElementById("theme-toggle-btn")
+		?.addEventListener("click", toggleTheme);
+}
+
+function toast(msg: string) {
+	const el = document.createElement("div");
+	el.className = "toast";
+	el.textContent = msg;
+	toastRoot.appendChild(el);
+	window.setTimeout(() => {
+		el.style.opacity = "0";
+		el.style.transition = "opacity .2s";
+		window.setTimeout(() => el.remove(), 220);
+	}, 2600);
+}
+
+let pairPollTimer: number | undefined;
+function closeModal() {
+	modalRoot.hidden = true;
+	modalRoot.innerHTML = "";
+	if (pairPollTimer) {
+		window.clearInterval(pairPollTimer);
+		pairPollTimer = undefined;
+	}
+}
+function openModal(html: string) {
+	modalRoot.innerHTML = `<div class="modal-card">${html}</div>`;
+	modalRoot.hidden = false;
+}
+modalRoot.addEventListener("click", (e) => {
+	if (e.target === modalRoot) closeModal();
+});
+
+function openConfirmModal(
+	title: string,
+	desc: string,
+	confirmLabel: string,
+	onConfirm: () => Promise<void>,
+) {
+	openModal(`
+		<h3 style="margin:0 0 8px;font-size:17px">${escapeHtml(title)}</h3>
+		<p style="margin:0;font-size:13.5px;color:var(--muted);line-height:1.55">${escapeHtml(desc)}</p>
+		<div class="modal-actions">
+			<button class="btn" id="confirm-cancel">取消</button>
+			<button class="btn danger-solid" id="confirm-ok">${escapeHtml(confirmLabel)}</button>
+		</div>
+	`);
+	document
+		.getElementById("confirm-cancel")
+		?.addEventListener("click", closeModal);
+	document.getElementById("confirm-ok")?.addEventListener("click", async () => {
+		closeModal();
+		try {
+			await onConfirm();
+		} catch (err) {
+			toast(err instanceof Error ? err.message : "操作失败");
+		}
+	});
+}
+
+function copyText(text: string, msg: string) {
+	if (navigator.clipboard?.writeText) {
+		void navigator.clipboard.writeText(text).then(() => toast(msg));
+	} else {
+		toast(msg);
+	}
+}
+
+const brandSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>`;
+
+// 主应用状态
+let categories: CategoryMeta[] = [];
+let currentUser: UserInfo | null = null;
+let currentTab: WebTab = "overview";
+let trendMetric = "hrv_sdnn";
+let trendRange = "30d";
+let mcpPlatform = "claude";
+let syncBannerNote = "";
+
+interface BaselineRange {
+	low: number;
+	high: number;
+}
+
+interface MetricReading {
+	value: number;
+	date?: string;
+}
+
+interface WorkoutItem {
+	id: string;
+	activityLabel: string;
+	startAt: number;
+	durationMin: number;
+	totalDistanceM?: number | null;
+	activeEnergyKcal?: number | null;
+	avgHr?: number | null;
+	maxHr?: number | null;
+	avgPaceSecPerKm?: number | null;
+	hrZones?: number[];
+}
+
+interface SleepOverview {
+	asleepSec: number;
+	deepSec: number;
+	remSec: number;
+	coreSec: number;
+	awakeSec: number;
+	efficiency: number;
+	startAt: number;
+	endAt: number;
+	deltaVs30dMin: number | null;
+	avgHr?: number | null;
+	minHr?: number | null;
+	avgHrv?: number | null;
+	wristTempDelta?: number | null;
+}
+
+interface OverviewPayload {
+	freshness?: {
+		hasDevice?: boolean;
+		primaryDeviceName?: string;
+		lastSyncText?: string;
+	};
+	sleep?: SleepOverview | null;
+	heart?: {
+		hrvBaseline30d?: BaselineRange | null;
+		latestHrv?: MetricReading | null;
+		latestRestingHr?: MetricReading | null;
+		latestSpo2?: MetricReading | null;
+		hrvSeries7d?: Array<{ date: string; value: number | null }>;
+	};
+	activity?: {
+		steps?: number;
+		distanceMeters?: number;
+		activeEnergyKcal?: number;
+		exerciseMinutes?: number;
+		standMinutes?: number;
+		series7d?: Array<{ date: string; steps: number }>;
+	};
+	bodyAndVitals?: {
+		weightKg?: MetricReading | null;
+		weightDelta30dKg?: number | null;
+		bodyFatPct?: MetricReading | null;
+		bmi?: MetricReading | null;
+		bloodPressure?: {
+			systolic: number;
+			diastolic: number;
+			date: string;
+		} | null;
+		vo2Max?: MetricReading | null;
+	};
+	workouts?: {
+		weekCount: number;
+		weekMinutes: number;
+		items: WorkoutItem[];
+	};
+}
+
+interface SleepNightItem {
+	date: string;
+	deepMin: number;
+	remMin: number;
+	coreMin: number;
+	awakeMin: number;
+	asleepMin: number;
+}
+
+interface TrendsPayload {
+	series?: {
+		unit?: string;
+		points?: Array<{ date: string; value: number | null }>;
+		stats?: { mean?: number | null; min?: number | null; max?: number | null };
+		baseline30d?: BaselineRange | null;
+		deltaPct?: number | null;
+	};
+	recentSleepNights?: SleepNightItem[];
+	workouts?: WorkoutItem[];
+}
+
+interface DeviceItem {
+	id: string;
+	name: string;
+	pushCapable: boolean;
+	systemVersion?: string | null;
+	enabledCategories?: string[];
+	lastSyncText: string;
+}
+
+interface SyncRequestItem {
+	createdAt: number;
+	initiator: string;
+	deliveryMode: string;
+	status: string;
+}
+
+interface DevicesPayload {
+	devices?: DeviceItem[];
+	recentSyncRequests?: SyncRequestItem[];
+	notificationSettings: {
+		timezone: string;
+		dndEnabled: boolean;
+		dndStart: string;
+		dndEnd: string;
+		notifyCooldownMin: number;
+	};
+}
+
+interface AgentItem {
+	id: string;
+	displayName: string;
+	sourceDomain?: string;
+	canRequestSync: boolean;
+	canNotifyUser: boolean;
+	allowedCategories?: string[];
+	lastUsedText: string;
+}
+
+interface AgentsPayload {
+	mcpUrl: string;
+	agents?: AgentItem[];
+}
+
+interface DataStatsPayload {
+	archivedDays: number;
+	compressedBytes: number;
+}
+
+// 缓存当前 Tab 的服务端数据
+let overviewData: OverviewPayload | null = null;
+let trendsData: TrendsPayload | null = null;
+let devicesData: DevicesPayload | null = null;
+let agentsData: AgentsPayload | null = null;
+let dataStats: DataStatsPayload | null = null;
+
+function safeNextFromQuery(): string | null {
+	const next = new URLSearchParams(window.location.search).get("next");
+	if (!next?.startsWith("/") || next.startsWith("//") || next.startsWith("/\\"))
+		return null;
+	try {
+		const resolved = new URL(next, window.location.origin);
+		if (resolved.origin !== window.location.origin) return null;
+		return resolved.pathname + resolved.search + resolved.hash;
+	} catch {
+		return null;
+	}
+}
+
+async function boot() {
+	applyTheme();
+	if (window.location.pathname.startsWith("/admin")) {
+		mountAdminApp(appRoot, {
+			toast,
+			openModal,
+			closeModal,
+			openConfirmModal,
+			copyText,
+			themeButtonHtml,
+			bindThemeToggle,
+		});
+		return;
+	}
+
+	const [meta, me] = await Promise.all([
+		apiFetch<{ categories: CategoryMeta[] }>("/api/meta"),
+		apiFetch<{ authenticated: boolean; user: UserInfo | null }>("/api/auth/me"),
+	]);
+	categories = meta.categories;
+	currentUser = me.user;
+
+	if (
+		!currentUser ||
+		currentUser.mustChangePassword ||
+		window.location.pathname === "/login"
+	) {
+		renderLoginPage();
+		return;
+	}
+
+	await loadAndRenderTab();
+}
+
+function renderLoginPage(errorMsg = "") {
+	const forcePasswordMode = Boolean(currentUser?.mustChangePassword);
+	appRoot.innerHTML = forcePasswordMode
+		? `
+		<div class="auth-wrap">
+			<div class="card" style="padding:26px">
+				<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
+					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>HealthLens</span></div>
+					${themeButtonHtml()}
+				</div>
+				<h1 style="margin:0 0 4px;font-size:20px">设置新密码</h1>
+				<p style="margin:0 0 18px;font-size:13px;color:var(--muted)">首次登录请先修改管理员分配的初始密码。</p>
+				${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
+				<form id="pw-form">
+					<div style="margin-bottom:12px">
+						<label class="label" for="pw-cur">当前密码</label>
+						<input id="pw-cur" class="input" type="password" required />
+					</div>
+					<div style="margin-bottom:12px">
+						<label class="label" for="pw-new">新密码</label>
+						<input id="pw-new" class="input" type="password" placeholder="至少 10 位" required />
+					</div>
+					<div style="margin-bottom:18px">
+						<label class="label" for="pw-confirm">确认新密码</label>
+						<input id="pw-confirm" class="input" type="password" required />
+					</div>
+					<button class="btn primary wide" type="submit">保存并进入控制台</button>
+				</form>
+			</div>
+		</div>
+	`
+		: `
+		<div class="auth-wrap">
+			<div class="card" style="padding:26px">
+				<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
+					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>HealthLens</span></div>
+					${themeButtonHtml()}
+				</div>
+				<h1 style="margin:0 0 4px;font-size:20px">登录</h1>
+				<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">登录你的 HealthLens 个人健康数据中心。</p>
+				${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
+				<form id="login-form">
+					<div style="margin-bottom:14px">
+						<label class="label" for="login-id">用户名或邮箱</label>
+						<input id="login-id" class="input" autocomplete="username" required />
+					</div>
+					<div style="margin-bottom:20px">
+						<label class="label" for="login-pw">密码</label>
+						<input id="login-pw" class="input" type="password" autocomplete="current-password" required />
+					</div>
+					<button class="btn primary wide" type="submit">登录</button>
+				</form>
+				<div style="margin-top:16px;text-align:center;font-size:12.5px;color:var(--muted)">
+					忘记密码请联系管理员重置 · <a href="/admin" style="color:var(--muted)">管理后台</a>
+				</div>
+			</div>
+		</div>
+	`;
+
+	bindThemeToggle();
+
+	document
+		.getElementById("login-form")
+		?.addEventListener("submit", async (e) => {
+			e.preventDefault();
+			const identifier = (
+				document.getElementById("login-id") as HTMLInputElement
+			).value.trim();
+			const password = (document.getElementById("login-pw") as HTMLInputElement)
+				.value;
+			try {
+				const res = await apiFetch<{ user: UserInfo }>("/api/auth/login", {
+					method: "POST",
+					body: JSON.stringify({ identifier, password }),
+				});
+				currentUser = res.user;
+				if (currentUser.mustChangePassword) {
+					renderLoginPage();
+					return;
+				}
+				const next = safeNextFromQuery();
+				if (next) {
+					window.location.href = next;
+					return;
+				}
+				window.history.replaceState({}, "", "/");
+				await loadAndRenderTab();
+			} catch (err) {
+				renderLoginPage(err instanceof Error ? err.message : "登录失败");
+			}
+		});
+
+	document.getElementById("pw-form")?.addEventListener("submit", async (e) => {
+		e.preventDefault();
+		const currentPassword = (
+			document.getElementById("pw-cur") as HTMLInputElement
+		).value;
+		const newPassword = (document.getElementById("pw-new") as HTMLInputElement)
+			.value;
+		const confirm = (document.getElementById("pw-confirm") as HTMLInputElement)
+			.value;
+		if (newPassword !== confirm) {
+			renderLoginPage("两次输入的新密码不一致");
+			return;
+		}
+		try {
+			const res = await apiFetch<{ user: UserInfo }>("/api/auth/password", {
+				method: "POST",
+				body: JSON.stringify({ currentPassword, newPassword }),
+			});
+			currentUser = res.user;
+			toast("已保存新密码");
+			const next = safeNextFromQuery();
+			if (next) {
+				window.location.href = next;
+				return;
+			}
+			window.history.replaceState({}, "", "/");
+			await loadAndRenderTab();
+		} catch (err) {
+			renderLoginPage(err instanceof Error ? err.message : "修改密码失败");
+		}
+	});
+}
+
+async function loadAndRenderTab() {
+	try {
+		if (currentTab === "overview") {
+			overviewData = await apiFetch("/api/dashboard/overview");
+		} else if (currentTab === "trends") {
+			trendsData = await apiFetch(
+				`/api/dashboard/trends?metric=${encodeURIComponent(trendMetric)}&range=${encodeURIComponent(trendRange)}`,
+			);
+		} else if (currentTab === "devices") {
+			devicesData = await apiFetch("/api/devices");
+		} else if (currentTab === "agents") {
+			agentsData = await apiFetch("/api/agents");
+		} else if (currentTab === "data") {
+			dataStats = await apiFetch("/api/data/stats");
+		}
+	} catch (err) {
+		toast(err instanceof Error ? err.message : "加载数据失败");
+	}
+	renderShell();
+}
+
+function renderShell() {
+	const tabs: Array<[WebTab, string]> = [
+		["overview", "概览"],
+		["trends", "趋势与记录"],
+		["devices", "设备与同步"],
+		["agents", "AI 应用"],
+		["data", "数据管理"],
+	];
+	appRoot.innerHTML = `
+		<div class="web-shell">
+			<header class="web-header">
+				<div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
+					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>HealthLens</span></div>
+					<nav class="web-nav" aria-label="用户控制台导航">
+						${tabs
+							.map(
+								([id, label]) =>
+									`<button data-tab="${id}" class="${currentTab === id ? "active" : ""}">${label}</button>`,
+							)
+							.join("")}
+					</nav>
+				</div>
+				<div style="display:flex;align-items:center;gap:12px;font-size:13px;color:var(--muted)">
+					${themeButtonHtml()}
+					<span>${escapeHtml(currentUser?.username ?? "")}</span>
+					<button class="link-btn" id="btn-logout">退出登录</button>
+				</div>
+			</header>
+			<main id="tab-body"></main>
+		</div>
+	`;
+
+	bindThemeToggle();
+	for (const btn of appRoot.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
+		btn.addEventListener("click", async () => {
+			currentTab = btn.dataset.tab as WebTab;
+			syncBannerNote = "";
+			await loadAndRenderTab();
+		});
+	}
+	document.getElementById("btn-logout")?.addEventListener("click", async () => {
+		await apiFetch("/api/auth/logout", { method: "POST" });
+		currentUser = null;
+		renderLoginPage();
+	});
+
+	const body = document.getElementById("tab-body") as HTMLElement;
+	if (currentTab === "overview") renderOverviewTab(body);
+	else if (currentTab === "trends") renderTrendsTab(body);
+	else if (currentTab === "devices") renderDevicesTab(body);
+	else if (currentTab === "agents") renderAgentsTab(body);
+	else renderDataTab(body);
+}
+
+function renderOverviewTab(el: HTMLElement) {
+	const d = overviewData;
+	if (!d) {
+		el.innerHTML = '<div class="empty-box">正在加载健康概览…</div>';
+		return;
+	}
+	const freshness = d.freshness ?? {};
+	const sleep = d.sleep;
+	const heart = d.heart ?? {};
+	const activity = d.activity ?? {};
+	const bodyVitals = d.bodyAndVitals ?? {};
+	const workouts = d.workouts ?? { weekCount: 0, weekMinutes: 0, items: [] };
+
+	const stripText = syncBannerNote
+		? syncBannerNote
+		: freshness.hasDevice
+			? `${freshness.primaryDeviceName} · 上次同步：${freshness.lastSyncText}`
+			: "尚未配对 iPhone 设备，请前往「设备与同步」扫码添加。";
+
+	const hrvSeries: Array<{ date: string; value: number | null }> =
+		heart.hrvSeries7d ?? [];
+	const hrvVals = hrvSeries
+		.map((p) => p.value)
+		.filter((v): v is number => v !== null);
+	const hrvLabels = hrvSeries
+		.filter((p) => p.value !== null)
+		.map((p) => p.date.slice(5));
+
+	const steps7: Array<{ date: string; steps: number }> =
+		activity.series7d ?? [];
+	const maxSteps = Math.max(8000, ...steps7.map((s) => s.steps));
+
+	let sleepStageHtml = '<div class="empty-box">暂无睡眠记录</div>';
+	if (sleep) {
+		const total = Math.max(
+			1,
+			sleep.deepSec + sleep.remSec + sleep.coreSec + sleep.awakeSec,
+		);
+		const pct = (n: number) => Math.round((n / total) * 100);
+		const deltaStr =
+			sleep.deltaVs30dMin !== null
+				? `较近 30 天均值 ${sleep.deltaVs30dMin >= 0 ? "+" : ""}${sleep.deltaVs30dMin} 分钟 · `
+				: "";
+		sleepStageHtml = `
+			<div class="metric-big num">${formatDurationSec(sleep.asleepSec)}</div>
+			<div class="metric-delta good num">${deltaStr}${formatClock(sleep.startAt)} 入睡 → ${formatClock(sleep.endAt)} 醒来</div>
+			<div class="sleep-bar">
+				<div style="width:${pct(sleep.deepSec)}%;background:var(--sleep-deep)"></div>
+				<div style="width:${pct(sleep.remSec)}%;background:var(--sleep-rem)"></div>
+				<div style="width:${pct(sleep.coreSec)}%;background:var(--sleep-core)"></div>
+				<div style="width:${pct(sleep.awakeSec)}%;background:var(--sleep-awake)"></div>
+			</div>
+			<div class="legend num">
+				<span><i class="swatch" style="background:var(--sleep-deep)"></i>深睡 ${formatShortHm(sleep.deepSec)}</span>
+				<span><i class="swatch" style="background:var(--sleep-rem)"></i>REM ${formatShortHm(sleep.remSec)}</span>
+				<span><i class="swatch" style="background:var(--sleep-core)"></i>核心 ${formatShortHm(sleep.coreSec)}</span>
+				<span><i class="swatch" style="background:var(--sleep-awake)"></i>清醒 ${formatShortHm(sleep.awakeSec)}</span>
+			</div>
+			<div class="stat-mini-grid num">
+				<div class="stat-mini"><div class="k">夜间平均 / 最低心率</div><div class="v">${sleep.avgHr ?? "—"} / ${sleep.minHr ?? "—"} bpm</div></div>
+				<div class="stat-mini"><div class="k">夜间 HRV / 手腕温差</div><div class="v">${sleep.avgHrv ?? "—"} ms · ${sleep.wristTempDelta !== null && sleep.wristTempDelta !== undefined ? `${sleep.wristTempDelta >= 0 ? "+" : ""}${sleep.wristTempDelta}°C` : "—"}</div></div>
+			</div>
+		`;
+	}
+
+	el.innerHTML = `
+		<div class="sync-strip">
+			<div style="display:flex;align-items:center;gap:10px;font-size:13px">
+				<span class="dot ${freshness.hasDevice ? "on" : ""}"></span>
+				<span>${escapeHtml(stripText)}</span>
+			</div>
+			<div style="display:flex;gap:8px;flex-wrap:wrap">
+				${
+					freshness.hasDevice
+						? `<button class="btn small" id="btn-sync-now">请求手机同步</button>`
+						: `<button class="btn small primary" id="btn-go-devices">添加设备</button>`
+				}
+			</div>
+		</div>
+
+		<div class="grid-2">
+			<div class="card">
+				<div class="card-head">
+					<span class="card-title">昨晚睡眠与恢复</span>
+					${sleep ? `<span class="badge ok">效率 ${sleep.efficiency}%</span>` : '<span class="badge">等待同步</span>'}
+				</div>
+				${sleepStageHtml}
+			</div>
+
+			<div class="card">
+				<div class="card-head">
+					<span class="card-title">心脏与自主神经</span>
+					${
+						heart.hrvBaseline30d
+							? `<span class="badge">近 30 天基线 ${heart.hrvBaseline30d.low}–${heart.hrvBaseline30d.high} ms</span>`
+							: '<span class="badge">基线积累中</span>'
+					}
+				</div>
+				<div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap">
+					<div class="metric-big num">${heart.latestHrv?.value !== undefined && heart.latestHrv?.value !== null ? Math.round(heart.latestHrv.value) : "—"} <span style="font-size:14px;font-weight:500;color:var(--muted)">ms HRV</span></div>
+					<div class="metric-delta good num">静息心率 ${heart.latestRestingHr?.value ? Math.round(heart.latestRestingHr.value) : "—"} bpm · 血氧 ${heart.latestSpo2?.value ? Math.round(heart.latestSpo2.value) : "—"}%</div>
+				</div>
+				<div style="margin-top:8px">
+					${buildLineChart(hrvVals, hrvLabels, heart.hrvBaseline30d?.low ?? null, heart.hrvBaseline30d?.high ?? null, "var(--recovery)", 142)}
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-head">
+					<span class="card-title">今日活动</span>
+					<span class="badge num">步行 ${activity.distanceMeters ? (activity.distanceMeters / 1000).toFixed(1) : "0.0"} 公里</span>
+				</div>
+				<div class="metric-big num">${Number(activity.steps ?? 0).toLocaleString()} <span style="font-size:14px;font-weight:500;color:var(--muted)">步</span></div>
+				<div class="metric-delta num">活动消耗 ${activity.activeEnergyKcal ? Math.round(activity.activeEnergyKcal) : 0} 千卡 · 锻炼 ${activity.exerciseMinutes ? Math.round(activity.exerciseMinutes) : 0} 分钟 · 站立 ${activity.standMinutes ? Math.round(activity.standMinutes) : 0} 分钟</div>
+				<div style="display:grid;grid-template-columns:repeat(7,1fr);align-items:end;gap:8px;height:86px;margin-top:16px">
+					${steps7
+						.map(
+							(s, i) => `
+						<div style="display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end">
+							<div style="width:100%;max-width:28px;height:${Math.max(4, Math.round((s.steps / maxSteps) * 66))}px;border-radius:4px;background:${i === steps7.length - 1 ? "var(--accent)" : "var(--border-strong)"}" title="${s.date}: ${s.steps} 步"></div>
+							<span style="font-size:10.5px;color:var(--muted)">${s.date.slice(8)}</span>
+						</div>`,
+						)
+						.join("")}
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-head">
+					<span class="card-title">身体测量与关键体征</span>
+					<button class="link-btn" style="font-size:12px" id="btn-view-trends">查看趋势 ▸</button>
+				</div>
+				<div class="stat-mini-grid num" style="margin-top:4px">
+					<div class="stat-mini">
+						<div class="k">体重</div>
+						<div class="v">${bodyVitals.weightKg?.value ?? "—"} kg</div>
+						<div style="font-size:11px;color:var(--muted)">${bodyVitals.weightDelta30dKg !== null && bodyVitals.weightDelta30dKg !== undefined ? `30 天 ${bodyVitals.weightDelta30dKg >= 0 ? "+" : ""}${bodyVitals.weightDelta30dKg} kg` : "暂无变化"}</div>
+					</div>
+					<div class="stat-mini">
+						<div class="k">体脂率</div>
+						<div class="v">${bodyVitals.bodyFatPct?.value ?? "—"}%</div>
+						<div style="font-size:11px;color:var(--muted)">BMI ${bodyVitals.bmi?.value ?? "—"}</div>
+					</div>
+					<div class="stat-mini">
+						<div class="k">最近血压</div>
+						<div class="v">${bodyVitals.bloodPressure ? `${Math.round(bodyVitals.bloodPressure.systolic)} / ${Math.round(bodyVitals.bloodPressure.diastolic)}` : "—"}</div>
+						<div style="font-size:11px;color:var(--muted)">${bodyVitals.bloodPressure ? `mmHg · ${bodyVitals.bloodPressure.date}` : "暂无记录"}</div>
+					</div>
+					<div class="stat-mini">
+						<div class="k">最大摄氧量</div>
+						<div class="v">${bodyVitals.vo2Max?.value ?? "—"}</div>
+						<div style="font-size:11px;color:var(--muted)">mL/kg/min</div>
+					</div>
+				</div>
+			</div>
+
+			<div class="card span-2">
+				<div class="card-head">
+					<span class="card-title">近期运动记录</span>
+					<span style="font-size:12px;color:var(--muted)">近 7 天累计 ${workouts.weekCount} 次 · ${workouts.weekMinutes} 分钟</span>
+				</div>
+				${renderWorkoutsTable(workouts.items ?? [])}
+			</div>
+		</div>
+	`;
+
+	document
+		.getElementById("btn-sync-now")
+		?.addEventListener("click", async () => {
+			await triggerWebSync();
+		});
+	document
+		.getElementById("btn-go-devices")
+		?.addEventListener("click", async () => {
+			currentTab = "devices";
+			await loadAndRenderTab();
+		});
+	document
+		.getElementById("btn-view-trends")
+		?.addEventListener("click", async () => {
+			currentTab = "trends";
+			await loadAndRenderTab();
+		});
+	bindWorkoutRows(el, workouts.items ?? []);
+}
+
+function renderWorkoutsTable(items: WorkoutItem[], compact = false) {
+	if (items.length === 0) {
+		return '<div class="empty-box" style="padding:24px">暂无运动记录</div>';
+	}
+	return `
+		<table class="clean">
+			<thead><tr>
+				<th>时间</th><th>类型</th><th>时长</th>
+				${compact ? "" : "<th>距离</th><th>活动消耗</th>"}
+				<th>平均心率</th>
+			</tr></thead>
+			<tbody class="num">
+				${items
+					.map(
+						(w) => `
+					<tr class="clickable" data-workout-id="${escapeHtml(w.id)}">
+						<td>${formatDateTimeShort(w.startAt)}</td>
+						<td style="font-weight:500">${escapeHtml(w.activityLabel)}</td>
+						<td>${w.durationMin} 分钟</td>
+						${compact ? "" : `<td>${w.totalDistanceM ? `${(w.totalDistanceM / 1000).toFixed(2)} 公里` : "—"}</td><td>${w.activeEnergyKcal ? `${w.activeEnergyKcal} 千卡` : "—"}</td>`}
+						<td>${w.avgHr ? `${w.avgHr} bpm` : "—"}</td>
+					</tr>`,
+					)
+					.join("")}
+			</tbody>
+		</table>
+	`;
+}
+
+function bindWorkoutRows(container: HTMLElement, items: WorkoutItem[]) {
+	const map = new Map(items.map((w) => [w.id, w]));
+	for (const row of container.querySelectorAll<HTMLTableRowElement>(
+		"[data-workout-id]",
+	)) {
+		row.addEventListener("click", () => {
+			const w = map.get(row.dataset.workoutId ?? "");
+			if (!w) return;
+			const zoneColors = [
+				"#94a3b8",
+				"#3b82f6",
+				"#10b981",
+				"#f59e0b",
+				"#e11d48",
+			];
+			const zoneNames = [
+				"区间 1 热身",
+				"区间 2 燃脂",
+				"区间 3 有氧",
+				"区间 4 乳酸阈",
+				"区间 5 极限",
+			];
+			const zones: number[] = Array.isArray(w.hrZones)
+				? w.hrZones
+				: [0, 0, 0, 0, 0];
+			openModal(`
+				<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+					<div>
+						<h3 style="margin:0;font-size:18px">${escapeHtml(w.activityLabel)}</h3>
+						<div style="font-size:12.5px;color:var(--muted);margin-top:2px">${formatDateTimeShort(w.startAt)}</div>
+					</div>
+					<span class="badge">${w.durationMin} 分钟</span>
+				</div>
+				<div class="grid-3 num" style="margin-top:14px">
+					<div class="stat-mini"><div class="k">活动消耗</div><div class="v">${w.activeEnergyKcal ?? "—"} 千卡</div></div>
+					<div class="stat-mini"><div class="k">平均 / 最高心率</div><div class="v">${w.avgHr ?? "—"} / ${w.maxHr ?? "—"}</div></div>
+					<div class="stat-mini"><div class="k">距离 / 配速</div><div class="v" style="font-size:14px">${w.totalDistanceM ? `${(w.totalDistanceM / 1000).toFixed(2)} km` : "—"} · ${formatPace(w.avgPaceSecPerKm ?? null)}</div></div>
+				</div>
+				<div style="margin-top:16px">
+					<div class="label">心率区间分布</div>
+					${zones
+						.map(
+							(pct, i) => `
+						<div style="display:grid;grid-template-columns:92px 1fr 38px;align-items:center;gap:10px;margin-top:7px;font-size:12.5px" class="num">
+							<span style="color:var(--muted)">${zoneNames[i]}</span>
+							<div style="height:8px;border-radius:999px;background:var(--surface-2);overflow:hidden"><div style="width:${pct}%;height:100%;background:${zoneColors[i]}"></div></div>
+							<span style="text-align:right">${pct}%</span>
+						</div>`,
+						)
+						.join("")}
+				</div>
+				<div class="modal-actions"><button class="btn primary" id="close-workout-modal">关闭详情</button></div>
+			`);
+			document
+				.getElementById("close-workout-modal")
+				?.addEventListener("click", closeModal);
+		});
+	}
+}
+
+function renderTrendsTab(el: HTMLElement) {
+	const d = trendsData;
+	const meta =
+		TREND_METRICS.find((m) => m.key === trendMetric) ?? TREND_METRICS[0];
+	const series = d?.series;
+	const points: Array<{ date: string; value: number | null }> =
+		series?.points ?? [];
+	const vals = points
+		.map((p) => p.value)
+		.filter((v): v is number => v !== null);
+	const labels = points
+		.filter((p) => p.value !== null)
+		.map((p) => p.date.slice(5));
+	const stats = series?.stats ?? {};
+	const baseline = series?.baseline30d;
+	const unit = series?.unit ?? "";
+	const unitHtml = escapeHtml(unit);
+	const nights: SleepNightItem[] = d?.recentSleepNights ?? [];
+	const workouts: WorkoutItem[] = d?.workouts ?? [];
+
+	el.innerHTML = `
+		<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:18px">
+			<div style="display:flex;gap:6px;flex-wrap:wrap">
+				${TREND_METRICS.map(
+					(m) =>
+						`<button class="pill ${trendMetric === m.key ? "active" : ""}" data-metric="${m.key}">${m.name}</button>`,
+				).join("")}
+			</div>
+			<div class="seg">
+				${[
+					["7d", "7 天"],
+					["30d", "30 天"],
+					["90d", "90 天"],
+					["1y", "1 年"],
+				]
+					.map(
+						([k, lb]) =>
+							`<button class="${trendRange === k ? "active" : ""}" data-range="${k}">${lb}</button>`,
+					)
+					.join("")}
+			</div>
+		</div>
+
+		<div class="card" style="margin-top:14px">
+			<div class="card-head">
+				<div class="card-title">${meta.name}</div>
+				<span class="badge">阴影区为个人近 30 天基线范围</span>
+			</div>
+			${buildLineChart(vals, labels, baseline?.low ?? null, baseline?.high ?? null, meta.color, 200)}
+			<div class="grid-4 num">
+				<div class="stat-mini"><div class="k">区间均值</div><div class="v">${stats.mean ?? "—"} ${unitHtml}</div></div>
+				<div class="stat-mini"><div class="k">最低 – 最高</div><div class="v">${stats.min ?? "—"} – ${stats.max ?? "—"}</div></div>
+				<div class="stat-mini"><div class="k">较上一周期</div><div class="v">${series?.deltaPct !== null && series?.deltaPct !== undefined ? `${series.deltaPct >= 0 ? "+" : ""}${series.deltaPct}%` : "—"}</div></div>
+				<div class="stat-mini"><div class="k">个人基线</div><div class="v">${baseline ? `${baseline.low}–${baseline.high} ${unitHtml}` : "积累中"}</div></div>
+			</div>
+		</div>
+
+		<div class="grid-2">
+			<div class="card">
+				<div class="card-head"><span class="card-title">近 7 晚睡眠阶段</span><span style="font-size:12px;color:var(--muted)">总睡眠时长</span></div>
+				${
+					nights.length
+						? nights
+								.map((n) => {
+									const total = Math.max(
+										1,
+										n.deepMin + n.remMin + n.coreMin + n.awakeMin,
+									);
+									const p = (v: number) => Math.round((v / total) * 100);
+									return `
+						<div style="display:grid;grid-template-columns:52px 1fr 56px;align-items:center;gap:10px;margin-top:9px;font-size:12.5px" class="num">
+							<span style="color:var(--muted)">${n.date.slice(5)}</span>
+							<div style="height:10px;border-radius:999px;overflow:hidden;display:flex;gap:1.5px">
+								<div style="width:${p(n.deepMin)}%;background:var(--sleep-deep)"></div>
+								<div style="width:${p(n.remMin)}%;background:var(--sleep-rem)"></div>
+								<div style="width:${p(n.coreMin)}%;background:var(--sleep-core)"></div>
+								<div style="width:${p(n.awakeMin)}%;background:var(--sleep-awake)"></div>
+							</div>
+							<span style="text-align:right;font-weight:500">${formatShortHm(n.asleepMin * 60)}</span>
+						</div>`;
+								})
+								.join("")
+						: '<div class="empty-box" style="padding:24px">暂无睡眠记录</div>'
+				}
+			</div>
+
+			<div class="card">
+				<div class="card-head"><span class="card-title">运动详情</span><span style="font-size:12px;color:var(--muted)">点击任意一行查看心率区间</span></div>
+				${renderWorkoutsTable(workouts, true)}
+			</div>
+		</div>
+	`;
+
+	for (const btn of el.querySelectorAll<HTMLButtonElement>("[data-metric]")) {
+		btn.addEventListener("click", async () => {
+			trendMetric = btn.dataset.metric ?? "hrv_sdnn";
+			await loadAndRenderTab();
+		});
+	}
+	for (const btn of el.querySelectorAll<HTMLButtonElement>("[data-range]")) {
+		btn.addEventListener("click", async () => {
+			trendRange = btn.dataset.range ?? "30d";
+			await loadAndRenderTab();
+		});
+	}
+	bindWorkoutRows(el, workouts);
+}
+
+function renderDevicesTab(el: HTMLElement) {
+	const d = devicesData ?? {
+		devices: [],
+		recentSyncRequests: [],
+		notificationSettings: {
+			timezone: "Asia/Shanghai",
+			dndEnabled: true,
+			dndStart: "23:00",
+			dndEnd: "08:00",
+			notifyCooldownMin: 60,
+		},
+	};
+	const devices: DeviceItem[] = d.devices ?? [];
+	const reqs: SyncRequestItem[] = d.recentSyncRequests ?? [];
+	const ns = d.notificationSettings;
+
+	el.innerHTML = `
+		<div style="display:flex;justify-content:space-between;align-items:flex-end;margin:20px 0 12px;gap:12px;flex-wrap:wrap">
+			<div>
+				<h2 style="margin:0;font-size:16px">已配对设备</h2>
+				<div style="font-size:13px;color:var(--muted)">每台设备使用独立凭证，移除后立即停止上传。</div>
+			</div>
+			<button class="btn primary" id="btn-add-device">添加设备</button>
+		</div>
+
+		<div class="list-card">
+			${
+				devices.length
+					? devices
+							.map(
+								(dev) => `
+				<div class="list-row" style="flex-wrap:wrap">
+					<div style="display:flex;align-items:center;gap:12px">
+						<span class="dot on"></span>
+						<div>
+							<div style="font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+								<span>${escapeHtml(dev.name)}</span>
+								${dev.pushCapable ? '<span class="badge ok">远程唤醒已就绪</span>' : '<span class="badge">本地主动同步</span>'}
+							</div>
+							<div style="font-size:12px;color:var(--muted);margin-top:2px">
+								${dev.systemVersion ? `iOS ${escapeHtml(dev.systemVersion)} · ` : ""}已开启 ${(dev.enabledCategories ?? []).length} / ${categories.length} 类健康指标 · 上次同步：${escapeHtml(dev.lastSyncText)}
+							</div>
+						</div>
+					</div>
+					<div style="display:flex;gap:8px">
+						<button class="btn small" data-req-sync="${escapeHtml(dev.id)}">请求手机同步</button>
+						<button class="btn small danger" data-remove-device="${escapeHtml(dev.id)}" data-device-name="${escapeHtml(dev.name)}">移除设备</button>
+					</div>
+				</div>`,
+							)
+							.join("")
+					: '<div class="empty-box">还没有已配对设备，点击右上角「添加设备」扫码连接 iPhone。</div>'
+			}
+		</div>
+
+		<div class="grid-2" style="margin-top:18px">
+			<div class="card">
+				<div class="card-head"><span class="card-title">通知与免打扰设置</span></div>
+				<form id="dnd-form" style="display:grid;gap:12px">
+					<div style="display:flex;justify-content:space-between;align-items:center">
+						<span style="font-size:13px;font-weight:500">开启免打扰时段</span>
+						<label class="switch"><input id="dnd-enabled" type="checkbox" ${ns.dndEnabled ? "checked" : ""} /></label>
+					</div>
+					<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+						<div><label class="label" for="dnd-start">开始时间</label><input id="dnd-start" class="input num" type="time" value="${escapeHtml(ns.dndStart)}" ${ns.dndEnabled ? "" : "disabled"} /></div>
+						<div><label class="label" for="dnd-end">结束时间</label><input id="dnd-end" class="input num" type="time" value="${escapeHtml(ns.dndEnd)}" ${ns.dndEnabled ? "" : "disabled"} /></div>
+					</div>
+					<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+						<div>
+							<label class="label" for="dnd-tz">所在时区</label>
+							<select id="dnd-tz" class="select">
+								${[
+									"Asia/Shanghai",
+									"Asia/Tokyo",
+									"America/Los_Angeles",
+									"America/New_York",
+									"Europe/London",
+									"UTC",
+								]
+									.map(
+										(tz) =>
+											`<option value="${tz}" ${ns.timezone === tz ? "selected" : ""}>${tz}</option>`,
+									)
+									.join("")}
+							</select>
+						</div>
+						<div>
+							<label class="label" for="dnd-cool">同应用通知冷却</label>
+							<select id="dnd-cool" class="select">
+								${[30, 60, 120]
+									.map(
+										(m) =>
+											`<option value="${m}" ${ns.notifyCooldownMin === m ? "selected" : ""}>${m} 分钟内最多 1 次</option>`,
+									)
+									.join("")}
+							</select>
+						</div>
+					</div>
+					<div><button class="btn primary" type="submit">保存设置</button></div>
+				</form>
+			</div>
+
+			<div class="card">
+				<div class="card-head"><span class="card-title">最近同步请求</span></div>
+				${
+					reqs.length
+						? `<table class="clean">
+						<thead><tr><th>时间</th><th>发起方</th><th>方式</th><th>结果</th></tr></thead>
+						<tbody class="num">
+							${reqs
+								.map((r) => {
+									const st = SYNC_STATUS_LABEL[r.status] ?? {
+										text: r.status,
+										cls: "",
+									};
+									const mode =
+										r.deliveryMode === "alert"
+											? "解锁通知"
+											: r.deliveryMode === "silent"
+												? "静默唤醒"
+												: "客户端拉取";
+									return `<tr>
+										<td>${formatClock(r.createdAt)}</td>
+										<td>${escapeHtml(r.initiator)}</td>
+										<td>${mode}</td>
+										<td><span class="badge ${st.cls}">${escapeHtml(st.text)}</span></td>
+									</tr>`;
+								})
+								.join("")}
+						</tbody>
+					</table>`
+						: '<div class="empty-box" style="padding:24px">暂无同步请求记录</div>'
+				}
+			</div>
+		</div>
+	`;
+
+	document
+		.getElementById("btn-add-device")
+		?.addEventListener("click", () => void openPairingModal());
+
+	for (const btn of el.querySelectorAll<HTMLButtonElement>("[data-req-sync]")) {
+		btn.addEventListener("click", async () => {
+			await triggerWebSync(btn.dataset.reqSync || undefined);
+		});
+	}
+
+	for (const btn of el.querySelectorAll<HTMLButtonElement>(
+		"[data-remove-device]",
+	)) {
+		btn.addEventListener("click", () => {
+			const id = btn.dataset.removeDevice ?? "";
+			const name = btn.dataset.deviceName ?? "";
+			openConfirmModal(
+				"移除设备",
+				`移除后，${name} 将立即停止上传健康数据；服务器上已同步的历史数据会保留。`,
+				"移除设备",
+				async () => {
+					await apiFetch(`/api/devices/${encodeURIComponent(id)}`, {
+						method: "DELETE",
+					});
+					toast(`已移除设备 ${name}`);
+					await loadAndRenderTab();
+				},
+			);
+		});
+	}
+
+	const dndToggle = document.getElementById("dnd-enabled") as HTMLInputElement;
+	dndToggle?.addEventListener("change", () => {
+		const start = document.getElementById("dnd-start") as HTMLInputElement;
+		const end = document.getElementById("dnd-end") as HTMLInputElement;
+		start.disabled = !dndToggle.checked;
+		end.disabled = !dndToggle.checked;
+	});
+
+	document.getElementById("dnd-form")?.addEventListener("submit", async (e) => {
+		e.preventDefault();
+		try {
+			await apiFetch("/api/settings/notifications", {
+				method: "PATCH",
+				body: JSON.stringify({
+					dndEnabled: (
+						document.getElementById("dnd-enabled") as HTMLInputElement
+					).checked,
+					dndStart: (document.getElementById("dnd-start") as HTMLInputElement)
+						.value,
+					dndEnd: (document.getElementById("dnd-end") as HTMLInputElement)
+						.value,
+					timezone: (document.getElementById("dnd-tz") as HTMLSelectElement)
+						.value,
+					notifyCooldownMin: Number(
+						(document.getElementById("dnd-cool") as HTMLSelectElement).value,
+					),
+				}),
+			});
+			toast("已保存通知与免打扰设置");
+		} catch (err) {
+			toast(err instanceof Error ? err.message : "保存设置失败");
+		}
+	});
+}
+
+async function openPairingModal() {
+	try {
+		const pair = await apiFetch<{
+			pairingId: string;
+			code: string;
+			pairUri: string;
+			qrSvg: string;
+			expiresAt: number;
+		}>("/api/devices/pairings", { method: "POST" });
+
+		openModal(`
+			<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+				<h3 style="margin:0;font-size:17px">添加设备</h3>
+				<span class="badge warn num" id="pair-countdown">10 分钟内有效</span>
+			</div>
+			<p style="margin:0 0 16px;font-size:13px;color:var(--muted)">打开 iPhone 上的 HealthLens 扫描下方二维码，或手动输入配对码。</p>
+			<div style="display:flex;flex-direction:column;align-items:center;gap:12px;padding:16px;border-radius:var(--radius);background:var(--surface-2);border:1px solid var(--border)">
+				<div class="qr-frame" style="padding:10px;background:#fff;border-radius:10px;border:1px solid #e4e4e7">${pair.qrSvg}</div>
+				<div id="pair-code-text" class="mono" style="font-size:20px;font-weight:700;letter-spacing:.16em" data-pair-uri="${escapeHtml(pair.pairUri)}">${escapeHtml(pair.code)}</div>
+				<div style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted)" id="pair-status-row">
+					<span class="dot pulse"></span><span>正在等待手机扫码配对…</span>
+				</div>
+			</div>
+			<div class="modal-actions">
+				<button class="btn" id="btn-copy-pair">复制配对码</button>
+				<button class="btn primary" id="btn-close-pair">关闭窗口</button>
+			</div>
+		`);
+
+		document.getElementById("btn-copy-pair")?.addEventListener("click", () => {
+			copyText(pair.code, "已复制配对码");
+		});
+		document
+			.getElementById("btn-close-pair")
+			?.addEventListener("click", closeModal);
+
+		pairPollTimer = window.setInterval(async () => {
+			const remainSec = Math.max(
+				0,
+				Math.floor((pair.expiresAt - Date.now()) / 1000),
+			);
+			const cd = document.getElementById("pair-countdown");
+			if (cd) {
+				const mm = String(Math.floor(remainSec / 60)).padStart(2, "0");
+				const ss = String(remainSec % 60).padStart(2, "0");
+				cd.textContent = remainSec > 0 ? `有效期 ${mm}:${ss}` : "已过期";
+			}
+			try {
+				const st = await apiFetch<{
+					paired: boolean;
+					deviceName?: string;
+					expired: boolean;
+				}>(`/api/devices/pairings/${encodeURIComponent(pair.pairingId)}`);
+				if (st.paired) {
+					closeModal();
+					toast(`设备 ${st.deviceName ?? "iPhone"} 配对成功`);
+					await loadAndRenderTab();
+				} else if (st.expired) {
+					if (pairPollTimer) window.clearInterval(pairPollTimer);
+				}
+			} catch {
+				// ignore transient poll errors
+			}
+		}, 2000);
+	} catch (err) {
+		toast(err instanceof Error ? err.message : "生成配对码失败");
+	}
+}
+
+async function triggerWebSync(deviceId?: string) {
+	try {
+		const res = await apiFetch<{
+			alreadyFresh: boolean;
+			syncRequest?: { note: string };
+		}>("/api/sync/request", {
+			method: "POST",
+			body: JSON.stringify(deviceId ? { deviceId } : {}),
+		});
+		syncBannerNote = res.syncRequest?.note ?? "已发送同步请求";
+		toast(syncBannerNote);
+		await loadAndRenderTab();
+	} catch (err) {
+		toast(err instanceof Error ? err.message : "发起同步失败");
+	}
+}
+
+function renderAgentsTab(el: HTMLElement) {
+	const d = agentsData ?? {
+		mcpUrl: `${window.location.origin}/mcp`,
+		agents: [],
+	};
+	const agents: AgentItem[] = d.agents ?? [];
+	const catName = (id: string) =>
+		categories.find((c) => c.id === id)?.name ?? id;
+
+	el.innerHTML = `
+		<div class="card" style="margin-top:18px">
+			<div class="card-head"><span class="card-title">接入新的 AI 应用</span></div>
+			<div class="underline-tabs">
+				${[
+					["claude", "Claude"],
+					["chatgpt", "ChatGPT"],
+					["gemini", "Gemini"],
+					["code", "Claude Code / Cursor"],
+				]
+					.map(
+						([k, lb]) =>
+							`<button class="${mcpPlatform === k ? "active" : ""}" data-platform="${k}">${lb}</button>`,
+					)
+					.join("")}
+			</div>
+			<p style="margin:0 0 12px;font-size:13px;color:var(--muted)">${MCP_GUIDES[mcpPlatform] ?? ""}</p>
+			<div class="copy-row">
+				<code>${escapeHtml(d.mcpUrl)}</code>
+				<button class="btn primary" id="btn-copy-mcp">复制地址</button>
+			</div>
+
+			<details class="fold">
+				<summary>客户端不支持 OAuth？生成带密钥的专属地址</summary>
+				<div class="fold-body">
+					<form id="key-url-form" style="display:grid;gap:12px">
+						<div style="display:flex;gap:8px;flex-wrap:wrap">
+							<input id="key-agent-name" class="input" style="flex:1;min-width:180px" placeholder="应用名称，例如 OpenClaw" required />
+							<button class="btn primary" type="submit">生成专属地址</button>
+						</div>
+						<div class="choice-box">
+							${categories
+								.map(
+									(c) => `
+								<label class="choice-row">
+									<span class="chk"><input type="checkbox" name="key-cat" value="${c.id}" ${c.defaultEnabled ? "checked" : ""} /><span>${escapeHtml(c.name)}</span></span>
+									${c.sensitive ? '<span class="badge warn">敏感</span>' : ""}
+								</label>`,
+								)
+								.join("")}
+						</div>
+						<div style="display:flex;gap:18px;flex-wrap:wrap;font-size:13px">
+							<label class="chk"><input type="checkbox" id="key-can-sync" checked /><span>允许请求同步</span></label>
+							<label class="chk"><input type="checkbox" id="key-can-notify" /><span>允许发送解锁通知</span></label>
+						</div>
+						<div style="font-size:12px;color:var(--muted)">专属地址等同于访问凭证，只显示一次，泄露后请在下方立即撤销。</div>
+					</form>
+				</div>
+			</details>
+		</div>
+
+		<div style="margin:22px 0 12px"><h2 style="margin:0;font-size:16px">已授权的 AI 应用</h2></div>
+		<div class="list-card">
+			${
+				agents.length
+					? agents
+							.map(
+								(a) => `
+				<div class="list-row" style="align-items:flex-start;flex-wrap:wrap">
+					<div style="flex:1;min-width:240px">
+						<div style="font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+							<span>${escapeHtml(a.displayName)}</span>
+							<span style="font-size:12px;font-weight:400;color:var(--muted)">${escapeHtml(a.sourceDomain || "OAuth 应用")}</span>
+							${a.canRequestSync ? '<span class="badge ok">允许请求同步</span>' : '<span class="badge">仅读已有数据</span>'}
+							${a.canNotifyUser ? '<span class="badge warn">允许发送解锁通知</span>' : ""}
+						</div>
+						<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:8px">
+							${(a.allowedCategories ?? []).map((cid: string) => `<span class="badge">${escapeHtml(catName(cid))}</span>`).join("")}
+						</div>
+						<div style="font-size:12px;color:var(--muted);margin-top:6px">最近访问：${escapeHtml(a.lastUsedText)}</div>
+					</div>
+					<div style="display:flex;gap:8px">
+						<button class="btn small" data-edit-agent="${escapeHtml(a.id)}">修改权限</button>
+						<button class="btn small danger" data-revoke-agent="${escapeHtml(a.id)}" data-agent-name="${escapeHtml(a.displayName)}">撤销授权</button>
+					</div>
+				</div>`,
+							)
+							.join("")
+					: '<div class="empty-box">暂无已授权的 AI 应用，复制上方 MCP 地址即可在 AI 客户端中连接。</div>'
+			}
+		</div>
+	`;
+
+	for (const btn of el.querySelectorAll<HTMLButtonElement>("[data-platform]")) {
+		btn.addEventListener("click", () => {
+			mcpPlatform = btn.dataset.platform ?? "claude";
+			renderAgentsTab(el);
+		});
+	}
+	document.getElementById("btn-copy-mcp")?.addEventListener("click", () => {
+		copyText(d.mcpUrl, "已复制 MCP 地址");
+	});
+
+	document
+		.getElementById("key-url-form")
+		?.addEventListener("submit", async (e) => {
+			e.preventDefault();
+			const displayName = (
+				document.getElementById("key-agent-name") as HTMLInputElement
+			).value.trim();
+			const allowedCategories = Array.from(
+				el.querySelectorAll<HTMLInputElement>('input[name="key-cat"]:checked'),
+			).map((i) => i.value);
+			const canRequestSync = (
+				document.getElementById("key-can-sync") as HTMLInputElement
+			).checked;
+			const canNotifyUser =
+				canRequestSync &&
+				(document.getElementById("key-can-notify") as HTMLInputElement).checked;
+			try {
+				const res = await apiFetch<{
+					displayName: string;
+					connectorUrl: string;
+				}>("/api/agents/key-url", {
+					method: "POST",
+					body: JSON.stringify({
+						displayName,
+						allowedCategories,
+						canRequestSync,
+						canNotifyUser,
+					}),
+				});
+				await loadAndRenderTab();
+				openModal(`
+					<h3 style="margin:0 0 8px;font-size:17px">专属连接器地址已生成</h3>
+					<p style="margin:0 0 14px;font-size:13px;color:var(--muted)">此地址只显示一次，请立即复制到「${escapeHtml(res.displayName)}」的 MCP 配置中。</p>
+					<div class="copy-row">
+						<code>${escapeHtml(res.connectorUrl)}</code>
+						<button class="btn primary" id="copy-conn-url">复制地址</button>
+					</div>
+					<div class="modal-actions"><button class="btn" id="close-conn-url">关闭窗口</button></div>
+				`);
+				document
+					.getElementById("copy-conn-url")
+					?.addEventListener("click", () => {
+						copyText(res.connectorUrl, "已复制专属地址");
+					});
+				document
+					.getElementById("close-conn-url")
+					?.addEventListener("click", closeModal);
+			} catch (err) {
+				toast(err instanceof Error ? err.message : "生成专属地址失败");
+			}
+		});
+
+	const agentMap = new Map(agents.map((a) => [a.id, a]));
+	for (const btn of el.querySelectorAll<HTMLButtonElement>(
+		"[data-edit-agent]",
+	)) {
+		btn.addEventListener("click", () => {
+			const a = agentMap.get(btn.dataset.editAgent ?? "");
+			if (!a) return;
+			const allowedSet = new Set<string>(a.allowedCategories ?? []);
+			openModal(`
+				<h3 style="margin:0 0 14px;font-size:17px">修改 AI 应用权限</h3>
+				<form id="edit-agent-form">
+					<div style="margin-bottom:14px">
+						<label class="label" for="ed-name">显示名称（用于锁屏同步通知标题）</label>
+						<input id="ed-name" class="input" value="${escapeHtml(a.displayName)}" required />
+					</div>
+					<label class="label">允许读取的健康指标</label>
+					<div class="choice-box" style="margin-bottom:14px">
+						${categories
+							.map(
+								(c) => `
+							<label class="choice-row">
+								<span class="chk"><input type="checkbox" name="ed-cat" value="${c.id}" ${allowedSet.has(c.id) ? "checked" : ""} /><span>${escapeHtml(c.name)}</span></span>
+								${c.sensitive ? '<span class="badge warn">敏感</span>' : ""}
+							</label>`,
+							)
+							.join("")}
+					</div>
+					<div class="list-card">
+						<div class="list-row" style="padding:10px 12px">
+							<span style="font-size:13px;font-weight:500">允许请求同步</span>
+							<label class="switch"><input id="ed-sync" type="checkbox" ${a.canRequestSync ? "checked" : ""} /></label>
+						</div>
+						<div class="list-row" style="padding:10px 12px">
+							<span style="font-size:13px;font-weight:500">允许发送解锁通知</span>
+							<label class="switch"><input id="ed-notify" type="checkbox" ${a.canNotifyUser ? "checked" : ""} /></label>
+						</div>
+					</div>
+					<div class="modal-actions">
+						<button class="btn" type="button" id="cancel-ed-agent">取消</button>
+						<button class="btn primary" type="submit">保存权限</button>
+					</div>
+				</form>
+			`);
+			document
+				.getElementById("cancel-ed-agent")
+				?.addEventListener("click", closeModal);
+			document
+				.getElementById("edit-agent-form")
+				?.addEventListener("submit", async (e) => {
+					e.preventDefault();
+					const allowedCategories = Array.from(
+						modalRoot.querySelectorAll<HTMLInputElement>(
+							'input[name="ed-cat"]:checked',
+						),
+					).map((i) => i.value);
+					const canRequestSync = (
+						document.getElementById("ed-sync") as HTMLInputElement
+					).checked;
+					const canNotifyUser =
+						canRequestSync &&
+						(document.getElementById("ed-notify") as HTMLInputElement).checked;
+					const displayName = (
+						document.getElementById("ed-name") as HTMLInputElement
+					).value.trim();
+					try {
+						await apiFetch(`/api/agents/${encodeURIComponent(a.id)}`, {
+							method: "PATCH",
+							body: JSON.stringify({
+								displayName,
+								allowedCategories,
+								canRequestSync,
+								canNotifyUser,
+							}),
+						});
+						closeModal();
+						toast(`已保存 ${displayName} 的权限设置`);
+						await loadAndRenderTab();
+					} catch (err) {
+						toast(err instanceof Error ? err.message : "保存权限失败");
+					}
+				});
+		});
+	}
+
+	for (const btn of el.querySelectorAll<HTMLButtonElement>(
+		"[data-revoke-agent]",
+	)) {
+		btn.addEventListener("click", () => {
+			const id = btn.dataset.revokeAgent ?? "";
+			const name = btn.dataset.agentName ?? "";
+			openConfirmModal(
+				"撤销授权",
+				`撤销后，${name} 将立即无法读取健康数据或请求同步。`,
+				"撤销授权",
+				async () => {
+					await apiFetch(`/api/agents/${encodeURIComponent(id)}`, {
+						method: "DELETE",
+					});
+					toast(`已撤销 ${name} 的授权`);
+					await loadAndRenderTab();
+				},
+			);
+		});
+	}
+}
+
+function renderDataTab(el: HTMLElement) {
+	const st = dataStats ?? { archivedDays: 0, compressedBytes: 0 };
+	el.innerHTML = `
+		<div class="grid-2" style="margin-top:18px">
+			<div class="card">
+				<div class="card-head"><span class="card-title">导出健康数据</span></div>
+				<p style="margin:0 0 14px;font-size:13px;color:var(--muted)">按时间范围导出可读的报表文件，下载链接 10 分钟内有效。</p>
+				<div style="display:grid;gap:12px">
+					<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+						<div>
+							<label class="label" for="exp-range">时间范围</label>
+							<select id="exp-range" class="select">
+								<option value="30d">最近 30 天</option>
+								<option value="90d">最近 90 天</option>
+								<option value="1y">最近 1 年</option>
+								<option value="all">全部历史</option>
+							</select>
+						</div>
+						<div>
+							<label class="label" for="exp-format">导出格式</label>
+							<select id="exp-format" class="select">
+								<option value="json">JSON（含明细与汇总）</option>
+								<option value="csv">CSV（按日汇总表）</option>
+							</select>
+						</div>
+					</div>
+					<div><button class="btn primary" id="btn-export">生成导出文件</button></div>
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-head"><span class="card-title">全量备份</span></div>
+				<p style="margin:0 0 14px;font-size:13px;color:var(--muted)">打包下载账号下的全部汇总指标、睡眠与运动记录，方便离线留存或迁移。</p>
+				<div style="padding:10px 12px;border-radius:var(--radius-sm);background:var(--surface-2);font-size:12.5px;color:var(--muted);margin-bottom:14px" class="num">
+					当前已归档 ${st.archivedDays} 天健康记录 · 压缩体积 ${formatBytes(st.compressedBytes)}
+				</div>
+				<button class="btn" id="btn-backup">创建全量备份</button>
+			</div>
+		</div>
+
+		<div class="risk-box" style="margin-top:16px">
+			<div style="font-weight:600;color:var(--danger);margin-bottom:4px">清理健康数据</div>
+			<div style="font-size:13px;color:var(--muted);margin-bottom:14px">删除后无法恢复；设备仍在配对中时，重新同步可能会再次上传对应数据。</div>
+			<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+				<select id="wipe-cat" class="select" style="width:auto;min-width:180px">
+					${categories.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("")}
+				</select>
+				<button class="btn danger" id="btn-wipe-cat">清除所选分类数据</button>
+				<button class="btn danger-solid" id="btn-wipe-all">清空全部健康数据</button>
+			</div>
+		</div>
+	`;
+
+	document.getElementById("btn-export")?.addEventListener("click", async () => {
+		const range = (document.getElementById("exp-range") as HTMLSelectElement)
+			.value;
+		const format = (document.getElementById("exp-format") as HTMLSelectElement)
+			.value;
+		try {
+			const res = await apiFetch<{ downloadUrl: string; filename: string }>(
+				"/api/data/export",
+				{ method: "POST", body: JSON.stringify({ range, format }) },
+			);
+			toast("已生成导出文件，正在下载");
+			window.location.href = res.downloadUrl;
+		} catch (err) {
+			toast(err instanceof Error ? err.message : "导出失败");
+		}
+	});
+
+	document.getElementById("btn-backup")?.addEventListener("click", async () => {
+		try {
+			const res = await apiFetch<{ downloadUrl: string; filename: string }>(
+				"/api/data/backup",
+				{ method: "POST" },
+			);
+			toast("已创建全量备份，正在下载");
+			window.location.href = res.downloadUrl;
+		} catch (err) {
+			toast(err instanceof Error ? err.message : "创建备份失败");
+		}
+	});
+
+	document.getElementById("btn-wipe-cat")?.addEventListener("click", () => {
+		const select = document.getElementById("wipe-cat") as HTMLSelectElement;
+		const catId = select.value;
+		const catLabel = select.selectedOptions[0]?.textContent ?? catId;
+		openConfirmModal(
+			"清除所选分类数据",
+			`将永久删除「${catLabel}」下的全部历史汇总与原始记录，无法恢复。`,
+			"清除该分类数据",
+			async () => {
+				await apiFetch(`/api/data/categories/${encodeURIComponent(catId)}`, {
+					method: "DELETE",
+				});
+				toast(`已清除「${catLabel}」数据`);
+				await loadAndRenderTab();
+			},
+		);
+	});
+
+	document.getElementById("btn-wipe-all")?.addEventListener("click", () => {
+		openConfirmModal(
+			"清空全部健康数据",
+			"将永久删除当前账号下的所有健康数据与归档记录，无法恢复。",
+			"清空全部数据",
+			async () => {
+				await apiFetch("/api/data/all", { method: "DELETE" });
+				toast("已清空全部健康数据");
+				await loadAndRenderTab();
+			},
+		);
+	});
+}
+
+void boot();

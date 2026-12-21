@@ -1,0 +1,515 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0390201DE4AF1DBFE807422D /* HealthCategory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BEC273A907B88EC45D1542A /* HealthCategory.swift */; };
+		116EC2B59AB2711430FD0A13 /* SimulatorSampleSeeder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40312C9E48C8429DDC5B126E /* SimulatorSampleSeeder.swift */; };
+		120CB78C3661EE996388088B /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF9DE40C17BC3AE5A7D190C3 /* QRScannerView.swift */; };
+		31A8E4E7950DCCB86C4A5AFE /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 703414227D2F9A2EFD569881 /* APIClient.swift */; };
+		3FBC92CB83AE878A646F0211 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC56FA12E4B0C48661A6BBB6 /* OnboardingView.swift */; };
+		5040F9E3478F18AD1059F96B /* HealthKitManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F5F48533C5351FCCF2D6586 /* HealthKitManager.swift */; };
+		86CA2F7B2B6F1AB009D7444C /* HealthLensCoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6FDD9708AE5C93C554754D2 /* HealthLensCoreTests.swift */; };
+		91056CF43BDA7530060811D8 /* MainTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3153B1E3FBA5070A47C235A /* MainTabView.swift */; };
+		925FA5F9F88D98A72C935B01 /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0715DF06EFF92F70F858670 /* DesignSystem.swift */; };
+		97E4BB9E10E5E56C57D6657A /* SyncStateStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8C8D04A6C0A9A6A81DEA884 /* SyncStateStore.swift */; };
+		9B0CFB9CB9F4464D23E7EC0E /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A92D271D0F8C96F06F0DDB0E /* KeychainStore.swift */; };
+		A30B1ADDD05C71D7C520693F /* SyncModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C55C5E3D1CF217ACB8ABABE9 /* SyncModels.swift */; };
+		ACD311ED58B047FFABADF7D3 /* SyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F9B40F2A12ABECFE513BC8 /* SyncEngine.swift */; };
+		D2B1B25C3B41D9BCF88CA07F /* PushNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49FC913C46FC1A69A1FF6CB8 /* PushNotificationManager.swift */; };
+		E32EE82D03692BE4D41F06AA /* HealthLensApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFAC4B7A9AFB255F0B5ED4BD /* HealthLensApp.swift */; };
+		FD6B0BFA76EEF01E321C3400 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6CE1DC064D50B95C732A5337 /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		2379CFD415E01FFA8762F679 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A87FC9303980850651B44C27 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 88A8CC93FB3FAC4E0E88B336;
+			remoteInfo = HealthLens;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		156F633054D03C37D7ABC80B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		3BEC273A907B88EC45D1542A /* HealthCategory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthCategory.swift; sourceTree = "<group>"; };
+		3F9773E5A47127070C4F7DB2 /* HealthLens.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = HealthLens.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		40312C9E48C8429DDC5B126E /* SimulatorSampleSeeder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulatorSampleSeeder.swift; sourceTree = "<group>"; };
+		49FC913C46FC1A69A1FF6CB8 /* PushNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushNotificationManager.swift; sourceTree = "<group>"; };
+		4F5F48533C5351FCCF2D6586 /* HealthKitManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthKitManager.swift; sourceTree = "<group>"; };
+		645C62EC87A5A18BC13CDCF5 /* HealthLensTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = HealthLensTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		6CE1DC064D50B95C732A5337 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		703414227D2F9A2EFD569881 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
+		A8C8D04A6C0A9A6A81DEA884 /* SyncStateStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStateStore.swift; sourceTree = "<group>"; };
+		A92D271D0F8C96F06F0DDB0E /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
+		BFAC4B7A9AFB255F0B5ED4BD /* HealthLensApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthLensApp.swift; sourceTree = "<group>"; };
+		C0B54986D3A15E2A133F6BD9 /* HealthLens.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = HealthLens.entitlements; sourceTree = "<group>"; };
+		C3153B1E3FBA5070A47C235A /* MainTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainTabView.swift; sourceTree = "<group>"; };
+		C55C5E3D1CF217ACB8ABABE9 /* SyncModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncModels.swift; sourceTree = "<group>"; };
+		C6FDD9708AE5C93C554754D2 /* HealthLensCoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthLensCoreTests.swift; sourceTree = "<group>"; };
+		E9F9B40F2A12ABECFE513BC8 /* SyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncEngine.swift; sourceTree = "<group>"; };
+		EF9DE40C17BC3AE5A7D190C3 /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
+		F0715DF06EFF92F70F858670 /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
+		FC56FA12E4B0C48661A6BBB6 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		4D4F0EFBCE05D6D6EA56F455 /* HealthLensTests */ = {
+			isa = PBXGroup;
+			children = (
+				C6FDD9708AE5C93C554754D2 /* HealthLensCoreTests.swift */,
+			);
+			path = HealthLensTests;
+			sourceTree = "<group>";
+		};
+		5487845189E49891C3D85899 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				3F9773E5A47127070C4F7DB2 /* HealthLens.app */,
+				645C62EC87A5A18BC13CDCF5 /* HealthLensTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		BC1FC8B8F93A725A4395F477 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				3BEC273A907B88EC45D1542A /* HealthCategory.swift */,
+				C55C5E3D1CF217ACB8ABABE9 /* SyncModels.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		BD3C249B21E94BCB67B66641 /* Storage */ = {
+			isa = PBXGroup;
+			children = (
+				A92D271D0F8C96F06F0DDB0E /* KeychainStore.swift */,
+				A8C8D04A6C0A9A6A81DEA884 /* SyncStateStore.swift */,
+			);
+			path = Storage;
+			sourceTree = "<group>";
+		};
+		CD1DB34A4C460D0A7B1EC794 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				703414227D2F9A2EFD569881 /* APIClient.swift */,
+				4F5F48533C5351FCCF2D6586 /* HealthKitManager.swift */,
+				49FC913C46FC1A69A1FF6CB8 /* PushNotificationManager.swift */,
+				40312C9E48C8429DDC5B126E /* SimulatorSampleSeeder.swift */,
+				E9F9B40F2A12ABECFE513BC8 /* SyncEngine.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		CE0DE188C05DF4EC4FBBAA98 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				F0715DF06EFF92F70F858670 /* DesignSystem.swift */,
+				BFAC4B7A9AFB255F0B5ED4BD /* HealthLensApp.swift */,
+				C3153B1E3FBA5070A47C235A /* MainTabView.swift */,
+				FC56FA12E4B0C48661A6BBB6 /* OnboardingView.swift */,
+				EF9DE40C17BC3AE5A7D190C3 /* QRScannerView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		DC9A38834AAB8E694EC24148 /* HealthLens */ = {
+			isa = PBXGroup;
+			children = (
+				6CE1DC064D50B95C732A5337 /* Assets.xcassets */,
+				C0B54986D3A15E2A133F6BD9 /* HealthLens.entitlements */,
+				156F633054D03C37D7ABC80B /* Info.plist */,
+				BC1FC8B8F93A725A4395F477 /* Models */,
+				CD1DB34A4C460D0A7B1EC794 /* Services */,
+				BD3C249B21E94BCB67B66641 /* Storage */,
+				CE0DE188C05DF4EC4FBBAA98 /* Views */,
+			);
+			path = HealthLens;
+			sourceTree = "<group>";
+		};
+		F1D061EB1ED23AF47969A777 = {
+			isa = PBXGroup;
+			children = (
+				DC9A38834AAB8E694EC24148 /* HealthLens */,
+				4D4F0EFBCE05D6D6EA56F455 /* HealthLensTests */,
+				5487845189E49891C3D85899 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		88A8CC93FB3FAC4E0E88B336 /* HealthLens */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 5DA29CBF96AC8178B618061B /* Build configuration list for PBXNativeTarget "HealthLens" */;
+			buildPhases = (
+				B9E49578D9C5248B261970EF /* Sources */,
+				6E2CD2FC7D675E7B1CD8FA6D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HealthLens;
+			packageProductDependencies = (
+			);
+			productName = HealthLens;
+			productReference = 3F9773E5A47127070C4F7DB2 /* HealthLens.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A2E5BC0E648D88881D396EEB /* HealthLensTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A77DEE96091F43C4804C6BCC /* Build configuration list for PBXNativeTarget "HealthLensTests" */;
+			buildPhases = (
+				5CF0C3D46A2FBB9CE887DEA3 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				3F3B32ACFA9CFF177DAB7734 /* PBXTargetDependency */,
+			);
+			name = HealthLensTests;
+			packageProductDependencies = (
+			);
+			productName = HealthLensTests;
+			productReference = 645C62EC87A5A18BC13CDCF5 /* HealthLensTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A87FC9303980850651B44C27 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					88A8CC93FB3FAC4E0E88B336 = {
+						DevelopmentTeam = M3J48DUX7Q;
+						SystemCapabilities = "[\"com.apple.BackgroundModes\": [\"enabled\": 1], \"com.apple.Push\": [\"enabled\": 1], \"com.apple.HealthKit\": [\"enabled\": 1]]";
+					};
+					A2E5BC0E648D88881D396EEB = {
+						DevelopmentTeam = M3J48DUX7Q;
+					};
+				};
+			};
+			buildConfigurationList = FFA878E364370F71626355F0 /* Build configuration list for PBXProject "HealthLens" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = F1D061EB1ED23AF47969A777;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 5487845189E49891C3D85899 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				88A8CC93FB3FAC4E0E88B336 /* HealthLens */,
+				A2E5BC0E648D88881D396EEB /* HealthLensTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		6E2CD2FC7D675E7B1CD8FA6D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FD6B0BFA76EEF01E321C3400 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		5CF0C3D46A2FBB9CE887DEA3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				86CA2F7B2B6F1AB009D7444C /* HealthLensCoreTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B9E49578D9C5248B261970EF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				31A8E4E7950DCCB86C4A5AFE /* APIClient.swift in Sources */,
+				925FA5F9F88D98A72C935B01 /* DesignSystem.swift in Sources */,
+				0390201DE4AF1DBFE807422D /* HealthCategory.swift in Sources */,
+				5040F9E3478F18AD1059F96B /* HealthKitManager.swift in Sources */,
+				E32EE82D03692BE4D41F06AA /* HealthLensApp.swift in Sources */,
+				9B0CFB9CB9F4464D23E7EC0E /* KeychainStore.swift in Sources */,
+				91056CF43BDA7530060811D8 /* MainTabView.swift in Sources */,
+				3FBC92CB83AE878A646F0211 /* OnboardingView.swift in Sources */,
+				D2B1B25C3B41D9BCF88CA07F /* PushNotificationManager.swift in Sources */,
+				120CB78C3661EE996388088B /* QRScannerView.swift in Sources */,
+				116EC2B59AB2711430FD0A13 /* SimulatorSampleSeeder.swift in Sources */,
+				ACD311ED58B047FFABADF7D3 /* SyncEngine.swift in Sources */,
+				A30B1ADDD05C71D7C520693F /* SyncModels.swift in Sources */,
+				97E4BB9E10E5E56C57D6657A /* SyncStateStore.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		3F3B32ACFA9CFF177DAB7734 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 88A8CC93FB3FAC4E0E88B336 /* HealthLens */;
+			targetProxy = 2379CFD415E01FFA8762F679 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		11423FF74240BBB0C25380AC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = HealthLens/HealthLens.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = HealthLens/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				"OTHER_CODE_SIGN_FLAGS[sdk=iphonesimulator*]" = "--entitlements $(SRCROOT)/HealthLens/HealthLens.entitlements";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lz",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = cn.ccrui.healthlens;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		64831E882F3B63D53D39344C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = HealthLens/HealthLens.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = HealthLens/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				"OTHER_CODE_SIGN_FLAGS[sdk=iphonesimulator*]" = "--entitlements $(SRCROOT)/HealthLens/HealthLens.entitlements";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lz",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = cn.ccrui.healthlens;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		972CBB8075DD064704F3CBC2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = M3J48DUX7Q;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.10;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		BCEFE30D051A75E34F7AA57C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = M3J48DUX7Q;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.10;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		D77B59B78DDBB0B6620FAFB3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = cn.ccrui.healthlens.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/HealthLens.app/HealthLens";
+			};
+			name = Release;
+		};
+		E4C0196EDCA708E7E2419E44 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = cn.ccrui.healthlens.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/HealthLens.app/HealthLens";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		5DA29CBF96AC8178B618061B /* Build configuration list for PBXNativeTarget "HealthLens" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				64831E882F3B63D53D39344C /* Debug */,
+				11423FF74240BBB0C25380AC /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A77DEE96091F43C4804C6BCC /* Build configuration list for PBXNativeTarget "HealthLensTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E4C0196EDCA708E7E2419E44 /* Debug */,
+				D77B59B78DDBB0B6620FAFB3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		FFA878E364370F71626355F0 /* Build configuration list for PBXProject "HealthLens" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BCEFE30D051A75E34F7AA57C /* Debug */,
+				972CBB8075DD064704F3CBC2 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = A87FC9303980850651B44C27 /* Project object */;
+}

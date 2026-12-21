@@ -1,6 +1,7 @@
 [tools]
 node = "24.16.0"
 pnpm = "10.17.0"
+xcodegen = { version = "2.46.0", os = ["macos"] }
 
 [tasks.install]
 description = "安装根工作区与服务端依赖"
@@ -31,6 +32,26 @@ pnpm --dir packages/server run typecheck
 [tasks.test]
 description = "运行服务端单元测试"
 run = "pnpm --dir packages/server run test"
+
+[tasks.gen-ios]
+description = "根据 ios/project.yml 生成 Xcode 工程"
+dir = "ios"
+run = "xcodegen generate"
+
+[tasks.build-ios]
+description = "构建无签名 iOS Release 应用（用于验证真机编译）"
+run = "xcodebuild build -quiet -project ios/HealthLens.xcodeproj -scheme HealthLens -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO"
+
+[tasks.test-ios]
+description = "在 iOS 模拟器运行客户端单元测试"
+run = """
+set -eu
+id=$(xcrun simctl list devices booted | grep -m1 -oE '[0-9A-F-]{36}' || true)
+if [ -z "$id" ]; then
+  id=$(xcrun simctl list devices available | grep iPhone | grep -m1 -oE '[0-9A-F-]{36}')
+fi
+xcodebuild test -quiet -project ios/HealthLens.xcodeproj -scheme HealthLens -destination "platform=iOS Simulator,id=$id"
+"""
 
 [tasks.deploy]
 description = "构建并部署服务端到 Cloudflare Workers"

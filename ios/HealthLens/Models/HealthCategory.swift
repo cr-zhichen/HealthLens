@@ -1,0 +1,273 @@
+import Foundation
+import HealthKit
+
+enum HealthCategory: String, CaseIterable, Identifiable, Codable, Hashable {
+    case activity
+    case heart
+    case sleep
+    case vitals
+    case workouts
+    case body
+    case nutrition
+    case hearingMobility = "hearing_mobility"
+    case mindfulness
+    case cycle
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .activity: return "活动与步数"
+        case .heart: return "心脏与心率"
+        case .sleep: return "睡眠与恢复"
+        case .vitals: return "生命体征"
+        case .workouts: return "运动记录"
+        case .body: return "身体测量"
+        case .nutrition: return "饮食与水分"
+        case .hearingMobility: return "听力与步态"
+        case .mindfulness: return "身心状态与症状"
+        case .cycle: return "生理周期"
+        }
+    }
+
+    var defaultEnabled: Bool {
+        switch self {
+        case .activity, .heart, .sleep, .vitals, .workouts, .body:
+            return true
+        case .nutrition, .hearingMobility, .mindfulness, .cycle:
+            return false
+        }
+    }
+
+    var isSensitive: Bool {
+        self == .cycle
+    }
+
+    var itemLabels: [String] {
+        switch self {
+        case .activity:
+            return ["步数", "活动消耗", "静息消耗", "锻炼时长", "站立时长", "步行与跑步距离", "爬楼层数", "日照时长"]
+        case .heart:
+            return ["心率", "静息心率", "心率变异性 HRV", "步行平均心率", "1 分钟心率恢复", "心律异常通知"]
+        case .sleep:
+            return ["睡眠阶段（深睡 / REM / 核心 / 清醒）", "在床时长", "夜间手腕温度", "睡眠呼吸紊乱"]
+        case .vitals:
+            return ["血氧饱和度", "呼吸频率", "体温", "血压（收缩压 / 舒张压）", "血糖"]
+        case .workouts:
+            return ["全部运动类型", "时长与消耗", "距离与配速", "运动心率区间"]
+        case .body:
+            return ["体重", "体脂率", "BMI", "去脂体重", "身高", "腰围", "最大摄氧量"]
+        case .nutrition:
+            return ["饮水量", "膳食热量", "蛋白质 / 碳水 / 脂肪", "膳食纤维", "咖啡因"]
+        case .hearingMobility:
+            return ["环境音量", "耳机音量", "步行速度", "步长", "步行稳定性"]
+        case .mindfulness:
+            return ["正念时长", "每日心情与情绪记录", "身体症状记录"]
+        case .cycle:
+            return ["经期记录", "排卵记录"]
+        }
+    }
+
+    static var defaultSet: Set<HealthCategory> {
+        Set(allCases.filter(\.defaultEnabled))
+    }
+}
+
+struct QuantityMetricSpec {
+    let key: String
+    let category: HealthCategory
+    let identifier: HKQuantityTypeIdentifier
+    let unit: HKUnit
+    let unitLabel: String
+    let isCumulative: Bool
+    let scale: Double
+
+    init(
+        key: String,
+        category: HealthCategory,
+        identifier: HKQuantityTypeIdentifier,
+        unit: HKUnit,
+        unitLabel: String,
+        isCumulative: Bool,
+        scale: Double = 1.0
+    ) {
+        self.key = key
+        self.category = category
+        self.identifier = identifier
+        self.unit = unit
+        self.unitLabel = unitLabel
+        self.isCumulative = isCumulative
+        self.scale = scale
+    }
+}
+
+enum HealthKitCatalog {
+    static func quantitySpecs(for categories: Set<HealthCategory>) -> [QuantityMetricSpec] {
+        var specs: [QuantityMetricSpec] = []
+        let bpm = HKUnit.count().unitDivided(by: .minute())
+        let mmolPerL = HKUnit.moleUnit(with: .milli, molarMass: HKUnitMolarMassBloodGlucose).unitDivided(by: .liter())
+        let vo2Unit = HKUnit.literUnit(with: .milli)
+            .unitDivided(by: HKUnit.gramUnit(with: .kilo).unitMultiplied(by: .minute()))
+
+        if categories.contains(.activity) {
+            specs.append(contentsOf: [
+                QuantityMetricSpec(key: "steps", category: .activity, identifier: .stepCount, unit: .count(), unitLabel: "步", isCumulative: true),
+                QuantityMetricSpec(key: "active_energy", category: .activity, identifier: .activeEnergyBurned, unit: .kilocalorie(), unitLabel: "kcal", isCumulative: true),
+                QuantityMetricSpec(key: "basal_energy", category: .activity, identifier: .basalEnergyBurned, unit: .kilocalorie(), unitLabel: "kcal", isCumulative: true),
+                QuantityMetricSpec(key: "exercise_time", category: .activity, identifier: .appleExerciseTime, unit: .minute(), unitLabel: "min", isCumulative: true),
+                QuantityMetricSpec(key: "stand_time", category: .activity, identifier: .appleStandTime, unit: .minute(), unitLabel: "min", isCumulative: true),
+                QuantityMetricSpec(key: "distance_walking_running", category: .activity, identifier: .distanceWalkingRunning, unit: .meter(), unitLabel: "m", isCumulative: true),
+                QuantityMetricSpec(key: "distance_cycling", category: .activity, identifier: .distanceCycling, unit: .meter(), unitLabel: "m", isCumulative: true),
+                QuantityMetricSpec(key: "flights_climbed", category: .activity, identifier: .flightsClimbed, unit: .count(), unitLabel: "层", isCumulative: true),
+                QuantityMetricSpec(key: "time_in_daylight", category: .activity, identifier: .timeInDaylight, unit: .minute(), unitLabel: "min", isCumulative: true),
+            ])
+        }
+
+        if categories.contains(.heart) {
+            specs.append(contentsOf: [
+                QuantityMetricSpec(key: "heart_rate", category: .heart, identifier: .heartRate, unit: bpm, unitLabel: "bpm", isCumulative: false),
+                QuantityMetricSpec(key: "resting_heart_rate", category: .heart, identifier: .restingHeartRate, unit: bpm, unitLabel: "bpm", isCumulative: false),
+                QuantityMetricSpec(key: "hrv_sdnn", category: .heart, identifier: .heartRateVariabilitySDNN, unit: .secondUnit(with: .milli), unitLabel: "ms", isCumulative: false),
+                QuantityMetricSpec(key: "walking_heart_rate_average", category: .heart, identifier: .walkingHeartRateAverage, unit: bpm, unitLabel: "bpm", isCumulative: false),
+                QuantityMetricSpec(key: "heart_rate_recovery_one_minute", category: .heart, identifier: .heartRateRecoveryOneMinute, unit: bpm, unitLabel: "bpm", isCumulative: false),
+            ])
+        }
+
+        if categories.contains(.sleep) {
+            specs.append(QuantityMetricSpec(key: "sleeping_wrist_temperature", category: .sleep, identifier: .appleSleepingWristTemperature, unit: .degreeCelsius(), unitLabel: "°C", isCumulative: false))
+            if #available(iOS 18.0, *) {
+                specs.append(QuantityMetricSpec(key: "sleeping_breathing_disturbances", category: .sleep, identifier: .appleSleepingBreathingDisturbances, unit: .count(), unitLabel: "次/时", isCumulative: false))
+            }
+        }
+
+        if categories.contains(.vitals) {
+            specs.append(contentsOf: [
+                QuantityMetricSpec(key: "oxygen_saturation", category: .vitals, identifier: .oxygenSaturation, unit: .percent(), unitLabel: "%", isCumulative: false, scale: 100.0),
+                QuantityMetricSpec(key: "respiratory_rate", category: .vitals, identifier: .respiratoryRate, unit: bpm, unitLabel: "次/分", isCumulative: false),
+                QuantityMetricSpec(key: "body_temperature", category: .vitals, identifier: .bodyTemperature, unit: .degreeCelsius(), unitLabel: "°C", isCumulative: false),
+                QuantityMetricSpec(key: "blood_pressure_systolic", category: .vitals, identifier: .bloodPressureSystolic, unit: .millimeterOfMercury(), unitLabel: "mmHg", isCumulative: false),
+                QuantityMetricSpec(key: "blood_pressure_diastolic", category: .vitals, identifier: .bloodPressureDiastolic, unit: .millimeterOfMercury(), unitLabel: "mmHg", isCumulative: false),
+                QuantityMetricSpec(key: "blood_glucose", category: .vitals, identifier: .bloodGlucose, unit: mmolPerL, unitLabel: "mmol/L", isCumulative: false),
+            ])
+        }
+
+        if categories.contains(.body) {
+            specs.append(contentsOf: [
+                QuantityMetricSpec(key: "body_mass", category: .body, identifier: .bodyMass, unit: .gramUnit(with: .kilo), unitLabel: "kg", isCumulative: false),
+                QuantityMetricSpec(key: "body_fat_percentage", category: .body, identifier: .bodyFatPercentage, unit: .percent(), unitLabel: "%", isCumulative: false, scale: 100.0),
+                QuantityMetricSpec(key: "bmi", category: .body, identifier: .bodyMassIndex, unit: .count(), unitLabel: "", isCumulative: false),
+                QuantityMetricSpec(key: "lean_body_mass", category: .body, identifier: .leanBodyMass, unit: .gramUnit(with: .kilo), unitLabel: "kg", isCumulative: false),
+                QuantityMetricSpec(key: "height", category: .body, identifier: .height, unit: .meterUnit(with: .centi), unitLabel: "cm", isCumulative: false),
+                QuantityMetricSpec(key: "waist_circumference", category: .body, identifier: .waistCircumference, unit: .meterUnit(with: .centi), unitLabel: "cm", isCumulative: false),
+                QuantityMetricSpec(key: "vo2_max", category: .body, identifier: .vo2Max, unit: vo2Unit, unitLabel: "mL/kg/min", isCumulative: false),
+            ])
+        }
+
+        if categories.contains(.nutrition) {
+            specs.append(contentsOf: [
+                QuantityMetricSpec(key: "dietary_water", category: .nutrition, identifier: .dietaryWater, unit: .literUnit(with: .milli), unitLabel: "mL", isCumulative: true),
+                QuantityMetricSpec(key: "dietary_energy", category: .nutrition, identifier: .dietaryEnergyConsumed, unit: .kilocalorie(), unitLabel: "kcal", isCumulative: true),
+                QuantityMetricSpec(key: "dietary_protein", category: .nutrition, identifier: .dietaryProtein, unit: .gram(), unitLabel: "g", isCumulative: true),
+                QuantityMetricSpec(key: "dietary_carbohydrates", category: .nutrition, identifier: .dietaryCarbohydrates, unit: .gram(), unitLabel: "g", isCumulative: true),
+                QuantityMetricSpec(key: "dietary_fat_total", category: .nutrition, identifier: .dietaryFatTotal, unit: .gram(), unitLabel: "g", isCumulative: true),
+                QuantityMetricSpec(key: "dietary_fiber", category: .nutrition, identifier: .dietaryFiber, unit: .gram(), unitLabel: "g", isCumulative: true),
+                QuantityMetricSpec(key: "dietary_caffeine", category: .nutrition, identifier: .dietaryCaffeine, unit: .gramUnit(with: .milli), unitLabel: "mg", isCumulative: true),
+            ])
+        }
+
+        if categories.contains(.hearingMobility) {
+            specs.append(contentsOf: [
+                QuantityMetricSpec(key: "environmental_audio_exposure", category: .hearingMobility, identifier: .environmentalAudioExposure, unit: .decibelAWeightedSoundPressureLevel(), unitLabel: "dB", isCumulative: false),
+                QuantityMetricSpec(key: "headphone_audio_exposure", category: .hearingMobility, identifier: .headphoneAudioExposure, unit: .decibelAWeightedSoundPressureLevel(), unitLabel: "dB", isCumulative: false),
+                QuantityMetricSpec(key: "walking_speed", category: .hearingMobility, identifier: .walkingSpeed, unit: HKUnit.meter().unitDivided(by: .second()), unitLabel: "m/s", isCumulative: false),
+                QuantityMetricSpec(key: "walking_step_length", category: .hearingMobility, identifier: .walkingStepLength, unit: .meterUnit(with: .centi), unitLabel: "cm", isCumulative: false),
+                QuantityMetricSpec(key: "walking_asymmetry_percentage", category: .hearingMobility, identifier: .walkingAsymmetryPercentage, unit: .percent(), unitLabel: "%", isCumulative: false, scale: 100.0),
+                QuantityMetricSpec(key: "walking_double_support_percentage", category: .hearingMobility, identifier: .walkingDoubleSupportPercentage, unit: .percent(), unitLabel: "%", isCumulative: false, scale: 100.0),
+                QuantityMetricSpec(key: "apple_walking_steadiness", category: .hearingMobility, identifier: .appleWalkingSteadiness, unit: .percent(), unitLabel: "%", isCumulative: false, scale: 100.0),
+                QuantityMetricSpec(key: "six_minute_walk_test_distance", category: .hearingMobility, identifier: .sixMinuteWalkTestDistance, unit: .meter(), unitLabel: "m", isCumulative: false),
+            ])
+        }
+
+        return specs
+    }
+
+    static func readTypes(for categories: Set<HealthCategory>) -> Set<HKObjectType> {
+        var types = Set<HKObjectType>()
+        for spec in quantitySpecs(for: categories) {
+            if let qt = HKObjectType.quantityType(forIdentifier: spec.identifier) {
+                types.insert(qt)
+            }
+        }
+        if categories.contains(.heart) {
+            let ids: [HKCategoryTypeIdentifier] = [.highHeartRateEvent, .lowHeartRateEvent, .irregularHeartRhythmEvent]
+            for id in ids {
+                if let ct = HKObjectType.categoryType(forIdentifier: id) { types.insert(ct) }
+            }
+        }
+        if categories.contains(.sleep) {
+            if let ct = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { types.insert(ct) }
+        }
+        if categories.contains(.workouts) {
+            types.insert(HKObjectType.workoutType())
+            if let hr = HKObjectType.quantityType(forIdentifier: .heartRate) { types.insert(hr) }
+        }
+        if categories.contains(.mindfulness) {
+            let ids: [HKCategoryTypeIdentifier] = [.mindfulSession, .fatigue, .headache, .fever, .coughing, .soreThroat, .nausea, .shortnessOfBreath]
+            for id in ids {
+                if let ct = HKObjectType.categoryType(forIdentifier: id) { types.insert(ct) }
+            }
+            if #available(iOS 18.0, *) {
+                types.insert(HKObjectType.stateOfMindType())
+            }
+        }
+        if categories.contains(.cycle) {
+            let ids: [HKCategoryTypeIdentifier] = [.menstrualFlow, .intermenstrualBleeding, .ovulationTestResult, .cervicalMucusQuality]
+            for id in ids {
+                if let ct = HKObjectType.categoryType(forIdentifier: id) { types.insert(ct) }
+            }
+        }
+        return types
+    }
+}
+
+struct ParsedPairingPayload: Equatable {
+    let serverURL: String
+    let code: String
+}
+
+enum PairingLinkParser {
+    static func parse(qrOrText raw: String) -> ParsedPairingPayload? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "healthlens",
+              components.host?.lowercased() == "pair" else {
+            return nil
+        }
+        let server = components.queryItems?.first(where: { $0.name == "server" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = components.queryItems?.first(where: { $0.name == "code" })?.value
+        guard let server, !server.isEmpty,
+              let normalizedCode = normalizeCode(code ?? "") else {
+            return nil
+        }
+        return ParsedPairingPayload(serverURL: normalizeServerURL(server), code: normalizedCode)
+    }
+
+    static func normalizeServerURL(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.contains("://") {
+            s = "https://" + s
+        }
+        while s.hasSuffix("/") {
+            s.removeLast()
+        }
+        return s
+    }
+
+    static func normalizeCode(_ raw: String) -> String? {
+        let cleaned = raw.uppercased().filter { $0.isLetter || $0.isNumber }
+        guard cleaned.count == 8 else { return nil }
+        let idx = cleaned.index(cleaned.startIndex, offsetBy: 4)
+        return "\(cleaned[..<idx])-\(cleaned[idx...])"
+    }
+}
