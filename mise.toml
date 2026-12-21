@@ -1,0 +1,37 @@
+[tools]
+node = "24.16.0"
+pnpm = "10.17.0"
+
+[tasks.install]
+description = "安装根工作区与服务端依赖"
+run = """
+pnpm install
+pnpm --dir packages/server install
+"""
+
+[tasks.dev]
+description = "本地运行服务端与前端静态资源"
+run = "pnpm --dir packages/server run dev"
+
+[tasks.build]
+description = "构建服务端前端静态资源"
+run = "pnpm --dir packages/server run build"
+
+[tasks.cf-types]
+description = "根据 wrangler.jsonc 生成 Cloudflare 绑定类型"
+run = "pnpm --dir packages/server run cf-types"
+
+[tasks.check]
+description = "运行格式、Lint 与 TypeScript 类型检查"
+run = """
+pnpm exec biome check .
+pnpm --dir packages/server run typecheck
+"""
+
+[tasks.test]
+description = "运行服务端单元测试"
+run = "pnpm --dir packages/server run test"
+
+[tasks.deploy]
+description = "构建并部署服务端到 Cloudflare Workers"
+run = "pnpm --dir packages/server run deploy"

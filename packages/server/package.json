@@ -1,0 +1,30 @@
+{
+	"name": "healthlens-server",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "HealthLens 服务端：个人健康数据存储、看板与远程 MCP 服务",
+	"license": "MIT",
+	"packageManager": "pnpm@10.17.0",
+	"scripts": {
+		"build": "vite build",
+		"dev": "pnpm run build && wrangler dev",
+		"deploy": "pnpm run build && wrangler deploy",
+		"cf-types": "wrangler types",
+		"typecheck": "tsc -p .",
+		"test": "node --test test/*.test.ts"
+	},
+	"devDependencies": {
+		"@types/node": "^24.0.0",
+		"typescript": "^7.0.2",
+		"vite": "^7.0.0",
+		"wrangler": "^4.164.0"
+	},
+	"cloudflare": {
+		"bindings": {
+			"ADMIN_KEY": {
+				"description": "登录管理页 /admin 的管理员密钥，请设置为足够长的随机字符串"
+			}
+		}
+	}
+}

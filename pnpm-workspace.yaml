@@ -1,0 +1,3 @@
+# 服务端独立维护依赖与锁文件，以支持 Cloudflare Workers 单目录构建与一键部署。
+onlyBuiltDependencies:
+  - esbuild

@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+      - name: Install dependencies
+        run: mise run install
+      - name: Generate Cloudflare types
+        run: mise run cf-types
+      - name: Lint and typecheck
+        run: mise run check
+      - name: Run tests
+        run: mise run test
+      - name: Build assets
+        run: mise run build
+      - name: Dry-run Worker deploy
+        run: pnpm --dir packages/server exec wrangler deploy --dry-run --outdir /tmp/worker

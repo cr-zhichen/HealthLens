@@ -1,0 +1,10 @@
+{
+	"name": "healthlens-workspace",
+	"private": true,
+	"type": "module",
+	"packageManager": "pnpm@10.17.0",
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.8",
+		"typescript": "^7.0.2"
+	}
+}

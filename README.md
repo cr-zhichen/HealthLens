@@ -1,0 +1,38 @@
+# HealthLens
+
+HealthLens 是一个自托管、面向 AI 的个人健康数据中心。它通过原生 iOS 应用同步 Apple Health 健康数据，并在用户自己的 Cloudflare 账号中提供健康数据看板与远程 MCP 服务，让不同的 AI Agent 在授权范围内查询、分析健康状态，并在数据过期时主动请求手机刷新。项目由服务端（`packages/server`）和 iOS 客户端（`ios`）组成，适合希望完全掌控个人健康数据并与 AI 持续协作的用户。
+
+## 服务端部署
+
+### 一键部署
+
+点击下方按钮，将 HealthLens 服务端直接部署到你自己的 Cloudflare 账号。部署向导会自动创建所需的存储资源，并引导你设置管理员密钥。
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cr-zhichen/HealthLens/tree/main/packages/server)
+
+### Fork 仓库自动部署
+
+1. Fork 本仓库到你的 GitHub 账号。
+2. 在 Cloudflare 控制台新建 Worker 并连接该仓库。
+3. 将 **Root directory** 设为 `packages/server`，**Build command** 设为 `pnpm run build`，**Deploy command** 设为 `npx wrangler deploy`，生产分支设为 `main`。
+4. 在 Worker 的环境变量中配置下表所需的密钥。
+
+## 配置项
+
+在 Cloudflare Worker 的 **Variables and Secrets** 中设置以下项目：
+
+| 名称           | 作用                                                          | 默认值                |
+| -------------- | ------------------------------------------------------------- | --------------------- |
+| `ADMIN_KEY`    | 登录管理页 `/admin` 的管理员密钥，必填                        | 无                    |
+| `APNS_KEY`     | Apple 推送通知 `.p8` 私钥内容，启用 AI 主动请求同步推送时填写 | 无                    |
+| `APNS_KEY_ID`  | Apple 推送密钥 ID                                             | 无                    |
+| `APNS_TEAM_ID` | Apple 开发者团队 ID                                           | 无                    |
+| `APNS_TOPIC`   | iOS 客户端 Bundle ID                                          | `cn.ccrui.healthlens` |
+
+## 更新
+
+通过 Fork 自动部署的实例，在 GitHub 同步上游更新到 `main` 分支后，Cloudflare 会自动构建并发布新版本。
+
+## 许可证
+
+本项目基于 [MIT License](./LICENSE) 开源。

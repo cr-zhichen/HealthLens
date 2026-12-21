@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.DS_Store
+
+# iOS build artifacts
+ios/build/
+ios/DerivedData/
+*.xcuserdata/
+*.ipa
+*.dSYM.zip

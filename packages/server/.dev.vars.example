@@ -1,0 +1,8 @@
+# 登录管理页 /admin 的管理员密钥（本地开发用）
+ADMIN_KEY=replace-with-a-long-random-secret
+
+# Apple APNs 推送凭证（仅在启用 AI 主动请求同步推送时需要）
+APNS_KEY=
+APNS_KEY_ID=
+APNS_TEAM_ID=
+APNS_TOPIC=cn.ccrui.healthlens

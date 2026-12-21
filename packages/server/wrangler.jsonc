@@ -1,0 +1,37 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "healthlens",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-01",
+	// 限制出站 fetch 仅访问公网地址，避免 OAuth 元数据拉取触发 SSRF
+	"compatibility_flags": ["global_fetch_strictly_public"],
+	// 自动部署时保留 Cloudflare 控制台与 CLI 中配置的环境变量和密钥
+	"keep_vars": true,
+	"build": {
+		"command": "pnpm run build"
+	},
+	"assets": {
+		"directory": "./dist/client",
+		"binding": "ASSETS",
+		"not_found_handling": "single-page-application",
+		"run_worker_first": [
+			"/api/*",
+			"/admin*",
+			"/mcp*",
+			"/authorize*",
+			"/oauth/*",
+			"/.well-known/*"
+		]
+	},
+	"observability": {
+		"enabled": true,
+		"logs": {
+			// 关闭请求级日志，避免记录 URL 中的敏感令牌
+			"invocation_logs": false
+		}
+	},
+	// 数据库、OAuth 状态与原始归档存储；省略个人账号 ID，由 Wrangler 自动创建并复用
+	"d1_databases": [{ "binding": "DB" }],
+	"kv_namespaces": [{ "binding": "OAUTH_KV" }],
+	"r2_buckets": [{ "binding": "STORAGE" }]
+}

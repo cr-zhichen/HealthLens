@@ -1,0 +1,6 @@
+# 服务端单独安装依赖：一键部署与 Cloudflare 自动构建只使用 packages/server 目录。
+packages:
+  - "."
+onlyBuiltDependencies:
+  - esbuild
+  - workerd
