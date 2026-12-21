@@ -191,7 +191,7 @@
 				TargetAttributes = {
 					88A8CC93FB3FAC4E0E88B336 = {
 						DevelopmentTeam = M3J48DUX7Q;
-						SystemCapabilities = "[\"com.apple.BackgroundModes\": [\"enabled\": 1], \"com.apple.Push\": [\"enabled\": 1], \"com.apple.HealthKit\": [\"enabled\": 1]]";
+						SystemCapabilities = "[\"com.apple.Push\": [\"enabled\": 1], \"com.apple.BackgroundModes\": [\"enabled\": 1], \"com.apple.HealthKit\": [\"enabled\": 1]]";
 					};
 					A2E5BC0E648D88881D396EEB = {
 						DevelopmentTeam = M3J48DUX7Q;
