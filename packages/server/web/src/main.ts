@@ -134,7 +134,7 @@ function copyText(text: string, msg: string) {
 	}
 }
 
-const brandSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>`;
+const brandSvg = `<svg width="16" height="16" viewBox="0 0 100 100" fill="none" stroke="currentColor" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="50" cy="50" r="32"/><path d="M30 50H40L46 36.5L54 63.5L60 50H70"/></svg>`;
 
 // 主应用状态
 let categories: CategoryMeta[] = [];
@@ -355,7 +355,7 @@ function renderLoginPage(errorMsg = "") {
 		<div class="auth-wrap">
 			<div class="card" style="padding:26px">
 				<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
-					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>HealthLens</span></div>
+					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
 					${themeButtonHtml()}
 				</div>
 				<h1 style="margin:0 0 4px;font-size:20px">设置新密码</h1>
@@ -383,11 +383,11 @@ function renderLoginPage(errorMsg = "") {
 		<div class="auth-wrap">
 			<div class="card" style="padding:26px">
 				<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
-					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>HealthLens</span></div>
+					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
 					${themeButtonHtml()}
 				</div>
 				<h1 style="margin:0 0 4px;font-size:20px">登录</h1>
-				<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">登录你的 HealthLens 个人健康数据中心。</p>
+				<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">登录你的健康透镜个人健康数据中心。</p>
 				${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
 				<form id="login-form">
 					<div style="margin-bottom:14px">
@@ -506,7 +506,7 @@ function renderShell() {
 		<div class="web-shell">
 			<header class="web-header">
 				<div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
-					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>HealthLens</span></div>
+					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
 					<nav class="web-nav" aria-label="用户控制台导航">
 						${tabs
 							.map(
@@ -1149,7 +1149,7 @@ async function openPairingModal() {
 				<h3 style="margin:0;font-size:17px">添加设备</h3>
 				<span class="badge warn num" id="pair-countdown">10 分钟内有效</span>
 			</div>
-			<p style="margin:0 0 16px;font-size:13px;color:var(--muted)">打开 iPhone 上的 HealthLens 扫描下方二维码，或手动输入配对码。</p>
+			<p style="margin:0 0 16px;font-size:13px;color:var(--muted)">打开 iPhone 上的「健康透镜」扫描下方二维码，或手动输入配对码。</p>
 			<div style="display:flex;flex-direction:column;align-items:center;gap:12px;padding:16px;border-radius:var(--radius);background:var(--surface-2);border:1px solid var(--border)">
 				<div class="qr-frame" style="padding:10px;background:#fff;border-radius:10px;border:1px solid #e4e4e7">${pair.qrSvg}</div>
 				<div id="pair-code-text" class="mono" style="font-size:20px;font-weight:700;letter-spacing:.16em" data-pair-uri="${escapeHtml(pair.pairUri)}">${escapeHtml(pair.code)}</div>

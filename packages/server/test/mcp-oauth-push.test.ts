@@ -59,12 +59,16 @@ describe("OAuth 2.1, Remote MCP isolation, analytics math, and AI active sync", 
 			})
 		).json()) as { deviceToken: string };
 
-		const today = new Date().toISOString().slice(0, 10);
+		const fmtShanghaiDate = new Intl.DateTimeFormat("en-CA", {
+			timeZone: "Asia/Shanghai",
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit",
+		});
+		const today = fmtShanghaiDate.format(new Date());
 		const dailyMetrics = [];
 		for (let i = 0; i < 14; i++) {
-			const dt = new Date(Date.now() - i * 86400_000)
-				.toISOString()
-				.slice(0, 10);
+			const dt = fmtShanghaiDate.format(new Date(Date.now() - i * 86400_000));
 			// Last 7 days avg ~65, previous 7 days avg ~55
 			const val = i < 7 ? 65 : 55;
 			dailyMetrics.push({

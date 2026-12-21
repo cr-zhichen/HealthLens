@@ -216,7 +216,7 @@ struct OnboardingView: View {
             PanelCard {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("HealthLens")
+                        Text("健康透镜")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -267,7 +267,7 @@ struct OnboardingView: View {
 
     private func handleScanned(_ raw: String) {
         guard let parsed = PairingLinkParser.parse(qrOrText: raw) else {
-            errorMessage = "未识别到有效的 HealthLens 配对二维码"
+            errorMessage = "未识别到有效的健康透镜配对二维码"
             return
         }
         serverURL = parsed.serverURL

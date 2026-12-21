@@ -1,12 +1,12 @@
-# HealthLens
+# 健康透镜 · HealthLens
 
-HealthLens 是一个自托管、面向 AI 的个人健康数据中心。它通过原生 iOS 应用同步 Apple Health 健康数据，并在用户自己的 Cloudflare 账号中提供健康数据看板与远程 MCP 服务，让不同的 AI 应用在授权范围内查询、分析健康状态，并在数据过期时主动请求手机刷新。项目由服务端（`packages/server`）和 iOS 客户端（`ios`）组成，适合希望完全掌控个人健康数据并与 AI 持续协作的用户。
+健康透镜是一个自托管、面向 AI 的个人健康数据中心。它通过原生 iOS 应用同步 Apple Health 健康数据，并在用户自己的 Cloudflare 账号中提供健康数据看板与远程 MCP 服务，让不同的 AI 应用在授权范围内查询、分析健康状态，并在数据过期时主动请求手机刷新。项目由服务端（`packages/server`）和 iOS 客户端（`ios`）组成，适合希望完全掌控个人健康数据并与 AI 持续协作的用户。
 
 ## 服务端部署
 
 ### 一键部署
 
-点击下方按钮，将 HealthLens 服务端直接部署到你自己的 Cloudflare 账号。部署向导会自动创建所需的存储资源，并引导你设置管理员密钥。
+点击下方按钮，将健康透镜服务端直接部署到你自己的 Cloudflare 账号。部署向导会自动创建所需的存储资源，并引导你设置管理员密钥。
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cr-zhichen/HealthLens/tree/main/packages/server)
 
@@ -21,7 +21,7 @@ HealthLens 是一个自托管、面向 AI 的个人健康数据中心。它通�
 
 1. 访问服务端 `/admin`，使用 `ADMIN_KEY` 登录管理台并创建个人用户账号。
 2. 使用创建的账号登录首页并完成首次密码修改。
-3. 在「设备与同步」中点击「添加设备」，打开 HealthLens iOS 客户端扫描二维码完成配对，随后选择需要同步的健康分类并授权 Apple 健康读取权限。
+3. 在「设备与同步」中点击「添加设备」，打开 iPhone 上的「健康透镜」扫描二维码完成配对，随后选择需要同步的健康分类并授权 Apple 健康读取权限。
 
 ## 接入 AI 应用
 

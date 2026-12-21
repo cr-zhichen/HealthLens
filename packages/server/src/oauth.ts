@@ -131,7 +131,7 @@ export function providerFor(
 			resourceMetadata: {
 				resource: `${origin}/mcp`,
 				authorization_servers: [origin],
-				resource_name: "HealthLens",
+				resource_name: "健康透镜",
 			},
 			// 持续使用保持有效，连续 30 天未访问需重新授权
 			refreshTokenTTL: 30 * 24 * 60 * 60,

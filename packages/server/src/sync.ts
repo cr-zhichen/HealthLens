@@ -1172,7 +1172,7 @@ export async function handleWebSyncRequest(
 	const initiator =
 		typeof body.initiator === "string" && body.initiator.trim()
 			? body.initiator.trim().slice(0, 40)
-			: "HealthLens 控制台";
+			: "健康透镜控制台";
 	try {
 		const res = await requestActiveSync(env, {
 			user: session.user,

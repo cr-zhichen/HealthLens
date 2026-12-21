@@ -71,7 +71,7 @@ function renderOpaquePng(svg, size = 1024) {
 }
 
 const args = process.argv.slice(2);
-const selected = args.find((a) => !a.startsWith("--")) ?? "01-ink-pulse";
+const selected = args.find((a) => !a.startsWith("--")) ?? "app-icon";
 const previewIdx = args.indexOf("--all-previews");
 const previewDir = previewIdx >= 0 ? args[previewIdx + 1] : null;
 

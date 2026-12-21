@@ -3,7 +3,7 @@
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
-	"description": "HealthLens 服务端：个人健康数据存储、看板与远程 MCP 服务",
+	"description": "健康透镜服务端：个人健康数据存储、看板与远程 MCP 服务",
 	"license": "MIT",
 	"packageManager": "pnpm@10.17.0",
 	"scripts": {

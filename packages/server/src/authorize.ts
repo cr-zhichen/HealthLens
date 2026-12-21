@@ -185,7 +185,7 @@ function renderConsentHtml(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>授权 ${name} · HealthLens</title>
+<title>授权 ${name} · 健康透镜</title>
 <style>
 	:root {
 		color-scheme: light dark;
@@ -266,7 +266,7 @@ function renderConsentHtml(
 	<div class="pair">
 		<span class="box">${escapeHtml(initialChar(details.clientName))}</span>
 		<span class="line"></span>
-		<span class="box hl">H</span>
+		<span class="box hl" aria-label="健康透镜"><svg width="24" height="24" viewBox="0 0 100 100" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><circle cx="50" cy="50" r="31"/><path d="M31 50H40.5L46 37L54 63L59.5 50H69"/></svg></span>
 	</div>
 	<h1>${name} 想要访问你的健康数据</h1>
 	<div class="sub">${publisher} · 授权后返回 <strong>${escapeHtml(details.redirectHost)}</strong></div>
@@ -341,7 +341,7 @@ function errorPage(message: string, status = 400): Response {
 	return htmlResponse(
 		`<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>无法完成授权 · HealthLens</title></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>无法完成授权 · 健康透镜</title></head>
 <body style="font-family:-apple-system,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px;background:#fafafa;color:#18181b">
 	<main style="max-width:420px;background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:24px">
 		<h1 style="margin:0 0 8px;font-size:20px">无法完成授权</h1>

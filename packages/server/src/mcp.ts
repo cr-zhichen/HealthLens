@@ -22,7 +22,7 @@ import {
 } from "./taxonomy.ts";
 import type { AgentGrantRow, AppEnv, CategoryId, UserRow } from "./types.ts";
 
-const MCP_INSTRUCTIONS = `HealthLens 是用户的自托管个人健康数据中心，所有统计计算均在服务端完成，仅返回当前授权范围内的健康指标。
+const MCP_INSTRUCTIONS = `健康透镜（HealthLens）是用户的自托管个人健康数据中心，所有统计计算均在服务端完成，仅返回当前授权范围内的健康指标。
 
 使用建议：
 1. 优先调用 get_health_overview 了解用户近期整体状态（睡眠、心率/HRV、活动、体征、运动及数据新鲜度）。
@@ -157,7 +157,7 @@ function buildMcpServer(
 					)
 					.join("、");
 				return errorResult(
-					`无权读取以下未授权的健康指标：${deniedNames}。请提醒用户在 HealthLens 控制台的「AI 应用」中调整授权范围。`,
+					`无权读取以下未授权的健康指标：${deniedNames}。请提醒用户在健康透镜控制台的「AI 应用」中调整授权范围。`,
 				);
 			}
 			return jsonTextResult(result);
@@ -424,7 +424,7 @@ function buildMcpServer(
 			await touchUsage();
 			if (grant.can_request_sync !== 1) {
 				return errorResult(
-					"当前应用没有请求手机同步的权限，请提醒用户在 HealthLens 控制台的「AI 应用」中开启「允许请求同步」。",
+					"当前应用没有请求手机同步的权限，请提醒用户在健康透镜控制台的「AI 应用」中开启「允许请求同步」。",
 				);
 			}
 			try {

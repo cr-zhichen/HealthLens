@@ -80,7 +80,7 @@ export function mountAdminApp(
 						<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
 							<div class="brand">
 								<span class="brand-logo"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
-								<span>HealthLens 管理后台</span>
+								<span>健康透镜 管理后台</span>
 							</div>
 							${helpers.themeButtonHtml()}
 						</div>
@@ -121,7 +121,7 @@ export function mountAdminApp(
 				<div class="web-header">
 					<div class="brand">
 						<span class="brand-logo"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
-						<span>HealthLens 管理后台</span>
+						<span>健康透镜 管理后台</span>
 						<span class="badge">默认关闭公开注册</span>
 					</div>
 					<div style="display:flex;align-items:center;gap:12px">
