@@ -1,6 +1,7 @@
 [tools]
 node = "24.16.0"
 pnpm = "10.17.0"
+python = "3.13.14"
 xcodegen = { version = "2.46.0", os = ["macos"] }
 
 [tasks.install]
@@ -56,3 +57,43 @@ xcodebuild test -quiet -project ios/HealthLens.xcodeproj -scheme HealthLens -des
 [tasks.deploy]
 description = "构建并部署服务端到 Cloudflare Workers"
 run = "pnpm --dir packages/server run deploy"
+
+[tasks.prepare-ios-signing]
+description = "为 TestFlight 构建准备临时签名配置（仅 GitHub Actions）"
+run = "python3 ios/scripts/ios_signing.py prepare"
+
+[tasks.clean-ios-signing]
+description = "清理 TestFlight 临时签名配置"
+run = "python3 ios/scripts/ios_signing.py clean"
+
+[tasks.build-testflight]
+description = "归档并导出 TestFlight 内部测试 IPA（需先准备签名配置）"
+run = """
+set -eu
+VERSION="${1:?缺少版本号}"
+BUILD="${2:?缺少构建号}"
+SIGN_DIR="$RUNNER_TEMP/healthlens-ios-signing"
+PROFILE=$(python3 -c 'import json, os; print(json.load(open(os.environ["RUNNER_TEMP"] + "/healthlens-ios-signing/state.json"))["profile"])')
+TEAM=$(python3 -c 'import json, os; print(json.load(open(os.environ["RUNNER_TEMP"] + "/healthlens-ios-signing/state.json"))["team"])')
+rm -rf "$RUNNER_TEMP/HealthLens.xcarchive" "$RUNNER_TEMP/ipa"
+xcodebuild archive \
+  -quiet \
+  -project ios/HealthLens.xcodeproj \
+  -scheme HealthLens \
+  -configuration Release \
+  -destination "generic/platform=iOS" \
+  -archivePath "$RUNNER_TEMP/HealthLens.xcarchive" \
+  CODE_SIGN_STYLE=Manual \
+  DEVELOPMENT_TEAM="$TEAM" \
+  "CODE_SIGN_IDENTITY=Apple Distribution" \
+  PROVISIONING_PROFILE_SPECIFIER="$PROFILE" \
+  CODE_SIGN_ENTITLEMENTS="$SIGN_DIR/HealthLens.entitlements" \
+  MARKETING_VERSION="$VERSION" \
+  CURRENT_PROJECT_VERSION="$BUILD"
+xcodebuild -exportArchive \
+  -quiet \
+  -archivePath "$RUNNER_TEMP/HealthLens.xcarchive" \
+  -exportOptionsPlist "$SIGN_DIR/ExportOptions.plist" \
+  -exportPath "$RUNNER_TEMP/ipa"
+ls -lh "$RUNNER_TEMP/ipa"/*.ipa
+"""

@@ -37,7 +37,7 @@ def export_options(profile: dict) -> dict:
         raise ValueError("请启用正式环境推送后重新生成描述文件")
     if not entitlements.get("com.apple.developer.healthkit"):
         raise ValueError("描述文件缺少 HealthKit 权限")
-    if profile["ExpirationDate"] <= datetime.datetime.now(datetime.UTC).replace(tzinfo=None):
+    if profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
         raise ValueError("描述文件已过期，请重新生成")
     uuid.UUID(profile["UUID"])
     return {
@@ -64,7 +64,7 @@ def main() -> None:
     state = directory / "state.json"
     entitlements_path = ROOT / "HealthLens/HealthLens.entitlements"
 
-    if sys.argv[1] == "clean":
+    if len(sys.argv) > 1 and sys.argv[1] == "clean":
         if state.exists():
             saved = json.loads(state.read_text())
             security("list-keychains", "-d", "user", "-s", *saved["keychains"])
@@ -86,7 +86,7 @@ def main() -> None:
     options = export_options(profile)
     identifier = options["provisioningProfiles"][BUNDLE]
     keychains = shlex.split(security("list-keychains", "-d", "user").decode())
-    state.write_text(json.dumps({"keychains": keychains, "profile": identifier}))
+    state.write_text(json.dumps({"keychains": keychains, "profile": identifier, "team": options["teamID"]}))
 
     password = secrets.token_hex(32)
     security("create-keychain", "-p", password, str(keychain))

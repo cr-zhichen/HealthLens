@@ -1,0 +1,71 @@
+name: TestFlight
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的版本标签或分支（例如 v0.1.0）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    name: Build and upload to TestFlight
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.3"
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: python
+          cache_key_prefix: mise-testflight
+      - name: 准备签名
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_APP_PROFILE_BASE64: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
+        run: mise run prepare-ios-signing
+      - name: 构建内部测试包
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          RAW="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          VERSION="${RAW#v}"
+          VERSION="${VERSION%%-*}"
+          if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            VERSION="0.1.0"
+          fi
+          BUILD="${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          mise run build-testflight "$VERSION" "$BUILD"
+      - name: 上传 App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          umask 077
+          mkdir -p ~/.appstoreconnect/private_keys
+          printf '%s\n' "$ASC_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/"AuthKey_$ASC_KEY_ID.p8"
+          xcrun altool --upload-package "$RUNNER_TEMP"/ipa/*.ipa \
+            --api-key "$ASC_KEY_ID" \
+            --api-issuer "$ASC_ISSUER_ID"
+      - name: 清理签名材料与密钥
+        if: always()
+        run: |
+          mise run clean-ios-signing
+          rm -rf ~/.appstoreconnect "$RUNNER_TEMP/HealthLens.xcarchive" "$RUNNER_TEMP/ipa"
