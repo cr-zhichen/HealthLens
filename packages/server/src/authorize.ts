@@ -59,11 +59,16 @@ export async function handleAuthorize(
 
 			const selectedCats = sanitizeCategories(form.getAll("category"));
 			if (selectedCats.length === 0) {
-				return errorPage("请至少选择一项允许读取的健康指标分类后重试。");
+				return errorPage("请至少选择一项允许读取的数据分类后重试。");
 			}
 			const canRequestSync = form.get("canRequestSync") === "on" ? 1 : 0;
 			const canNotifyUser =
 				canRequestSync === 1 && form.get("canNotifyUser") === "on" ? 1 : 0;
+			const canReadExactLocation =
+				selectedCats.includes("location") &&
+				form.get("canReadExactLocation") === "on"
+					? 1
+					: 0;
 
 			const approved = await oauth.approveConsent(request, handle, {
 				scope: selectedCats,
@@ -77,8 +82,8 @@ export async function handleAuthorize(
 			await env.DB.prepare(
 				`INSERT INTO agent_grants (
 					id, user_id, kind, oauth_client_id, display_name, source_domain, redirect_host,
-					allowed_categories_json, can_request_sync, can_notify_user, created_at
-				) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?)`,
+					allowed_categories_json, can_request_sync, can_notify_user, can_read_exact_location, created_at
+				) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 				.bind(
 					connectorId,
@@ -90,6 +95,7 @@ export async function handleAuthorize(
 					JSON.stringify(selectedCats),
 					canRequestSync,
 					canNotifyUser,
+					canReadExactLocation,
 					now,
 				)
 				.run();
@@ -166,19 +172,21 @@ function renderConsentHtml(
 	const publisher = details.clientDomain
 		? `由 <strong>${escapeHtml(details.clientDomain)}</strong> 发布`
 		: "外部客户端应用";
-	const categoryRows = CATEGORIES.map((c) => {
-		const checked = c.defaultEnabled ? "checked" : "";
-		const badge = c.sensitive
-			? '<span class="badge warn">需单独勾选</span>'
-			: `<span class="count">${c.items.length} 项</span>`;
-		return `<label class="choice-row">
+	const categoryRows = CATEGORIES.filter((c) => c.id !== "location")
+		.map((c) => {
+			const checked = c.defaultEnabled ? "checked" : "";
+			const badge = c.sensitive
+				? '<span class="badge warn">需单独勾选</span>'
+				: `<span class="count">${c.items.length} 项</span>`;
+			return `<label class="choice-row">
 			<span class="chk">
 				<input type="checkbox" name="category" value="${c.id}" data-sensitive="${c.sensitive ? "1" : "0"}" ${checked}>
 				<span>${escapeHtml(c.name)}</span>
 			</span>
 			${badge}
 		</label>`;
-	}).join("");
+		})
+		.join("");
 
 	return `<!doctype html>
 <html lang="zh-CN">
@@ -281,6 +289,23 @@ function renderConsentHtml(
 			<button type="button" class="link" id="toggle-regular">全选常规指标</button>
 		</div>
 		<div class="choice-box">${categoryRows}</div>
+		<span class="label">位置权限（可选）</span>
+		<div class="list-card">
+			<label class="list-row">
+				<div>
+					<div class="row-title">允许读取位置与停留</div>
+					<div class="row-desc">读取当前城市、行政区与地点标签，不含历史轨迹。</div>
+				</div>
+				<input type="checkbox" name="category" value="location" id="cb-loc" data-sensitive="1">
+			</label>
+			<label class="list-row">
+				<div>
+					<div class="row-title">允许读取精确坐标</div>
+					<div class="row-desc">关闭时仅返回城市与地点标签，不返回经纬度。</div>
+				</div>
+				<input type="checkbox" name="canReadExactLocation" id="cb-exact-loc" disabled>
+			</label>
+		</div>
 		<span class="label">同步与通知权限</span>
 		<div class="list-card">
 			<label class="list-row">
@@ -308,7 +333,10 @@ function renderConsentHtml(
 <script>
 	const form = document.getElementById("consent-form");
 	const cats = Array.from(form.querySelectorAll('input[name="category"]'));
-	const regular = cats.filter(el => el.dataset.sensitive !== "1");
+	const healthCats = cats.filter(el => el.value !== "location");
+	const regular = healthCats.filter(el => el.dataset.sensitive !== "1");
+	const locCb = document.getElementById("cb-loc");
+	const exactLocCb = document.getElementById("cb-exact-loc");
 	const syncCb = document.getElementById("cb-sync");
 	const notifyCb = document.getElementById("cb-notify");
 	const approveBtn = document.getElementById("btn-approve");
@@ -317,6 +345,12 @@ function renderConsentHtml(
 	function update() {
 		const checked = cats.filter(c => c.checked).length;
 		approveBtn.disabled = checked === 0;
+		if (!locCb.checked) {
+			exactLocCb.checked = false;
+			exactLocCb.disabled = true;
+		} else {
+			exactLocCb.disabled = false;
+		}
 		if (!syncCb.checked) {
 			notifyCb.checked = false;
 			notifyCb.disabled = true;
@@ -327,7 +361,7 @@ function renderConsentHtml(
 	}
 	toggleBtn.addEventListener("click", () => {
 		const allOn = regular.every(c => c.checked);
-		for (const c of cats) c.checked = allOn ? false : c.dataset.sensitive !== "1";
+		for (const c of healthCats) c.checked = allOn ? false : c.dataset.sensitive !== "1";
 		update();
 	});
 	form.addEventListener("change", update);

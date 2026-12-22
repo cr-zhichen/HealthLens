@@ -22,6 +22,8 @@
 		ACD311ED58B047FFABADF7D3 /* SyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F9B40F2A12ABECFE513BC8 /* SyncEngine.swift */; };
 		D2B1B25C3B41D9BCF88CA07F /* PushNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49FC913C46FC1A69A1FF6CB8 /* PushNotificationManager.swift */; };
 		E32EE82D03692BE4D41F06AA /* HealthLensApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFAC4B7A9AFB255F0B5ED4BD /* HealthLensApp.swift */; };
+		E77E952F41508787D25E5207 /* LocationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 762FFF3E5B028A5EC7862FF7 /* LocationManager.swift */; };
+		FC9EC0959B61FA9165C9183A /* LocationModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A470D229BF8CD5EC1C01D96F /* LocationModels.swift */; };
 		FD6B0BFA76EEF01E321C3400 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6CE1DC064D50B95C732A5337 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -45,6 +47,8 @@
 		645C62EC87A5A18BC13CDCF5 /* HealthLensTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = HealthLensTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6CE1DC064D50B95C732A5337 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		703414227D2F9A2EFD569881 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
+		762FFF3E5B028A5EC7862FF7 /* LocationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationManager.swift; sourceTree = "<group>"; };
+		A470D229BF8CD5EC1C01D96F /* LocationModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationModels.swift; sourceTree = "<group>"; };
 		A8C8D04A6C0A9A6A81DEA884 /* SyncStateStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStateStore.swift; sourceTree = "<group>"; };
 		A92D271D0F8C96F06F0DDB0E /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
 		BFAC4B7A9AFB255F0B5ED4BD /* HealthLensApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthLensApp.swift; sourceTree = "<group>"; };
@@ -80,6 +84,7 @@
 			isa = PBXGroup;
 			children = (
 				3BEC273A907B88EC45D1542A /* HealthCategory.swift */,
+				A470D229BF8CD5EC1C01D96F /* LocationModels.swift */,
 				C55C5E3D1CF217ACB8ABABE9 /* SyncModels.swift */,
 			);
 			path = Models;
@@ -99,6 +104,7 @@
 			children = (
 				703414227D2F9A2EFD569881 /* APIClient.swift */,
 				4F5F48533C5351FCCF2D6586 /* HealthKitManager.swift */,
+				762FFF3E5B028A5EC7862FF7 /* LocationManager.swift */,
 				49FC913C46FC1A69A1FF6CB8 /* PushNotificationManager.swift */,
 				40312C9E48C8429DDC5B126E /* SimulatorSampleSeeder.swift */,
 				E9F9B40F2A12ABECFE513BC8 /* SyncEngine.swift */,
@@ -191,7 +197,7 @@
 				TargetAttributes = {
 					88A8CC93FB3FAC4E0E88B336 = {
 						DevelopmentTeam = M3J48DUX7Q;
-						SystemCapabilities = "[\"com.apple.BackgroundModes\": [\"enabled\": 1], \"com.apple.Push\": [\"enabled\": 1], \"com.apple.HealthKit\": [\"enabled\": 1]]";
+						SystemCapabilities = "[\"com.apple.HealthKit\": [\"enabled\": 1], \"com.apple.BackgroundModes\": [\"enabled\": 1], \"com.apple.Push\": [\"enabled\": 1]]";
 					};
 					A2E5BC0E648D88881D396EEB = {
 						DevelopmentTeam = M3J48DUX7Q;
@@ -248,6 +254,8 @@
 				5040F9E3478F18AD1059F96B /* HealthKitManager.swift in Sources */,
 				E32EE82D03692BE4D41F06AA /* HealthLensApp.swift in Sources */,
 				9B0CFB9CB9F4464D23E7EC0E /* KeychainStore.swift in Sources */,
+				E77E952F41508787D25E5207 /* LocationManager.swift in Sources */,
+				FC9EC0959B61FA9165C9183A /* LocationModels.swift in Sources */,
 				91056CF43BDA7530060811D8 /* MainTabView.swift in Sources */,
 				3FBC92CB83AE878A646F0211 /* OnboardingView.swift in Sources */,
 				D2B1B25C3B41D9BCF88CA07F /* PushNotificationManager.swift in Sources */,
@@ -350,7 +358,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = M3J48DUX7Q;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -365,7 +373,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 0.1.2;
+				MARKETING_VERSION = 0.1.3;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -411,7 +419,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = M3J48DUX7Q;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -432,7 +440,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 0.1.2;
+				MARKETING_VERSION = 0.1.3;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;

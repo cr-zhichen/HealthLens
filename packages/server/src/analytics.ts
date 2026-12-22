@@ -4,6 +4,7 @@ import {
 	localDateInTimezone,
 	shiftDate,
 } from "./http.ts";
+import { getLocationContext, type LocationContext } from "./location.ts";
 import {
 	CATEGORY_IDS,
 	METRIC_MAP,
@@ -459,6 +460,7 @@ export async function getHealthOverview(
 	allowedCategories: readonly CategoryId[] = CATEGORY_IDS,
 	targetDate?: string,
 	nowMs = Date.now(),
+	opts: { canReadExactLocation?: boolean } = {},
 ) {
 	const allowed = new Set<CategoryId>(allowedCategories);
 	const today = targetDate ?? localDateInTimezone(nowMs, user.timezone);
@@ -721,6 +723,19 @@ export async function getHealthOverview(
 		};
 	}
 
+	// Location & Stay Context (仅当授权 location 且已有位置上报时返回)
+	let location: LocationContext | null = null;
+	if (allowed.has("location")) {
+		const loc = await getLocationContext(db, user, {
+			includeExact: opts.canReadExactLocation === true,
+			includeVisits: true,
+			nowMs,
+		});
+		if (loc.hasLocation) {
+			location = loc;
+		}
+	}
+
 	return {
 		date: today,
 		timezone: user.timezone,
@@ -730,6 +745,7 @@ export async function getHealthOverview(
 		activity,
 		bodyAndVitals,
 		workouts,
+		location,
 	};
 }
 

@@ -1,0 +1,465 @@
+import * as z from "zod";
+import { readPossiblyGzippedJson } from "./crypto.ts";
+import { authenticateDevice } from "./devices.ts";
+import { formatLocalIso, formatRelativeAge, jsonError } from "./http.ts";
+import { parseJsonCategories } from "./taxonomy.ts";
+import type {
+	AppEnv,
+	LocationLatestRow,
+	LocationVisitRow,
+	UserRow,
+} from "./types.ts";
+
+export const LOCATION_STALE_MINUTES = 60;
+const MAX_RECENT_VISITS = 10;
+const VISIT_RETENTION_MS = 7 * 86_400_000;
+
+const LocationSourceSchema = z.enum([
+	"significant_change",
+	"visit",
+	"geofence_enter",
+	"geofence_exit",
+	"on_demand",
+	"manual",
+]);
+
+const LocationSemanticFields = {
+	latitude: z.number().min(-90).max(90),
+	longitude: z.number().min(-180).max(180),
+	horizontalAccuracyM: z.number().min(0).nullable().optional(),
+	country: z.string().max(64).nullable().optional(),
+	region: z.string().max(64).nullable().optional(),
+	city: z.string().max(64).nullable().optional(),
+	district: z.string().max(64).nullable().optional(),
+	localityDetail: z.string().max(128).nullable().optional(),
+	placeLabel: z.string().max(64).nullable().optional(),
+	locationTimezone: z.string().max(64).nullable().optional(),
+};
+
+const LocationSnapshotInput = z.object({
+	recordedAt: z.number().int(),
+	source: LocationSourceSchema,
+	...LocationSemanticFields,
+});
+
+const LocationVisitInput = z.object({
+	id: z.string().min(1).max(128),
+	arrivalAt: z.number().int(),
+	departureAt: z.number().int().nullable().optional(),
+	...LocationSemanticFields,
+});
+
+const LocationReportSchema = z.object({
+	syncRequestId: z.string().min(1).max(128).nullable().optional(),
+	current: LocationSnapshotInput.optional(),
+	visits: z.array(LocationVisitInput).max(MAX_RECENT_VISITS).default([]),
+	clearVisits: z.boolean().optional(),
+});
+
+function roundCoord(value: number): number {
+	return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+function roundAccuracy(value: number | null | undefined): number | null {
+	if (value === null || value === undefined || !Number.isFinite(value)) {
+		return null;
+	}
+	return Math.round(value * 10) / 10;
+}
+
+function cleanText(value: string | null | undefined): string | null {
+	const trimmed = value?.trim();
+	return trimmed ? trimmed : null;
+}
+
+/**
+ * 接收 iOS 客户端低功耗上报的最新位置与可选简要停留点。
+ * 隐私约束：仅单行覆盖 location_latest、限量裁剪 location_visits，不写 R2 原始归档或 sync_batches，
+ * 也不修改 devices.last_sync_at，避免与 HealthKit 同步新鲜度混淆。
+ */
+export async function handleLocationReport(
+	request: Request,
+	env: AppEnv,
+	nowMs = Date.now(),
+): Promise<Response> {
+	if (request.method !== "POST") {
+		return jsonError("不支持的请求方式", 405);
+	}
+	const auth = await authenticateDevice(request, env.DB);
+	if (auth instanceof Response) return auth;
+	const { device, user } = auth;
+
+	let rawBody: unknown;
+	try {
+		rawBody = await readPossiblyGzippedJson(request);
+	} catch {
+		return jsonError("位置数据格式无效，请重试", 400);
+	}
+	const parsed = LocationReportSchema.safeParse(rawBody);
+	if (!parsed.success) {
+		return jsonError("位置数据字段校验失败，请更新客户端后重试", 400);
+	}
+	const payload = parsed.data;
+	if (
+		!payload.current &&
+		payload.visits.length === 0 &&
+		payload.clearVisits !== true
+	) {
+		return jsonError("位置上报内容为空", 400);
+	}
+
+	const stmts: D1PreparedStatement[] = [
+		env.DB.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").bind(
+			nowMs,
+			device.id,
+		),
+	];
+
+	if (payload.current) {
+		const existing = await env.DB.prepare(
+			"SELECT recorded_at FROM location_latest WHERE user_id = ?",
+		)
+			.bind(user.id)
+			.first<{ recorded_at: number }>();
+
+		const shouldOverwrite =
+			!existing ||
+			payload.current.recordedAt >= existing.recorded_at - 60_000 ||
+			Boolean(payload.syncRequestId);
+
+		if (shouldOverwrite) {
+			const c = payload.current;
+			stmts.push(
+				env.DB.prepare(
+					`INSERT INTO location_latest (
+						user_id, device_id, source, recorded_at, latitude, longitude, horizontal_accuracy_m,
+						country, region, city, district, locality_detail, place_label, location_timezone, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(user_id) DO UPDATE SET
+						device_id = excluded.device_id,
+						source = excluded.source,
+						recorded_at = excluded.recorded_at,
+						latitude = excluded.latitude,
+						longitude = excluded.longitude,
+						horizontal_accuracy_m = excluded.horizontal_accuracy_m,
+						country = excluded.country,
+						region = excluded.region,
+						city = excluded.city,
+						district = excluded.district,
+						locality_detail = excluded.locality_detail,
+						place_label = excluded.place_label,
+						location_timezone = excluded.location_timezone,
+						updated_at = excluded.updated_at`,
+				).bind(
+					user.id,
+					device.id,
+					c.source,
+					c.recordedAt,
+					roundCoord(c.latitude),
+					roundCoord(c.longitude),
+					roundAccuracy(c.horizontalAccuracyM),
+					cleanText(c.country),
+					cleanText(c.region),
+					cleanText(c.city),
+					cleanText(c.district),
+					cleanText(c.localityDetail),
+					cleanText(c.placeLabel),
+					cleanText(c.locationTimezone),
+					nowMs,
+				),
+			);
+		}
+	}
+
+	if (payload.clearVisits === true) {
+		stmts.push(
+			env.DB.prepare("DELETE FROM location_visits WHERE user_id = ?").bind(
+				user.id,
+			),
+		);
+	} else if (payload.visits.length > 0) {
+		for (const v of payload.visits) {
+			stmts.push(
+				env.DB.prepare(
+					`INSERT INTO location_visits (
+						id, user_id, device_id, arrival_at, departure_at, latitude, longitude, horizontal_accuracy_m,
+						country, region, city, district, locality_detail, place_label, location_timezone, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(user_id, id) DO UPDATE SET
+						device_id = excluded.device_id,
+						arrival_at = excluded.arrival_at,
+						departure_at = COALESCE(excluded.departure_at, location_visits.departure_at),
+						latitude = excluded.latitude,
+						longitude = excluded.longitude,
+						horizontal_accuracy_m = excluded.horizontal_accuracy_m,
+						country = COALESCE(excluded.country, location_visits.country),
+						region = COALESCE(excluded.region, location_visits.region),
+						city = COALESCE(excluded.city, location_visits.city),
+						district = COALESCE(excluded.district, location_visits.district),
+						locality_detail = COALESCE(excluded.locality_detail, location_visits.locality_detail),
+						place_label = COALESCE(excluded.place_label, location_visits.place_label),
+						location_timezone = COALESCE(excluded.location_timezone, location_visits.location_timezone),
+						updated_at = excluded.updated_at`,
+				).bind(
+					v.id,
+					user.id,
+					device.id,
+					v.arrivalAt,
+					v.departureAt ?? null,
+					roundCoord(v.latitude),
+					roundCoord(v.longitude),
+					roundAccuracy(v.horizontalAccuracyM),
+					cleanText(v.country),
+					cleanText(v.region),
+					cleanText(v.city),
+					cleanText(v.district),
+					cleanText(v.localityDetail),
+					cleanText(v.placeLabel),
+					cleanText(v.locationTimezone),
+					nowMs,
+				),
+			);
+		}
+		// 仅保留最近 7 天内最多 10 条简要停留点，避免演变为历史轨迹
+		stmts.push(
+			env.DB.prepare(
+				"DELETE FROM location_visits WHERE user_id = ? AND arrival_at < ?",
+			).bind(user.id, nowMs - VISIT_RETENTION_MS),
+			env.DB.prepare(
+				`DELETE FROM location_visits
+				 WHERE user_id = ?
+				   AND id NOT IN (
+				     SELECT id FROM location_visits
+				     WHERE user_id = ?
+				     ORDER BY arrival_at DESC
+				     LIMIT ?
+				   )`,
+			).bind(user.id, user.id, MAX_RECENT_VISITS),
+		);
+	}
+
+	if (payload.syncRequestId) {
+		const reqRow = await env.DB.prepare(
+			"SELECT id, requested_categories_json, status, uploaded_count FROM sync_requests WHERE id = ? AND user_id = ?",
+		)
+			.bind(payload.syncRequestId, user.id)
+			.first<{
+				id: string;
+				requested_categories_json: string;
+				status: string;
+				uploaded_count: number;
+			}>();
+		if (reqRow) {
+			const reqCats = parseJsonCategories(reqRow.requested_categories_json);
+			const locCount = Math.max(
+				1,
+				(payload.current ? 1 : 0) + payload.visits.length,
+			);
+			if (reqCats.length === 1 && reqCats[0] === "location") {
+				stmts.push(
+					env.DB.prepare(
+						`UPDATE sync_requests
+						 SET status = 'completed', uploaded_count = ?, completed_at = ?, updated_at = ?, note = '已刷新最新位置'
+						 WHERE id = ? AND user_id = ?`,
+					).bind(locCount, nowMs, nowMs, reqRow.id, user.id),
+				);
+			} else if (reqRow.status !== "completed") {
+				stmts.push(
+					env.DB.prepare(
+						`UPDATE sync_requests
+						 SET uploaded_count = uploaded_count + ?, updated_at = ?
+						 WHERE id = ? AND user_id = ?`,
+					).bind(locCount, nowMs, reqRow.id, user.id),
+				);
+			}
+		}
+	}
+
+	await env.DB.batch(stmts);
+	return Response.json({ ok: true, updatedAt: nowMs });
+}
+
+export interface LocationFreshness {
+	recordedAt: number | null;
+	recordedLocal: string | null;
+	updatedAt: number | null;
+	updatedLocal: string | null;
+	ageMinutes: number | null;
+	ageText: string;
+	isStale: boolean;
+	deviceName: string | null;
+}
+
+export interface LocationSnapshotView {
+	country: string | null;
+	region: string | null;
+	city: string | null;
+	district: string | null;
+	placeLabel: string | null;
+	locationTimezone: string | null;
+	source: string;
+	localityDetail?: string | null;
+	latitude?: number;
+	longitude?: number;
+	horizontalAccuracyM?: number | null;
+}
+
+export interface LocationVisitView {
+	arrivalAt: number;
+	arrivalLocal: string | null;
+	departureAt: number | null;
+	departureLocal: string | null;
+	durationMin: number;
+	isOngoing: boolean;
+	country: string | null;
+	region: string | null;
+	city: string | null;
+	district: string | null;
+	placeLabel: string | null;
+	locationTimezone: string | null;
+	localityDetail?: string | null;
+	latitude?: number;
+	longitude?: number;
+	horizontalAccuracyM?: number | null;
+}
+
+export interface LocationContext {
+	hasLocation: boolean;
+	precision: "semantic" | "exact";
+	freshness: LocationFreshness;
+	current: LocationSnapshotView | null;
+	recentVisits?: LocationVisitView[];
+}
+
+/**
+ * 读取用户当前位置与近期简要停留点上下文。
+ * includeExact 默认为 false（fail-closed）：未显式放行时绝不构造经纬度、精度或街道/POI 明细字段。
+ */
+export async function getLocationContext(
+	db: D1Database,
+	user: UserRow,
+	opts: {
+		includeExact?: boolean;
+		includeVisits?: boolean;
+		nowMs?: number;
+	} = {},
+): Promise<LocationContext> {
+	const includeExact = opts.includeExact === true;
+	const includeVisits = opts.includeVisits !== false;
+	const now = opts.nowMs ?? Date.now();
+
+	const latestRow = await db
+		.prepare(
+			`SELECT l.*, d.name AS device_name
+			 FROM location_latest l
+			 LEFT JOIN devices d ON d.id = l.device_id
+			 WHERE l.user_id = ?`,
+		)
+		.bind(user.id)
+		.first<LocationLatestRow & { device_name: string | null }>();
+
+	const visitRows = includeVisits
+		? (
+				await db
+					.prepare(
+						`SELECT * FROM location_visits
+						 WHERE user_id = ? AND arrival_at >= ?
+						 ORDER BY arrival_at DESC
+						 LIMIT ?`,
+					)
+					.bind(user.id, now - VISIT_RETENTION_MS, MAX_RECENT_VISITS)
+					.all<LocationVisitRow>()
+			).results
+		: [];
+
+	if (!latestRow && visitRows.length === 0) {
+		return {
+			hasLocation: false,
+			precision: includeExact ? "exact" : "semantic",
+			freshness: {
+				recordedAt: null,
+				recordedLocal: null,
+				updatedAt: null,
+				updatedLocal: null,
+				ageMinutes: null,
+				ageText: "尚未上报位置",
+				isStale: true,
+				deviceName: null,
+			},
+			current: null,
+		};
+	}
+
+	const recordedAt = latestRow?.recorded_at ?? null;
+	const updatedAt = latestRow?.updated_at ?? null;
+	const ageMinutes =
+		recordedAt !== null
+			? Math.max(0, Math.floor((now - recordedAt) / 60_000))
+			: null;
+
+	const current: LocationSnapshotView | null = latestRow
+		? {
+				country: latestRow.country,
+				region: latestRow.region,
+				city: latestRow.city,
+				district: latestRow.district,
+				placeLabel: latestRow.place_label,
+				locationTimezone: latestRow.location_timezone,
+				source: latestRow.source,
+				...(includeExact
+					? {
+							localityDetail: latestRow.locality_detail,
+							latitude: latestRow.latitude,
+							longitude: latestRow.longitude,
+							horizontalAccuracyM: latestRow.horizontal_accuracy_m,
+						}
+					: {}),
+			}
+		: null;
+
+	const recentVisits: LocationVisitView[] = visitRows.map((v) => ({
+		arrivalAt: v.arrival_at,
+		arrivalLocal: formatLocalIso(v.arrival_at, user.timezone),
+		departureAt: v.departure_at,
+		departureLocal: formatLocalIso(v.departure_at, user.timezone),
+		durationMin: Math.max(
+			0,
+			Math.round(((v.departure_at ?? now) - v.arrival_at) / 60_000),
+		),
+		isOngoing: v.departure_at === null,
+		country: v.country,
+		region: v.region,
+		city: v.city,
+		district: v.district,
+		placeLabel: v.place_label,
+		locationTimezone: v.location_timezone,
+		...(includeExact
+			? {
+					localityDetail: v.locality_detail,
+					latitude: v.latitude,
+					longitude: v.longitude,
+					horizontalAccuracyM: v.horizontal_accuracy_m,
+				}
+			: {}),
+	}));
+
+	return {
+		hasLocation: latestRow !== null || recentVisits.length > 0,
+		precision: includeExact ? "exact" : "semantic",
+		freshness: {
+			recordedAt,
+			recordedLocal: formatLocalIso(recordedAt, user.timezone),
+			updatedAt,
+			updatedLocal: formatLocalIso(updatedAt, user.timezone),
+			ageMinutes,
+			ageText:
+				recordedAt !== null
+					? formatRelativeAge(recordedAt, now)
+					: "尚未上报位置",
+			isStale: ageMinutes === null || ageMinutes > LOCATION_STALE_MINUTES,
+			deviceName: latestRow?.device_name ?? null,
+		},
+		current,
+		...(recentVisits.length > 0 ? { recentVisits } : {}),
+	};
+}

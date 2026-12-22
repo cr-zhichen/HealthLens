@@ -44,9 +44,14 @@
 	<string>健康透镜仅在模拟器验收环境中写入示例健康数据以验证同步流程。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>扫描网页控制台上的配对二维码以连接你的健康透镜服务器。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>开启「位置与停留」后，健康透镜会识别所在城市、行政区及常用地点标签，并同步到你自托管的服务器。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>允许「始终」访问位置后，健康透镜可在后台低功耗记录城市变化与停留地点，并在 AI 应用请求时刷新当前位置，不记录连续轨迹。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
+		<string>location</string>
 		<string>processing</string>
 		<string>remote-notification</string>
 	</array>

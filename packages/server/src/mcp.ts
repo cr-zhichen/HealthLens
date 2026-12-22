@@ -15,6 +15,7 @@ import {
 	queryMetricSeries,
 } from "./analytics.ts";
 import { formatLocalIso } from "./http.ts";
+import { getLocationContext } from "./location.ts";
 import { requestActiveSync } from "./sync.ts";
 import {
 	CATEGORY_IDS,
@@ -23,13 +24,14 @@ import {
 } from "./taxonomy.ts";
 import type { AgentGrantRow, AppEnv, CategoryId, UserRow } from "./types.ts";
 
-const MCP_INSTRUCTIONS = `健康透镜（HealthLens）是用户的自托管个人健康数据中心，所有统计计算均在服务端完成，仅返回当前授权范围内的健康指标。
+const MCP_INSTRUCTIONS = `健康透镜（HealthLens）是用户的自托管个人健康数据中心，所有统计计算均在服务端完成，仅返回当前授权范围内的健康指标与可选位置上下文。
 
 使用建议：
-1. 优先调用 get_health_overview 了解用户近期整体状态（睡眠、心率/HRV、活动、体征、运动及数据新鲜度）。
-2. 如果返回的 freshness.isStale 为 true 且需要最新数据，可调用 request_data_sync 请求手机刷新（需用户授予同步权限），随后通过 get_sync_status 查询同步是否完成。
-3. 查询指标时间序列用 query_metric_series；深度分析睡眠用 analyze_sleep；分析运动训练用 analyze_workouts；对比周期变化与 90 天个人基线用 compare_trends_and_baseline；查看血压/血糖/体成分/症状/正念等离散记录用 query_health_records。
-4. 严格尊重用户的指标授权边界：未授权的分类不要反复请求。`;
+1. 优先调用 get_health_overview 了解用户近期整体状态（睡眠、心率/HRV、活动、体征、运动、位置上下文及数据新鲜度）。
+2. 如需单独查看当前所在城市、行政区、自定义地点标签或近期停留点，调用 get_location_context（需授权 location 分类；未授权精确坐标时仅返回语义位置）。
+3. 如果返回的 freshness.isStale 为 true 且需要最新数据，可调用 request_data_sync 请求手机刷新（仅刷新位置可传 categories: ["location"]，锁屏也可后台获取），随后通过 get_sync_status 查询同步是否完成。
+4. 查询指标时间序列用 query_metric_series；深度分析睡眠用 analyze_sleep；分析运动训练用 analyze_workouts；对比周期变化与 90 天个人基线用 compare_trends_and_baseline；查看血压/血糖/体成分/症状/正念等离散记录用 query_health_records。
+5. 严格尊重用户的指标授权边界：未授权的分类不要反复请求。`;
 
 /** 递归移除对象中值为 null / undefined 的空字段，减少大模型读取无数据字段的 Token 消耗。 */
 function pruneNulls(value: unknown): unknown {
@@ -85,6 +87,8 @@ function buildMcpServer(
 
 	const allowedCategories = parseJsonCategories(grant.allowed_categories_json);
 	const allowedSet = new Set<CategoryId>(allowedCategories);
+	const canReadExactLocation =
+		allowedSet.has("location") && grant.can_read_exact_location === 1;
 
 	async function touchUsage(): Promise<void> {
 		await env.DB.prepare(
@@ -116,6 +120,8 @@ function buildMcpServer(
 				user,
 				allowedCategories,
 				date,
+				Date.now(),
+				{ canReadExactLocation },
 			);
 			return jsonTextResult({
 				authorizedCategories: allowedCategories,
@@ -350,6 +356,35 @@ function buildMcpServer(
 	);
 
 	server.registerTool(
+		"get_location_context",
+		{
+			title: "获取当前位置与停留上下文",
+			description:
+				"获取用户最新一次位置（城市、行政区、自定义地点标签、带时区本地时间与新鲜度）及可选的近期简要停留点，用于结合天气、出行与日常活动上下文。未授予精确坐标权限时绝不返回裸经纬度。",
+			inputSchema: z.object({
+				include_visits: z
+					.boolean()
+					.optional()
+					.describe("是否包含近期简要停留点摘要（默认 true）"),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ include_visits }) => {
+			await touchUsage();
+			if (!allowedSet.has("location")) {
+				return errorResult(
+					"当前授权未包含「位置与停留」分类。请提醒用户在健康透镜控制台的「AI 应用」中开启位置权限。",
+				);
+			}
+			const ctx = await getLocationContext(env.DB, user, {
+				includeExact: canReadExactLocation,
+				includeVisits: include_visits ?? true,
+			});
+			return jsonTextResult(ctx);
+		},
+	);
+
+	server.registerTool(
 		"get_sync_status",
 		{
 			title: "查询设备同步状态与刷新进度",
@@ -399,12 +434,22 @@ function buildMcpServer(
 						}
 					: { id: sync_request_id, status: "not_found" };
 			}
+			const locationFreshness = allowedSet.has("location")
+				? (
+						await getLocationContext(env.DB, user, {
+							includeExact: false,
+							includeVisits: false,
+						})
+					).freshness
+				: null;
 			return jsonTextResult({
 				freshness,
+				locationFreshness,
 				permissions: {
 					allowedCategories,
 					canRequestSync: grant.can_request_sync === 1,
 					canNotifyUser: grant.can_notify_user === 1,
+					canReadExactLocation,
 				},
 				syncRequest: requestStatus,
 			});
@@ -414,10 +459,17 @@ function buildMcpServer(
 	server.registerTool(
 		"request_data_sync",
 		{
-			title: "主动请求手机刷新健康数据",
+			title: "主动请求手机刷新健康数据或位置",
 			description:
-				"当健康数据过期时，尝试通过静默推送唤醒用户的 iPhone 同步最新数据；若手机锁屏无法读取 HealthKit 且用户允许通知，将按免打扰和冷却规则发送解锁同步提醒。调用后可用 get_sync_status 查询完成状态。",
+				"当健康数据或位置缓存过期时，尝试通过静默推送唤醒用户的 iPhone 刷新最新数据；仅刷新位置可传入 categories: ['location']（锁屏也可后台获取，无需打扰用户）。若同步健康数据时手机锁屏无法读取 HealthKit 且用户允许通知，将按免打扰和冷却规则发送解锁同步提醒。调用后可用 get_sync_status 查询完成状态。",
 			inputSchema: z.object({
+				categories: z
+					.array(z.enum(CATEGORY_IDS as [CategoryId, ...CategoryId[]]))
+					.min(1)
+					.optional()
+					.describe(
+						"可选：指定要刷新的已授权分类（如仅刷新位置传 ['location']）；省略时刷新全部已授权分类",
+					),
 				max_age_minutes: z
 					.number()
 					.int()
@@ -431,7 +483,7 @@ function buildMcpServer(
 					.boolean()
 					.optional()
 					.describe(
-						"手机锁屏无法静默同步时，是否请求发送可见解锁提醒（默认 true）",
+						"手机锁屏无法静默同步健康数据时，是否请求发送可见解锁提醒（默认 true；仅刷新位置时自动忽略）",
 					),
 				reason: z
 					.string()
@@ -441,22 +493,38 @@ function buildMcpServer(
 			}),
 			annotations: { readOnlyHint: false, openWorldHint: false },
 		},
-		async ({ max_age_minutes, notify_if_locked, reason }) => {
+		async ({ categories, max_age_minutes, notify_if_locked, reason }) => {
 			await touchUsage();
 			if (grant.can_request_sync !== 1) {
 				return errorResult(
 					"当前应用没有请求手机同步的权限，请提醒用户在健康透镜控制台的「AI 应用」中开启「允许请求同步」。",
 				);
 			}
+			let targetCategories = allowedCategories;
+			if (categories?.length) {
+				const denied = categories.filter((c) => !allowedSet.has(c));
+				if (denied.length > 0) {
+					return errorResult(
+						`无权请求同步未授权的分类：${denied.map(categoryNameOf).join("、")}。`,
+					);
+				}
+				targetCategories = [...new Set(categories)];
+			}
+			const isLocationOnly =
+				targetCategories.length === 1 && targetCategories[0] === "location";
 			try {
 				const res = await requestActiveSync(env, {
 					user,
 					grant,
 					initiatorLabel: grant.display_name,
 					maxAgeMinutes: max_age_minutes ?? 60,
-					categories: allowedCategories,
-					notifyIfLocked: notify_if_locked ?? true,
-					reason: reason ?? "AI 查询需要最新健康数据",
+					categories: targetCategories,
+					notifyIfLocked: isLocationOnly ? false : (notify_if_locked ?? true),
+					reason:
+						reason ??
+						(isLocationOnly
+							? "AI 查询需要最新位置上下文"
+							: "AI 查询需要最新健康数据"),
 				});
 				return jsonTextResult(res);
 			} catch (err) {

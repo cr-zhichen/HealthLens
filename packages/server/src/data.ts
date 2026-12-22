@@ -65,28 +65,37 @@ export async function handleDataRoute(
 				? "1970-01-01"
 				: shiftDate(today, -(range === "1y" ? 364 : range === "90d" ? 89 : 29));
 
-		const [metrics, sleeps, workouts, samples] = await Promise.all([
-			env.DB.prepare(
-				"SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count FROM metric_daily WHERE user_id = ? AND date >= ? ORDER BY date DESC, metric ASC",
-			)
-				.bind(userId, startDate)
-				.all(),
-			env.DB.prepare(
-				"SELECT date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL AND date >= ? ORDER BY date DESC, is_primary DESC",
-			)
-				.bind(userId, startDate)
-				.all(),
-			env.DB.prepare(
-				"SELECT id, local_date, activity_type, activity_label, start_at, end_at, duration_sec, active_energy_kcal, total_distance_m, avg_hr, max_hr FROM workouts WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
-			)
-				.bind(userId, startDate)
-				.all(),
-			env.DB.prepare(
-				"SELECT id, local_date, category, type, start_at, value_num, value_num2, value_text, unit FROM health_samples WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
-			)
-				.bind(userId, startDate)
-				.all(),
-		]);
+		const [metrics, sleeps, workouts, samples, latestLocation, locationVisits] =
+			await Promise.all([
+				env.DB.prepare(
+					"SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count FROM metric_daily WHERE user_id = ? AND date >= ? ORDER BY date DESC, metric ASC",
+				)
+					.bind(userId, startDate)
+					.all(),
+				env.DB.prepare(
+					"SELECT date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL AND date >= ? ORDER BY date DESC, is_primary DESC",
+				)
+					.bind(userId, startDate)
+					.all(),
+				env.DB.prepare(
+					"SELECT id, local_date, activity_type, activity_label, start_at, end_at, duration_sec, active_energy_kcal, total_distance_m, avg_hr, max_hr FROM workouts WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
+				)
+					.bind(userId, startDate)
+					.all(),
+				env.DB.prepare(
+					"SELECT id, local_date, category, type, start_at, value_num, value_num2, value_text, unit FROM health_samples WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
+				)
+					.bind(userId, startDate)
+					.all(),
+				env.DB.prepare("SELECT * FROM location_latest WHERE user_id = ?")
+					.bind(userId)
+					.first(),
+				env.DB.prepare(
+					"SELECT * FROM location_visits WHERE user_id = ? ORDER BY arrival_at DESC",
+				)
+					.bind(userId)
+					.all(),
+			]);
 
 		let contentBytes: Uint8Array;
 		let contentType: string;
@@ -123,6 +132,8 @@ export async function handleDataRoute(
 				sleepSessions: sleeps.results,
 				workouts: workouts.results,
 				samples: samples.results,
+				latestLocation: latestLocation ?? null,
+				locationVisits: locationVisits.results,
 			};
 			contentBytes = new TextEncoder().encode(JSON.stringify(doc, null, 2));
 			contentType = "application/json; charset=utf-8";
@@ -141,35 +152,51 @@ export async function handleDataRoute(
 
 	if (action === "backup" && request.method === "POST") {
 		const today = localDateInTimezone(Date.now(), session.user.timezone);
-		const [daily, hourly, sleeps, workouts, samples, batches] =
-			await Promise.all([
-				env.DB.prepare("SELECT * FROM metric_daily WHERE user_id = ?")
-					.bind(userId)
-					.all(),
-				env.DB.prepare("SELECT * FROM metric_hourly WHERE user_id = ?")
-					.bind(userId)
-					.all(),
-				env.DB.prepare(
-					"SELECT * FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL",
-				)
-					.bind(userId)
-					.all(),
-				env.DB.prepare(
-					"SELECT * FROM workouts WHERE user_id = ? AND deleted_at IS NULL",
-				)
-					.bind(userId)
-					.all(),
-				env.DB.prepare(
-					"SELECT * FROM health_samples WHERE user_id = ? AND deleted_at IS NULL",
-				)
-					.bind(userId)
-					.all(),
-				env.DB.prepare(
-					"SELECT id, categories_json, record_count, deleted_count, r2_key, byte_size, created_at FROM sync_batches WHERE user_id = ? ORDER BY created_at DESC",
-				)
-					.bind(userId)
-					.all(),
-			]);
+		const [
+			daily,
+			hourly,
+			sleeps,
+			workouts,
+			samples,
+			batches,
+			latestLocation,
+			locationVisits,
+		] = await Promise.all([
+			env.DB.prepare("SELECT * FROM metric_daily WHERE user_id = ?")
+				.bind(userId)
+				.all(),
+			env.DB.prepare("SELECT * FROM metric_hourly WHERE user_id = ?")
+				.bind(userId)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM workouts WHERE user_id = ? AND deleted_at IS NULL",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM health_samples WHERE user_id = ? AND deleted_at IS NULL",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare(
+				"SELECT id, categories_json, record_count, deleted_count, r2_key, byte_size, created_at FROM sync_batches WHERE user_id = ? ORDER BY created_at DESC",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare("SELECT * FROM location_latest WHERE user_id = ?")
+				.bind(userId)
+				.first(),
+			env.DB.prepare(
+				"SELECT * FROM location_visits WHERE user_id = ? ORDER BY arrival_at DESC",
+			)
+				.bind(userId)
+				.all(),
+		]);
 
 		const bundle = {
 			schemaVersion: 1,
@@ -183,6 +210,8 @@ export async function handleDataRoute(
 			sleepSessions: sleeps.results,
 			workouts: workouts.results,
 			samples: samples.results,
+			latestLocation: latestLocation ?? null,
+			locationVisits: locationVisits.results,
 			rawArchives: batches.results,
 		};
 		const gzipped = await gzipBytes(
@@ -200,7 +229,7 @@ export async function handleDataRoute(
 
 	if (action === "categories" && target && request.method === "DELETE") {
 		if (!isCategoryId(target)) {
-			return jsonError("无效的健康数据分类", 400);
+			return jsonError("无效的数据分类", 400);
 		}
 		const stmts = [
 			env.DB.prepare(
@@ -226,6 +255,16 @@ export async function handleDataRoute(
 			);
 			await deleteR2Prefix(env.STORAGE, `workouts/${userId}/`);
 		}
+		if (target === "location") {
+			stmts.push(
+				env.DB.prepare("DELETE FROM location_latest WHERE user_id = ?").bind(
+					userId,
+				),
+				env.DB.prepare("DELETE FROM location_visits WHERE user_id = ?").bind(
+					userId,
+				),
+			);
+		}
 		await env.DB.batch(stmts);
 		return Response.json({ ok: true, deletedCategory: target });
 	}
@@ -247,6 +286,12 @@ export async function handleDataRoute(
 			),
 			env.DB.prepare("DELETE FROM workouts WHERE user_id = ?").bind(userId),
 			env.DB.prepare("DELETE FROM health_samples WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM location_visits WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM location_latest WHERE user_id = ?").bind(
 				userId,
 			),
 			env.DB.prepare("DELETE FROM sync_batches WHERE user_id = ?").bind(userId),

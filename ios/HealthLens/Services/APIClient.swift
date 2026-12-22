@@ -134,6 +134,27 @@ final class APIClient {
         return try await perform(req)
     }
 
+    func reportLocation(
+        credentials: PairedCredentials,
+        report: LocationReportRequest
+    ) async throws -> LocationReportResponse {
+        guard let url = URL(string: "\(credentials.serverURL)/api/location/report") else {
+            throw APIClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(credentials.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let rawJson = try encoder.encode(report)
+        if let gz = rawJson.gzipped() {
+            req.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
+            req.httpBody = gz
+        } else {
+            req.httpBody = rawJson
+        }
+        return try await perform(req)
+    }
+
     func fetchPendingSyncRequests(
         credentials: PairedCredentials
     ) async throws -> [PendingSyncRequestItem] {

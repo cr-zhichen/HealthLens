@@ -114,6 +114,18 @@ export const CATEGORIES: readonly CategoryMeta[] = [
 		sensitive: true,
 		items: ["经期记录", "排卵记录"],
 	},
+	{
+		id: "location",
+		name: "位置与停留",
+		defaultEnabled: false,
+		sensitive: true,
+		items: [
+			"当前城市与行政区",
+			"停留地点摘要",
+			"自定义地点围栏",
+			"按需精确坐标",
+		],
+	},
 ] as const;
 
 export const CATEGORY_IDS: readonly CategoryId[] = CATEGORIES.map((c) => c.id);

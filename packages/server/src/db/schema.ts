@@ -313,6 +313,49 @@ export const MIGRATIONS: readonly Migration[] = [
 			`DELETE FROM rate_limits WHERE key LIKE 'login:%' OR key LIKE 'admin:%'`,
 		],
 	},
+	{
+		version: 4,
+		statements: [
+			`ALTER TABLE agent_grants ADD COLUMN can_read_exact_location INTEGER NOT NULL DEFAULT 0`,
+			`CREATE TABLE IF NOT EXISTS location_latest (
+				user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+				device_id TEXT REFERENCES devices(id) ON DELETE SET NULL,
+				source TEXT NOT NULL,
+				recorded_at INTEGER NOT NULL,
+				latitude REAL NOT NULL,
+				longitude REAL NOT NULL,
+				horizontal_accuracy_m REAL,
+				country TEXT,
+				region TEXT,
+				city TEXT,
+				district TEXT,
+				locality_detail TEXT,
+				place_label TEXT,
+				location_timezone TEXT,
+				updated_at INTEGER NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS location_visits (
+				id TEXT NOT NULL,
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				device_id TEXT REFERENCES devices(id) ON DELETE SET NULL,
+				arrival_at INTEGER NOT NULL,
+				departure_at INTEGER,
+				latitude REAL NOT NULL,
+				longitude REAL NOT NULL,
+				horizontal_accuracy_m REAL,
+				country TEXT,
+				region TEXT,
+				city TEXT,
+				district TEXT,
+				locality_detail TEXT,
+				place_label TEXT,
+				location_timezone TEXT,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (user_id, id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_location_visits_user_arrival ON location_visits (user_id, arrival_at DESC)`,
+		],
+	},
 ];
 
 const initialized = new WeakMap<D1Database, Promise<void>>();
@@ -339,15 +382,15 @@ export function ensureSchema(db: D1Database): Promise<void> {
 
 		for (const migration of MIGRATIONS) {
 			if (migration.version <= currentVersion) continue;
-			for (const sql of migration.statements) {
-				await db.prepare(sql).run();
-			}
-			await db
-				.prepare(
-					"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-				)
-				.bind(migration.version, Date.now())
-				.run();
+			const stmts = [
+				...migration.statements.map((sql) => db.prepare(sql)),
+				db
+					.prepare(
+						"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+					)
+					.bind(migration.version, Date.now()),
+			];
+			await db.batch(stmts);
 		}
 	})().catch((err) => {
 		initialized.delete(db);

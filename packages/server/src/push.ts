@@ -10,6 +10,7 @@ export interface SilentPushMessage {
 	kind: "background";
 	syncRequestId: string;
 	initiator: string;
+	categories?: string[];
 	notifyIfLocked: boolean;
 	ttlSeconds: number;
 }
@@ -111,6 +112,9 @@ export function buildPushPayload(
 				type: "sync_request",
 				syncRequestId: message.syncRequestId,
 				initiator: message.initiator,
+				...(message.categories?.length
+					? { categories: message.categories }
+					: {}),
 				notifyIfLocked: message.notifyIfLocked,
 			},
 		};

@@ -12,6 +12,7 @@ enum HealthCategory: String, CaseIterable, Identifiable, Codable, Hashable {
     case hearingMobility = "hearing_mobility"
     case mindfulness
     case cycle
+    case location
 
     var id: String { rawValue }
 
@@ -27,6 +28,7 @@ enum HealthCategory: String, CaseIterable, Identifiable, Codable, Hashable {
         case .hearingMobility: return "听力与步态"
         case .mindfulness: return "身心状态与症状"
         case .cycle: return "生理周期"
+        case .location: return "位置与停留"
         }
     }
 
@@ -34,13 +36,13 @@ enum HealthCategory: String, CaseIterable, Identifiable, Codable, Hashable {
         switch self {
         case .activity, .heart, .sleep, .vitals, .workouts, .body:
             return true
-        case .nutrition, .hearingMobility, .mindfulness, .cycle:
+        case .nutrition, .hearingMobility, .mindfulness, .cycle, .location:
             return false
         }
     }
 
     var isSensitive: Bool {
-        self == .cycle
+        self == .cycle || self == .location
     }
 
     var itemLabels: [String] {
@@ -65,7 +67,13 @@ enum HealthCategory: String, CaseIterable, Identifiable, Codable, Hashable {
             return ["正念时长", "每日心情与情绪记录", "身体症状记录"]
         case .cycle:
             return ["经期记录", "排卵记录"]
+        case .location:
+            return ["当前城市与行政区", "停留地点摘要", "自定义地点围栏", "按需刷新当前位置"]
         }
+    }
+
+    static var healthCases: [HealthCategory] {
+        allCases.filter { $0 != .location }
     }
 
     static var defaultSet: Set<HealthCategory> {

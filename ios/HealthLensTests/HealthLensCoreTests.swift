@@ -125,4 +125,151 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertFalse(store.backfillDone)
         XCTAssertFalse(store.hasAnyAnchors)
     }
+
+    func testLocationFenceMatcherPicksClosestOverlappingFence() {
+        let home = LocationPlaceFence(label: "家", latitude: 31.2304, longitude: 121.4737, radiusMeters: 300)
+        let coffee = LocationPlaceFence(label: "楼下咖啡", latitude: 31.2308, longitude: 121.4740, radiusMeters: 150)
+
+        // 紧邻咖啡店中心（同时在两个围栏内），应取中心距离更近的标签
+        XCTAssertEqual(
+            LocationFenceMatcher.matchLabel(latitude: 31.23082, longitude: 121.47402, fences: [home, coffee]),
+            "楼下咖啡"
+        )
+        // 仅在家的围栏内
+        XCTAssertEqual(
+            LocationFenceMatcher.matchLabel(latitude: 31.2292, longitude: 121.4737, fences: [home, coffee]),
+            "家"
+        )
+        // 离开围栏时排除刚离开的围栏 ID，避免边界漂移重新命中
+        XCTAssertNil(
+            LocationFenceMatcher.matchLabel(latitude: 31.2292, longitude: 121.4737, fences: [home, coffee], excludingId: home.id)
+        )
+        // 远离全部围栏返回 nil
+        XCTAssertNil(
+            LocationFenceMatcher.matchLabel(latitude: 30.2741, longitude: 120.1551, fences: [home, coffee])
+        )
+    }
+
+    func testPlacemarkSemanticExtractorHandlesMunicipalityFallback() {
+        let shanghai = PlacemarkSemanticExtractor.extract(
+            country: "中国",
+            administrativeArea: "上海市",
+            locality: nil,
+            subLocality: "徐汇区",
+            areasOfInterest: ["漕河泾开发区"],
+            thoroughfare: "宜山路",
+            timeZoneIdentifier: "Asia/Shanghai",
+            placeLabel: "公司"
+        )
+        XCTAssertEqual(shanghai.city, "上海市")
+        XCTAssertEqual(shanghai.district, "徐汇区")
+        XCTAssertEqual(shanghai.localityDetail, "漕河泾开发区")
+        XCTAssertEqual(shanghai.placeLabel, "公司")
+        XCTAssertEqual(shanghai.displaySummary, "上海市 徐汇区 · 公司")
+    }
+
+    func testLocationReportDeduplicatorThrottlesSignificantChangeOnly() {
+        let t0 = Date(timeIntervalSince1970: 1_798_000_000)
+
+        // 60 秒内同位置（<150m）且标签未变的 significant_change 应跳过
+        XCTAssertFalse(
+            LocationReportDeduplicator.shouldUpload(
+                source: .significantChange,
+                latitude: 31.23041,
+                longitude: 121.47371,
+                placeLabel: "家",
+                recordedAt: t0.addingTimeInterval(60),
+                lastUploadedLatitude: 31.2304,
+                lastUploadedLongitude: 121.4737,
+                lastUploadedPlaceLabel: "家",
+                lastUploadedAt: t0
+            )
+        )
+        // 标签变化时立即放行
+        XCTAssertTrue(
+            LocationReportDeduplicator.shouldUpload(
+                source: .significantChange,
+                latitude: 31.23041,
+                longitude: 121.47371,
+                placeLabel: nil,
+                recordedAt: t0.addingTimeInterval(60),
+                lastUploadedLatitude: 31.2304,
+                lastUploadedLongitude: 121.4737,
+                lastUploadedPlaceLabel: "家",
+                lastUploadedAt: t0
+            )
+        )
+        // 按需静默刷新始终放行
+        XCTAssertTrue(
+            LocationReportDeduplicator.shouldUpload(
+                source: .onDemand,
+                latitude: 31.23041,
+                longitude: 121.47371,
+                placeLabel: "家",
+                recordedAt: t0.addingTimeInterval(10),
+                lastUploadedLatitude: 31.2304,
+                lastUploadedLongitude: 121.4737,
+                lastUploadedPlaceLabel: "家",
+                lastUploadedAt: t0
+            )
+        )
+    }
+
+    func testLocationStateStoreSingleSlotAndHealthKitExclusion() {
+        XCTAssertFalse(HealthCategory.defaultSet.contains(.location))
+        XCTAssertTrue(HealthKitCatalog.readTypes(for: [.location]).isEmpty)
+
+        let suiteName = "hl_loc_test_\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = SyncStateStore(defaults: defaults, prefix: "t_")
+        XCTAssertFalse(store.recordBriefVisits)
+
+        let snap1 = LocationSnapshotPayload(
+            recordedAt: 1000,
+            source: .significantChange,
+            latitude: 31.23,
+            longitude: 121.47,
+            horizontalAccuracyM: 30,
+            country: "中国",
+            region: "上海市",
+            city: "上海市",
+            district: "黄浦区",
+            localityDetail: nil,
+            placeLabel: nil,
+            locationTimezone: "Asia/Shanghai"
+        )
+        let snap2 = LocationSnapshotPayload(
+            recordedAt: 2000,
+            source: .significantChange,
+            latitude: 30.27,
+            longitude: 120.15,
+            horizontalAccuracyM: 25,
+            country: "中国",
+            region: "浙江省",
+            city: "杭州市",
+            district: "西湖区",
+            localityDetail: nil,
+            placeLabel: nil,
+            locationTimezone: "Asia/Shanghai"
+        )
+        store.savePendingLocationReport(LocationReportRequest(syncRequestId: nil, current: snap1, visits: [], clearVisits: nil))
+        store.savePendingLocationReport(LocationReportRequest(syncRequestId: nil, current: snap2, visits: [], clearVisits: nil))
+
+        // 单槽覆盖只保留最新快照
+        XCTAssertEqual(store.pendingLocationReport?.current?.city, "杭州市")
+        XCTAssertEqual(store.pendingLocationReport?.current?.recordedAt, 2000)
+
+        // 离线关闭停留点后，既保留待传最新位置，又不被后续空停留上报冲掉 clearVisits
+        store.savePendingLocationReport(LocationReportRequest(syncRequestId: nil, current: nil, visits: [], clearVisits: true))
+        XCTAssertEqual(store.pendingLocationReport?.clearVisits, true)
+        XCTAssertEqual(store.pendingLocationReport?.current?.city, "杭州市")
+        store.savePendingLocationReport(LocationReportRequest(syncRequestId: nil, current: snap1, visits: [], clearVisits: nil))
+        XCTAssertEqual(store.pendingLocationReport?.clearVisits, true)
+        XCTAssertEqual(store.pendingLocationReport?.current?.city, "上海市")
+
+        store.resetAll()
+        XCTAssertNil(store.pendingLocationReport)
+    }
 }

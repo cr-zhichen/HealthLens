@@ -42,7 +42,7 @@ struct OnboardingView: View {
                                     ProgressView().tint(Color(.systemBackground))
                                     Text("正在请求授权…")
                                 } else {
-                                    Text("授权健康数据并继续")
+                                    Text(engine.enabledHealthCategories.isEmpty ? "继续设置通知" : "授权健康数据并继续")
                                 }
                             }
                         }
@@ -163,11 +163,11 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 8) {
             SectionHeaderLabel(
                 title: "健康分类",
-                trailing: "已选 \(engine.enabledCategories.count) / \(HealthCategory.allCases.count)"
+                trailing: "已选 \(engine.enabledHealthCategories.count) / \(HealthCategory.healthCases.count)"
             )
 
             PanelCard {
-                ForEach(Array(HealthCategory.allCases.enumerated()), id: \.element.id) { idx, category in
+                ForEach(Array(HealthCategory.healthCases.enumerated()), id: \.element.id) { idx, category in
                     let enabled = engine.enabledCategories.contains(category)
                     if idx > 0 {
                         Divider().padding(.leading, 16)
@@ -195,6 +195,36 @@ struct OnboardingView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 11)
                 }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeaderLabel(title: "位置与停留（可选）")
+
+            PanelCard {
+                let locEnabled = engine.enabledCategories.contains(.location)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(HealthCategory.location.displayName)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text("仅同步最新城市与停留地点，不记录历史轨迹 · 默认关闭")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    Toggle("", isOn: Binding(
+                        get: { locEnabled },
+                        set: { engine.toggleCategory(.location, enabled: $0) }
+                    ))
+                    .labelsHidden()
+                    .tint(QuietPalette.toggleTint)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
             }
         }
     }

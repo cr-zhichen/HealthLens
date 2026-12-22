@@ -41,6 +41,8 @@ export async function handleDashboardRoute(
 			session.user,
 			CATEGORY_IDS,
 			dateParam ?? undefined,
+			Date.now(),
+			{ canReadExactLocation: true },
 		);
 		return Response.json(data);
 	}
