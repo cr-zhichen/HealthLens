@@ -1,3 +1,4 @@
+import CoreLocation
 import XCTest
 @testable import HealthLens
 
@@ -271,5 +272,45 @@ final class HealthLensCoreTests: XCTestCase {
 
         store.resetAll()
         XCTAssertNil(store.pendingLocationReport)
+    }
+
+    func testChinaCoordinateConverterAlignsMainlandAndSkipsOutsideRegions() {
+        // 中国大陆（上海、深圳）：存在 200~1000m 合法偏移，且反解精度 < 0.5 米
+        let mainlandPoints: [(Double, Double)] = [
+            (31.2304, 121.4737), // 上海
+            (22.5431, 114.0579), // 深圳福田
+        ]
+        for (lat, lon) in mainlandPoints {
+            let gcj = ChinaCoordinateConverter.wgs84ToGcj02(latitude: lat, longitude: lon)
+            let shift = CLLocation(latitude: lat, longitude: lon)
+                .distance(from: CLLocation(latitude: gcj.latitude, longitude: gcj.longitude))
+            XCTAssertGreaterThan(shift, 200)
+            XCTAssertLessThan(shift, 1000)
+
+            let recovered = ChinaCoordinateConverter.gcj02ToWgs84(latitude: gcj.latitude, longitude: gcj.longitude)
+            let errorMeters = CLLocation(latitude: lat, longitude: lon)
+                .distance(from: CLLocation(latitude: recovered.latitude, longitude: recovered.longitude))
+            XCTAssertLessThan(errorMeters, 0.5)
+        }
+
+        // 港澳台与海外：不施加 GCJ-02 偏移
+        let outsidePoints: [(Double, Double)] = [
+            (22.3193, 114.1694),  // 香港
+            (25.0330, 121.5654),  // 台北
+            (35.6762, 139.6503),  // 东京
+            (37.5665, 126.9780),  // 首尔
+            (37.7749, -122.4194), // 旧金山
+        ]
+        for (lat, lon) in outsidePoints {
+            let out = ChinaCoordinateConverter.wgs84ToGcj02(latitude: lat, longitude: lon)
+            XCTAssertEqual(out.latitude, lat, accuracy: 1e-9)
+            XCTAssertEqual(out.longitude, lon, accuracy: 1e-9)
+        }
+
+        // 显式 isoCountryCode 优先于粗略经纬度框
+        let hkBorder = ChinaCoordinateConverter.gcj02ToWgs84(latitude: 22.52, longitude: 114.10, isoCountryCode: "HK")
+        XCTAssertEqual(hkBorder.latitude, 22.52, accuracy: 1e-9)
+        let cnBorder = ChinaCoordinateConverter.wgs84ToGcj02(latitude: 22.52, longitude: 114.10, isoCountryCode: "CN")
+        XCTAssertNotEqual(cnBorder.latitude, 22.52)
     }
 }

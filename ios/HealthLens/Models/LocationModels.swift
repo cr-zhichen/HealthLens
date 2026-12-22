@@ -226,3 +226,99 @@ enum LocationReportDeduplicator {
         return distance >= minimumDistanceMeters
     }
 }
+
+/// 中国大陆 WGS-84（CoreLocation / CLCircularRegion）与 GCJ-02（Apple MapKit / MKLocalSearch）坐标互转。
+/// 非中国大陆地区（含港澳台及海外）保持原坐标不变。
+enum ChinaCoordinateConverter {
+    private static let a: Double = 6378245.0
+    private static let ee: Double = 0.00669342162296594323
+
+    static func shouldTransform(
+        latitude: Double,
+        longitude: Double,
+        isoCountryCode: String? = nil
+    ) -> Bool {
+        if let code = isoCountryCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+            return code.uppercased() == "CN"
+        }
+        // 大陆基础经纬度包络框
+        guard (18.15...53.56).contains(latitude), (73.50...135.09).contains(longitude) else {
+            return false
+        }
+        // 排除香港、澳门、台湾、朝鲜半岛及西南邻国海域区域
+        if (22.14...22.51).contains(latitude) && (113.82...114.44).contains(longitude) {
+            return false
+        }
+        if (22.10...22.215).contains(latitude) && (113.52...113.60).contains(longitude) {
+            return false
+        }
+        if (21.85...25.35).contains(latitude) && (119.90...122.25).contains(longitude) {
+            return false
+        }
+        if (33.0...40.0).contains(latitude) && (124.5...131.5).contains(longitude) {
+            return false
+        }
+        if (latitude < 21.5 && longitude < 108.0) || (latitude < 22.8 && longitude < 102.0) {
+            return false
+        }
+        return true
+    }
+
+    static func wgs84ToGcj02(
+        latitude: Double,
+        longitude: Double,
+        isoCountryCode: String? = nil
+    ) -> CLLocationCoordinate2D {
+        guard shouldTransform(latitude: latitude, longitude: longitude, isoCountryCode: isoCountryCode) else {
+            return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        }
+        return wgs84ToGcj02Raw(latitude: latitude, longitude: longitude)
+    }
+
+    static func gcj02ToWgs84(
+        latitude: Double,
+        longitude: Double,
+        isoCountryCode: String? = nil
+    ) -> CLLocationCoordinate2D {
+        guard shouldTransform(latitude: latitude, longitude: longitude, isoCountryCode: isoCountryCode) else {
+            return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        }
+        // 4 次不动点迭代反解，误差收敛至 < 0.01 米
+        var wgsLat = latitude
+        var wgsLon = longitude
+        for _ in 0..<4 {
+            let projected = wgs84ToGcj02Raw(latitude: wgsLat, longitude: wgsLon)
+            wgsLat -= (projected.latitude - latitude)
+            wgsLon -= (projected.longitude - longitude)
+        }
+        return CLLocationCoordinate2D(latitude: wgsLat, longitude: wgsLon)
+    }
+
+    private static func wgs84ToGcj02Raw(latitude: Double, longitude: Double) -> CLLocationCoordinate2D {
+        let dLatRaw = transformLat(x: longitude - 105.0, y: latitude - 35.0)
+        let dLonRaw = transformLon(x: longitude - 105.0, y: latitude - 35.0)
+        let radLat = latitude / 180.0 * .pi
+        var magic = sin(radLat)
+        magic = 1.0 - ee * magic * magic
+        let sqrtMagic = sqrt(magic)
+        let dLat = (dLatRaw * 180.0) / ((a * (1.0 - ee)) / (magic * sqrtMagic) * .pi)
+        let dLon = (dLonRaw * 180.0) / (a / sqrtMagic * cos(radLat) * .pi)
+        return CLLocationCoordinate2D(latitude: latitude + dLat, longitude: longitude + dLon)
+    }
+
+    private static func transformLat(x: Double, y: Double) -> Double {
+        var ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(abs(x))
+        ret += (20.0 * sin(6.0 * x * .pi) + 20.0 * sin(2.0 * x * .pi)) * 2.0 / 3.0
+        ret += (20.0 * sin(y * .pi) + 40.0 * sin(y / 3.0 * .pi)) * 2.0 / 3.0
+        ret += (160.0 * sin(y / 12.0 * .pi) + 320.0 * sin(y * .pi / 30.0)) * 2.0 / 3.0
+        return ret
+    }
+
+    private static func transformLon(x: Double, y: Double) -> Double {
+        var ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * sqrt(abs(x))
+        ret += (20.0 * sin(6.0 * x * .pi) + 20.0 * sin(2.0 * x * .pi)) * 2.0 / 3.0
+        ret += (20.0 * sin(x * .pi) + 40.0 * sin(x / 3.0 * .pi)) * 2.0 / 3.0
+        ret += (150.0 * sin(x / 12.0 * .pi) + 300.0 * sin(x / 30.0 * .pi)) * 2.0 / 3.0
+        return ret
+    }
+}

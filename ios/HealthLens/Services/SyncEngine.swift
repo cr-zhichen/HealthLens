@@ -207,7 +207,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.3"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.4"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -346,26 +346,11 @@ final class SyncEngine: ObservableObject {
             fences: locationFences
         )
         showBanner("已添加常用地点「\(fence.label)」")
-    }
-
-    func addCurrentLocationFence(label: String, radiusMeters: Double = 200) async throws {
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let safeLabel = String(trimmed.prefix(24))
-        let loc = try await locationManager.requestSingleLocation(timeoutSeconds: 12)
-        addLocationFence(
-            label: safeLabel,
-            latitude: loc.coordinate.latitude,
-            longitude: loc.coordinate.longitude,
-            radiusMeters: radiusMeters
-        )
-        _ = await uploadLocation(
-            loc,
-            source: .manual,
-            visit: nil,
-            syncRequestId: nil,
-            overridePlaceLabel: safeLabel
-        )
+        if onboardingCompleted && enabledCategories.contains(.location) && locationManager.isAuthorized {
+            Task {
+                _ = await reportCurrentLocation(source: .manual, syncRequestId: nil)
+            }
+        }
     }
 
     func removeLocationFence(id: UUID) {
@@ -418,7 +403,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.3",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.4",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
