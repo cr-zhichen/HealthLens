@@ -63,6 +63,7 @@ function toast(msg: string) {
 }
 
 let pairPollTimer: number | undefined;
+let modalCooldownTimer: number | undefined;
 function closeModal() {
 	disposeChartsIn(modalRoot);
 	modalRoot.hidden = true;
@@ -70,6 +71,10 @@ function closeModal() {
 	if (pairPollTimer) {
 		window.clearInterval(pairPollTimer);
 		pairPollTimer = undefined;
+	}
+	if (modalCooldownTimer) {
+		window.clearInterval(modalCooldownTimer);
+		modalCooldownTimer = undefined;
 	}
 }
 function openModal(html: string) {
@@ -120,6 +125,16 @@ const brandSvg = `<svg width="16" height="16" viewBox="0 0 100 100" fill="none" 
 // 主应用状态
 let categories: CategoryMeta[] = [];
 let currentUser: UserInfo | null = null;
+let authOptions = { emailAvailable: false, registrationOpen: false };
+type AuthView = "login" | "register" | "reset";
+let authView: AuthView = "login";
+let authStep: "start" | "finish" = "start";
+let authFlow = "";
+let authEmailTarget = "";
+let authPendingUsername = "";
+let authPrefillIdentifier = "";
+let authCooldownUntil = 0;
+let authCooldownTimer: number | undefined;
 let currentTab: WebTab = "overview";
 let trendMetric = "resting_heart_rate";
 let trendRange = "30d";
@@ -334,10 +349,19 @@ async function boot() {
 
 	const [meta, me] = await Promise.all([
 		apiFetch<{ categories: CategoryMeta[] }>("/api/meta"),
-		apiFetch<{ authenticated: boolean; user: UserInfo | null }>("/api/auth/me"),
+		apiFetch<{
+			authenticated: boolean;
+			user: UserInfo | null;
+			emailAvailable?: boolean;
+			registrationOpen?: boolean;
+		}>("/api/auth/me"),
 	]);
 	categories = meta.categories;
 	currentUser = me.user;
+	authOptions = {
+		emailAvailable: Boolean(me.emailAvailable),
+		registrationOpen: Boolean(me.registrationOpen),
+	};
 
 	if (
 		!currentUser ||
@@ -352,64 +376,386 @@ async function boot() {
 	void prefetchOtherTabs();
 }
 
+function stopAuthCooldown() {
+	if (authCooldownTimer) {
+		window.clearInterval(authCooldownTimer);
+		authCooldownTimer = undefined;
+	}
+	authCooldownUntil = 0;
+}
+
+function syncResendButtonState(
+	btn: HTMLButtonElement | null,
+	until: number,
+	onExpire: () => void,
+) {
+	if (!btn) return;
+	const left = Math.ceil((until - Date.now()) / 1000);
+	if (left > 0) {
+		btn.textContent = `重新发送 (${left}s)`;
+		btn.disabled = true;
+	} else {
+		btn.textContent = "重新发送";
+		btn.disabled = false;
+		onExpire();
+	}
+}
+
+function startAuthCooldown() {
+	stopAuthCooldown();
+	authCooldownUntil = Date.now() + 60_000;
+	const tick = () => {
+		const btn = document.getElementById(
+			"auth-email-resend",
+		) as HTMLButtonElement | null;
+		syncResendButtonState(btn, authCooldownUntil, stopAuthCooldown);
+	};
+	tick();
+	authCooldownTimer = window.setInterval(tick, 1000);
+}
+
+function resetAuthFlowState(nextView: AuthView = "login") {
+	authView = nextView;
+	authStep = "start";
+	authFlow = "";
+	authEmailTarget = "";
+	authPendingUsername = "";
+	stopAuthCooldown();
+}
+
 function renderLoginPage(errorMsg = "") {
 	disposeChartsIn(appRoot);
 	shellMounted = false;
 	const forcePasswordMode = Boolean(currentUser?.mustChangePassword);
-	appRoot.innerHTML = forcePasswordMode
-		? `
-		<div class="auth-wrap">
-			<div class="card" style="padding:26px">
-				<div style="display:flex;align-items:center;margin-bottom:18px">
-					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
-				</div>
-				<h1 style="margin:0 0 4px;font-size:20px">设置新密码</h1>
-				<p style="margin:0 0 18px;font-size:13px;color:var(--muted)">首次登录请先修改管理员分配的初始密码。</p>
-				${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
-				<form id="pw-form">
-					<div style="margin-bottom:12px">
-						<label class="label" for="pw-cur">当前密码</label>
-						<input id="pw-cur" class="input" type="password" required />
-					</div>
-					<div style="margin-bottom:12px">
-						<label class="label" for="pw-new">新密码</label>
-						<input id="pw-new" class="input" type="password" placeholder="至少 10 位" required />
-					</div>
-					<div style="margin-bottom:18px">
-						<label class="label" for="pw-confirm">确认新密码</label>
-						<input id="pw-confirm" class="input" type="password" required />
-					</div>
-					<button class="btn primary wide" type="submit">保存并进入控制台</button>
-				</form>
-			</div>
+	if (forcePasswordMode) {
+		stopAuthCooldown();
+	}
+
+	const brandHead = `
+		<div style="display:flex;align-items:center;margin-bottom:18px">
+			<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
 		</div>
-	`
-		: `
-		<div class="auth-wrap">
-			<div class="card" style="padding:26px">
-				<div style="display:flex;align-items:center;margin-bottom:18px">
-					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
+	`;
+
+	let cardBody = "";
+	if (forcePasswordMode) {
+		cardBody = `
+			<h1 style="margin:0 0 4px;font-size:20px">设置新密码</h1>
+			<p style="margin:0 0 18px;font-size:13px;color:var(--muted)">首次登录请先修改管理员分配的初始密码。</p>
+			${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
+			<form id="pw-form">
+				<div style="margin-bottom:12px">
+					<label class="label" for="pw-cur">当前密码</label>
+					<input id="pw-cur" class="input" type="password" autocomplete="current-password" required />
 				</div>
-				<h1 style="margin:0 0 4px;font-size:20px">登录</h1>
-				<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">登录你的健康透镜个人健康数据中心。</p>
+				<div style="margin-bottom:12px">
+					<label class="label" for="pw-new">新密码</label>
+					<input id="pw-new" class="input" type="password" placeholder="至少 10 位" autocomplete="new-password" minlength="10" required />
+				</div>
+				<div style="margin-bottom:18px">
+					<label class="label" for="pw-confirm">确认新密码</label>
+					<input id="pw-confirm" class="input" type="password" autocomplete="new-password" minlength="10" required />
+				</div>
+				<button class="btn primary wide" type="submit">保存并进入控制台</button>
+			</form>
+		`;
+	} else if (authView === "register") {
+		cardBody =
+			authStep === "start"
+				? `
+				<h1 style="margin:0 0 4px;font-size:20px">注册账号</h1>
+				<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">创建健康透镜账号，需通过邮箱验证。</p>
 				${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
-				<form id="login-form">
-					<div style="margin-bottom:14px">
-						<label class="label" for="login-id">用户名或邮箱</label>
-						<input id="login-id" class="input" autocomplete="username" required />
+				<form id="register-start-form">
+					<div style="margin-bottom:12px">
+						<label class="label" for="reg-username">用户名</label>
+						<input id="reg-username" class="input" placeholder="2–32 位字母、数字或 _ . -" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="2" maxlength="32" value="${escapeHtml(authPendingUsername)}" required />
+					</div>
+					<div style="margin-bottom:12px">
+						<label class="label" for="reg-email">邮箱</label>
+						<input id="reg-email" class="input" type="email" placeholder="name@example.com" autocomplete="email" maxlength="254" value="${escapeHtml(authEmailTarget)}" required />
 					</div>
 					<div style="margin-bottom:20px">
-						<label class="label" for="login-pw">密码</label>
-						<input id="login-pw" class="input" type="password" autocomplete="current-password" required />
+						<label class="label" for="reg-pw">密码</label>
+						<input id="reg-pw" class="input" type="password" placeholder="至少 10 位" autocomplete="new-password" minlength="10" maxlength="128" required />
 					</div>
-					<button class="btn primary wide" type="submit">登录</button>
+					<button class="btn primary wide" type="submit">发送验证码</button>
 				</form>
-				<div style="margin-top:16px;text-align:center;font-size:12.5px;color:var(--muted)">
-					忘记密码请联系管理员重置 · <a href="/admin" style="color:var(--muted)">管理后台</a>
+				<div class="auth-links">
+					<span>已有账号？</span>
+					<button class="link-btn" type="button" data-auth-switch="login" style="color:var(--text);font-weight:500">返回登录</button>
 				</div>
+			`
+				: `
+				<h1 style="margin:0 0 4px;font-size:20px">验证邮箱</h1>
+				<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">验证码已发送至 <span class="email-target">${escapeHtml(authEmailTarget)}</span>，15 分钟内有效。</p>
+				${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
+				<form id="register-finish-form">
+					<div style="margin-bottom:20px">
+						<label class="label" for="reg-code">验证码</label>
+						<input id="reg-code" class="input input-code" placeholder="输入邮件中的 8 位验证码" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" required />
+					</div>
+					<button class="btn primary wide" type="submit">完成注册</button>
+				</form>
+				<div class="auth-links">
+					<button class="link-btn" type="button" id="auth-email-back">修改信息</button>
+					<span class="auth-sep" aria-hidden="true">·</span>
+					<button class="link-btn" type="button" id="auth-email-resend">重新发送</button>
+				</div>
+			`;
+	} else if (authView === "reset") {
+		cardBody =
+			authStep === "start"
+				? `
+				<h1 style="margin:0 0 4px;font-size:20px">找回密码</h1>
+				<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">输入已绑定的邮箱获取验证码，未绑定请联系管理员。</p>
+				${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
+				<form id="reset-start-form">
+					<div style="margin-bottom:20px">
+						<label class="label" for="reset-email">邮箱</label>
+						<input id="reset-email" class="input" type="email" placeholder="name@example.com" autocomplete="email" maxlength="254" value="${escapeHtml(authEmailTarget)}" required />
+					</div>
+					<button class="btn primary wide" type="submit">发送验证码</button>
+				</form>
+				<div class="auth-links">
+					<button class="link-btn" type="button" data-auth-switch="login">返回登录</button>
+				</div>
+			`
+				: `
+				<h1 style="margin:0 0 4px;font-size:20px">重置密码</h1>
+				<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">如果 <span class="email-target">${escapeHtml(authEmailTarget)}</span> 已绑定账号，你将收到验证码。</p>
+				${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
+				<form id="reset-finish-form">
+					<div style="margin-bottom:12px">
+						<label class="label" for="reset-code">验证码</label>
+						<input id="reset-code" class="input input-code" placeholder="输入邮件中的 8 位验证码" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" required />
+					</div>
+					<div style="margin-bottom:20px">
+						<label class="label" for="reset-pw">新密码</label>
+						<input id="reset-pw" class="input" type="password" placeholder="至少 10 位" autocomplete="new-password" minlength="10" maxlength="128" required />
+					</div>
+					<button class="btn primary wide" type="submit">重置密码</button>
+				</form>
+				<div class="auth-links">
+					<button class="link-btn" type="button" id="auth-email-back">更换邮箱</button>
+					<span class="auth-sep" aria-hidden="true">·</span>
+					<button class="link-btn" type="button" id="auth-email-resend">重新发送</button>
+				</div>
+			`;
+	} else {
+		const footerLinks: string[] = [];
+		if (authOptions.registrationOpen) {
+			footerLinks.push(
+				'<button class="link-btn" type="button" data-auth-switch="register" style="color:var(--text);font-weight:500">注册账号</button>',
+			);
+		}
+		if (authOptions.emailAvailable) {
+			footerLinks.push(
+				'<button class="link-btn" type="button" data-auth-switch="reset">找回密码</button>',
+			);
+		} else {
+			footerLinks.push("<span>忘记密码请联系管理员重置</span>");
+		}
+		footerLinks.push(
+			'<a href="/admin" style="color:var(--muted)">管理后台</a>',
+		);
+
+		cardBody = `
+			<h1 style="margin:0 0 4px;font-size:20px">登录</h1>
+			<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">登录你的健康透镜个人健康数据中心。</p>
+			${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
+			<form id="login-form">
+				<div style="margin-bottom:14px">
+					<label class="label" for="login-id">用户名或邮箱</label>
+					<input id="login-id" class="input" autocomplete="username" autocapitalize="none" spellcheck="false" value="${escapeHtml(authPrefillIdentifier)}" required />
+				</div>
+				<div style="margin-bottom:20px">
+					<label class="label" for="login-pw">密码</label>
+					<input id="login-pw" class="input" type="password" autocomplete="current-password" required />
+				</div>
+				<button class="btn primary wide" type="submit">登录</button>
+			</form>
+			<div class="auth-links">
+				${footerLinks.join('<span class="auth-sep" aria-hidden="true">·</span>')}
+			</div>
+		`;
+	}
+
+	appRoot.innerHTML = `
+		<div class="auth-wrap">
+			<div class="card" style="padding:26px">
+				${brandHead}
+				${cardBody}
 			</div>
 		</div>
 	`;
+
+	if (authView === "login" && authPrefillIdentifier) {
+		(document.getElementById("login-pw") as HTMLInputElement | null)?.focus();
+	}
+
+	if (authStep === "finish" && authCooldownUntil > Date.now()) {
+		const btn = document.getElementById(
+			"auth-email-resend",
+		) as HTMLButtonElement | null;
+		syncResendButtonState(btn, authCooldownUntil, stopAuthCooldown);
+	}
+
+	for (const btn of appRoot.querySelectorAll<HTMLButtonElement>(
+		"[data-auth-switch]",
+	)) {
+		btn.addEventListener("click", () => {
+			const next = (btn.dataset.authSwitch as AuthView) ?? "login";
+			resetAuthFlowState(next);
+			renderLoginPage();
+		});
+	}
+
+	document.getElementById("auth-email-back")?.addEventListener("click", () => {
+		authStep = "start";
+		authFlow = "";
+		stopAuthCooldown();
+		renderLoginPage();
+	});
+
+	document
+		.getElementById("auth-email-resend")
+		?.addEventListener("click", async () => {
+			if (authView !== "register" && authView !== "reset") return;
+			const btn = document.getElementById(
+				"auth-email-resend",
+			) as HTMLButtonElement | null;
+			if (btn) btn.disabled = true;
+			try {
+				const res = await apiFetch<{ flow: string }>(
+					`/api/auth/email/${authView}/resend`,
+					{ method: "POST", body: JSON.stringify({ flow: authFlow }) },
+				);
+				authFlow = res.flow;
+				startAuthCooldown();
+				toast(
+					authView === "reset"
+						? "如果该邮箱已绑定账号，你将收到验证码"
+						: "验证码已重新发送",
+				);
+			} catch (err) {
+				if (btn) btn.disabled = false;
+				renderLoginPage(
+					err instanceof Error ? err.message : "重新发送验证码失败",
+				);
+			}
+		});
+
+	document
+		.getElementById("register-start-form")
+		?.addEventListener("submit", async (e) => {
+			e.preventDefault();
+			const username = (
+				document.getElementById("reg-username") as HTMLInputElement
+			).value.trim();
+			const email = (
+				document.getElementById("reg-email") as HTMLInputElement
+			).value.trim();
+			const password = (document.getElementById("reg-pw") as HTMLInputElement)
+				.value;
+			authPendingUsername = username;
+			authEmailTarget = email;
+			try {
+				const res = await apiFetch<{ flow: string }>(
+					"/api/auth/email/register/start",
+					{
+						method: "POST",
+						body: JSON.stringify({ username, email, password }),
+					},
+				);
+				authFlow = res.flow;
+				authStep = "finish";
+				renderLoginPage();
+				startAuthCooldown();
+				(
+					document.getElementById("reg-code") as HTMLInputElement | null
+				)?.focus();
+			} catch (err) {
+				renderLoginPage(err instanceof Error ? err.message : "发送验证码失败");
+			}
+		});
+
+	document
+		.getElementById("register-finish-form")
+		?.addEventListener("submit", async (e) => {
+			e.preventDefault();
+			const code = (
+				document.getElementById("reg-code") as HTMLInputElement
+			).value.trim();
+			let timezone = "Asia/Shanghai";
+			try {
+				timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || timezone;
+			} catch {
+				// 忽略不支持时区探测的环境
+			}
+			try {
+				await apiFetch("/api/auth/email/register/finish", {
+					method: "POST",
+					body: JSON.stringify({ flow: authFlow, code, timezone }),
+				});
+				const nextId = authPendingUsername;
+				resetAuthFlowState("login");
+				authPrefillIdentifier = nextId;
+				renderLoginPage();
+				toast("账号已创建，请登录");
+			} catch (err) {
+				renderLoginPage(err instanceof Error ? err.message : "完成注册失败");
+			}
+		});
+
+	document
+		.getElementById("reset-start-form")
+		?.addEventListener("submit", async (e) => {
+			e.preventDefault();
+			const email = (
+				document.getElementById("reset-email") as HTMLInputElement
+			).value.trim();
+			authEmailTarget = email;
+			try {
+				const res = await apiFetch<{ flow: string }>(
+					"/api/auth/email/reset/start",
+					{ method: "POST", body: JSON.stringify({ email }) },
+				);
+				authFlow = res.flow;
+				authStep = "finish";
+				renderLoginPage();
+				startAuthCooldown();
+				(
+					document.getElementById("reset-code") as HTMLInputElement | null
+				)?.focus();
+			} catch (err) {
+				renderLoginPage(err instanceof Error ? err.message : "发送验证码失败");
+			}
+		});
+
+	document
+		.getElementById("reset-finish-form")
+		?.addEventListener("submit", async (e) => {
+			e.preventDefault();
+			const code = (
+				document.getElementById("reset-code") as HTMLInputElement
+			).value.trim();
+			const password = (document.getElementById("reset-pw") as HTMLInputElement)
+				.value;
+			try {
+				await apiFetch("/api/auth/email/reset/finish", {
+					method: "POST",
+					body: JSON.stringify({ flow: authFlow, code, password }),
+				});
+				const nextId = authEmailTarget;
+				resetAuthFlowState("login");
+				authPrefillIdentifier = nextId;
+				renderLoginPage();
+				toast("密码已重置，请登录");
+			} catch (err) {
+				renderLoginPage(err instanceof Error ? err.message : "重置密码失败");
+			}
+		});
 
 	document
 		.getElementById("login-form")
@@ -420,12 +766,15 @@ function renderLoginPage(errorMsg = "") {
 			).value.trim();
 			const password = (document.getElementById("login-pw") as HTMLInputElement)
 				.value;
+			authPrefillIdentifier = identifier;
 			try {
 				const res = await apiFetch<{ user: UserInfo }>("/api/auth/login", {
 					method: "POST",
 					body: JSON.stringify({ identifier, password }),
 				});
 				currentUser = res.user;
+				authPrefillIdentifier = "";
+				resetAuthFlowState("login");
 				if (currentUser.mustChangePassword) {
 					renderLoginPage();
 					return;
@@ -570,6 +919,12 @@ function ensureShell(): HTMLElement {
 					</div>
 					<div style="display:flex;align-items:center;gap:12px;font-size:13px;color:var(--muted)">
 						<span>${escapeHtml(currentUser?.username ?? "")}</span>
+						${
+							authOptions.emailAvailable || currentUser?.email
+								? `<button class="link-btn" id="btn-account-email" type="button">${currentUser?.email ? "账号邮箱" : "绑定邮箱"}</button>`
+								: ""
+						}
+						<button class="link-btn" id="btn-change-pw" type="button">修改密码</button>
 						<button class="link-btn" id="btn-logout" type="button">退出登录</button>
 					</div>
 				</header>
@@ -588,6 +943,12 @@ function ensureShell(): HTMLElement {
 			});
 		}
 		document
+			.getElementById("btn-account-email")
+			?.addEventListener("click", openAccountEmailModal);
+		document
+			.getElementById("btn-change-pw")
+			?.addEventListener("click", openChangePasswordModal);
+		document
 			.getElementById("btn-logout")
 			?.addEventListener("click", async () => {
 				await apiFetch("/api/auth/logout", { method: "POST" });
@@ -599,15 +960,241 @@ function ensureShell(): HTMLElement {
 				agentsData = null;
 				dataStats = null;
 				prefetchedTabs = false;
+				resetAuthFlowState("login");
 				renderLoginPage();
 			});
 		shellMounted = true;
+	}
+
+	const emailBtn = document.getElementById("btn-account-email");
+	if (emailBtn && currentUser) {
+		emailBtn.textContent = currentUser.email ? "账号邮箱" : "绑定邮箱";
 	}
 
 	for (const btn of appRoot.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
 		btn.classList.toggle("active", btn.dataset.tab === currentTab);
 	}
 	return document.getElementById("tab-body") as HTMLElement;
+}
+
+function openChangePasswordModal() {
+	openModal(`
+		<h3 style="margin:0 0 6px;font-size:17px">修改密码</h3>
+		<p style="margin:0 0 14px;font-size:13px;color:var(--muted)">修改后其他设备的网页登录状态会自动退出。</p>
+		<form id="modal-pw-form">
+			<div style="margin-bottom:12px">
+				<label class="label" for="m-pw-cur">当前密码</label>
+				<input id="m-pw-cur" class="input" type="password" autocomplete="current-password" required />
+			</div>
+			<div style="margin-bottom:12px">
+				<label class="label" for="m-pw-new">新密码</label>
+				<input id="m-pw-new" class="input" type="password" placeholder="至少 10 位" autocomplete="new-password" minlength="10" maxlength="128" required />
+			</div>
+			<div style="margin-bottom:16px">
+				<label class="label" for="m-pw-confirm">确认新密码</label>
+				<input id="m-pw-confirm" class="input" type="password" autocomplete="new-password" minlength="10" maxlength="128" required />
+			</div>
+			<div class="modal-actions">
+				<button class="btn" type="button" id="m-pw-cancel">取消</button>
+				<button class="btn primary" type="submit">保存新密码</button>
+			</div>
+		</form>
+	`);
+	document.getElementById("m-pw-cancel")?.addEventListener("click", closeModal);
+	document
+		.getElementById("modal-pw-form")
+		?.addEventListener("submit", async (e) => {
+			e.preventDefault();
+			const currentPassword = (
+				document.getElementById("m-pw-cur") as HTMLInputElement
+			).value;
+			const newPassword = (
+				document.getElementById("m-pw-new") as HTMLInputElement
+			).value;
+			const confirm = (
+				document.getElementById("m-pw-confirm") as HTMLInputElement
+			).value;
+			if (newPassword !== confirm) {
+				toast("两次输入的新密码不一致");
+				return;
+			}
+			try {
+				const res = await apiFetch<{ user: UserInfo }>("/api/auth/password", {
+					method: "POST",
+					body: JSON.stringify({ currentPassword, newPassword }),
+				});
+				currentUser = res.user;
+				closeModal();
+				toast("已修改密码");
+			} catch (err) {
+				toast(err instanceof Error ? err.message : "修改密码失败");
+			}
+		});
+}
+
+function openAccountEmailModal() {
+	const existing = currentUser?.email;
+	if (existing) {
+		openModal(`
+			<h3 style="margin:0 0 6px;font-size:17px">账号邮箱</h3>
+			<p style="margin:0 0 14px;font-size:13px;color:var(--muted)">可用于登录账号和找回密码。</p>
+			<div class="verified-email-box">
+				<span class="email-target">${escapeHtml(existing)}</span>
+				<span class="badge ok">已验证</span>
+			</div>
+			<div class="modal-actions">
+				<button class="btn" type="button" id="close-email-modal">关闭窗口</button>
+			</div>
+		`);
+		document
+			.getElementById("close-email-modal")
+			?.addEventListener("click", closeModal);
+		return;
+	}
+
+	let bindFlow = "";
+	let bindTarget = "";
+	let bindCooldownUntil = 0;
+
+	const clearBindTimer = () => {
+		if (modalCooldownTimer) {
+			window.clearInterval(modalCooldownTimer);
+			modalCooldownTimer = undefined;
+		}
+		bindCooldownUntil = 0;
+	};
+
+	const startBindCooldown = () => {
+		clearBindTimer();
+		bindCooldownUntil = Date.now() + 60_000;
+		const tick = () => {
+			const btn = document.getElementById(
+				"bind-email-resend",
+			) as HTMLButtonElement | null;
+			syncResendButtonState(btn, bindCooldownUntil, clearBindTimer);
+		};
+		tick();
+		modalCooldownTimer = window.setInterval(tick, 1000);
+	};
+
+	const renderBindStart = (errorMsg = "") => {
+		clearBindTimer();
+		openModal(`
+			<h3 style="margin:0 0 6px;font-size:17px">绑定邮箱</h3>
+			<p style="margin:0 0 14px;font-size:13px;color:var(--muted)">绑定后可用于登录账号和找回密码。</p>
+			${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
+			<form id="bind-start-form">
+				<div style="margin-bottom:12px">
+					<label class="label" for="bind-email">邮箱</label>
+					<input id="bind-email" class="input" type="email" placeholder="name@example.com" autocomplete="email" maxlength="254" value="${escapeHtml(bindTarget)}" required />
+				</div>
+				<div style="margin-bottom:16px">
+					<label class="label" for="bind-pw">当前密码</label>
+					<input id="bind-pw" class="input" type="password" autocomplete="current-password" required />
+				</div>
+				<div class="modal-actions">
+					<button class="btn" type="button" id="bind-cancel">取消</button>
+					<button class="btn primary" type="submit">发送验证码</button>
+				</div>
+			</form>
+		`);
+		document
+			.getElementById("bind-cancel")
+			?.addEventListener("click", closeModal);
+		document
+			.getElementById("bind-start-form")
+			?.addEventListener("submit", async (e) => {
+				e.preventDefault();
+				const email = (
+					document.getElementById("bind-email") as HTMLInputElement
+				).value.trim();
+				const password = (
+					document.getElementById("bind-pw") as HTMLInputElement
+				).value;
+				bindTarget = email;
+				try {
+					const res = await apiFetch<{ flow: string }>(
+						"/api/auth/email/bind/start",
+						{ method: "POST", body: JSON.stringify({ email, password }) },
+					);
+					bindFlow = res.flow;
+					renderBindFinish();
+					startBindCooldown();
+				} catch (err) {
+					renderBindStart(
+						err instanceof Error ? err.message : "发送验证码失败",
+					);
+				}
+			});
+	};
+
+	const renderBindFinish = (errorMsg = "") => {
+		openModal(`
+			<h3 style="margin:0 0 6px;font-size:17px">输入验证码</h3>
+			<p style="margin:0 0 14px;font-size:13px;color:var(--muted)">验证码已发送至 <span class="email-target">${escapeHtml(bindTarget)}</span>，15 分钟内有效。</p>
+			${errorMsg ? `<div class="error-banner">${escapeHtml(errorMsg)}</div>` : ""}
+			<form id="bind-finish-form">
+				<div style="margin-bottom:16px">
+					<label class="label" for="bind-code">验证码</label>
+					<input id="bind-code" class="input input-code" placeholder="输入邮件中的 8 位验证码" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" required />
+				</div>
+				<div class="modal-actions" style="justify-content:space-between;align-items:center">
+					<div style="display:flex;align-items:center;gap:10px;font-size:12.5px">
+						<button class="link-btn" type="button" id="bind-back">返回修改</button>
+						<span class="auth-sep" aria-hidden="true">·</span>
+						<button class="link-btn" type="button" id="bind-email-resend">重新发送</button>
+					</div>
+					<button class="btn primary" type="submit">确认绑定</button>
+				</div>
+			</form>
+		`);
+		if (bindCooldownUntil > Date.now()) {
+			const btn = document.getElementById(
+				"bind-email-resend",
+			) as HTMLButtonElement | null;
+			syncResendButtonState(btn, bindCooldownUntil, clearBindTimer);
+		}
+		document
+			.getElementById("bind-back")
+			?.addEventListener("click", () => renderBindStart());
+		document
+			.getElementById("bind-email-resend")
+			?.addEventListener("click", async () => {
+				try {
+					const res = await apiFetch<{ flow: string }>(
+						"/api/auth/email/bind/resend",
+						{ method: "POST", body: JSON.stringify({ flow: bindFlow }) },
+					);
+					bindFlow = res.flow;
+					startBindCooldown();
+					toast("验证码已重新发送");
+				} catch (err) {
+					renderBindFinish(err instanceof Error ? err.message : "重新发送失败");
+				}
+			});
+		document
+			.getElementById("bind-finish-form")
+			?.addEventListener("submit", async (e) => {
+				e.preventDefault();
+				const code = (
+					document.getElementById("bind-code") as HTMLInputElement
+				).value.trim();
+				try {
+					const res = await apiFetch<{ user: UserInfo }>(
+						"/api/auth/email/bind/finish",
+						{ method: "POST", body: JSON.stringify({ flow: bindFlow, code }) },
+					);
+					currentUser = res.user;
+					closeModal();
+					ensureShell();
+					toast("邮箱已绑定");
+				} catch (err) {
+					renderBindFinish(err instanceof Error ? err.message : "绑定邮箱失败");
+				}
+			});
+	};
+
+	renderBindStart();
 }
 
 function renderActiveTabBody(body: HTMLElement): void {

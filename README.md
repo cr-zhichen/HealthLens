@@ -19,8 +19,8 @@
 
 ## 快速开始
 
-1. 访问服务端 `/admin`，使用 `ADMIN_KEY` 登录管理台并创建个人用户账号。
-2. 使用创建的账号登录首页并完成首次密码修改。
+1. 访问服务端 `/admin`，使用 `ADMIN_KEY` 登录管理台并创建个人用户账号（或按下方配置开启邮箱自助注册，直接在首页注册账号）。
+2. 使用创建的账号登录首页并完成首次密码修改（自助注册账号可直接进入控制台）。
 3. 在「设备与同步」中点击「添加设备」，打开 iPhone 上的「健康透镜」扫描二维码完成配对，随后选择需要同步的健康分类并授权 Apple 健康读取权限。
 
 ## 接入 AI 应用
@@ -33,13 +33,15 @@
 
 在 Cloudflare Worker 的 **Variables and Secrets** 中设置以下项目：
 
-| 名称           | 作用                                                          | 默认值                |
-| -------------- | ------------------------------------------------------------- | --------------------- |
-| `ADMIN_KEY`    | 登录管理页 `/admin` 的管理员密钥，必填                        | 无                    |
-| `APNS_KEY`     | Apple 推送通知 `.p8` 私钥内容，启用 AI 主动请求同步推送时填写 | 无                    |
-| `APNS_KEY_ID`  | Apple 推送密钥 ID                                             | 无                    |
-| `APNS_TEAM_ID` | Apple 开发者团队 ID                                           | 无                    |
-| `APNS_TOPIC`   | iOS 客户端 Bundle ID                                          | `cn.ccrui.healthlens` |
+| 名称                 | 作用                                                          | 默认值                |
+| -------------------- | ------------------------------------------------------------- | --------------------- |
+| `ADMIN_KEY`          | 登录管理页 `/admin` 的管理员密钥，必填                        | 无                    |
+| `EMAIL_FROM`         | Cloudflare Email Sending 发件地址，留空关闭邮箱验证与找回密码 | 无                    |
+| `ALLOW_REGISTRATION` | 设为 `true` 且已配置 `EMAIL_FROM` 时开放邮箱自助注册          | `false`               |
+| `APNS_KEY`           | Apple 推送通知 `.p8` 私钥内容，启用 AI 主动请求同步推送时填写 | 无                    |
+| `APNS_KEY_ID`        | Apple 推送密钥 ID                                             | 无                    |
+| `APNS_TEAM_ID`       | Apple 开发者团队 ID                                           | 无                    |
+| `APNS_TOPIC`         | iOS 客户端 Bundle ID                                          | `cn.ccrui.healthlens` |
 
 ## 更新
 

@@ -1,4 +1,7 @@
-export interface AppEnv extends Env {
+export interface AppEnv extends Omit<Env, "EMAIL"> {
+	EMAIL?: SendEmail;
+	EMAIL_FROM?: string;
+	ALLOW_REGISTRATION?: string;
 	ADMIN_KEY?: string;
 	APNS_KEY?: string;
 	APNS_KEY_ID?: string;

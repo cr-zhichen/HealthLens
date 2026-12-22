@@ -284,6 +284,35 @@ export const MIGRATIONS: readonly Migration[] = [
 			`CREATE INDEX IF NOT EXISTS idx_sleep_sessions_user_date ON sleep_sessions (user_id, date DESC, is_primary DESC)`,
 		],
 	},
+	{
+		version: 3,
+		statements: [
+			`CREATE TABLE IF NOT EXISTS email_flows (
+				id TEXT PRIMARY KEY,
+				purpose TEXT NOT NULL,
+				email TEXT NOT NULL,
+				user_id TEXT,
+				username TEXT,
+				password_hash TEXT,
+				session_hash TEXT NOT NULL DEFAULT '',
+				code_hash TEXT NOT NULL,
+				expires_at INTEGER NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 0
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_email_flows_expiry ON email_flows (expires_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_email_flows_user ON email_flows (user_id, purpose)`,
+			`CREATE TABLE IF NOT EXISTS email_sends (
+				id TEXT PRIMARY KEY,
+				email TEXT NOT NULL,
+				ip TEXT NOT NULL,
+				sent_at INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_email_sends_time ON email_sends (sent_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_email_sends_email ON email_sends (email, sent_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_email_sends_ip ON email_sends (ip, sent_at)`,
+			`DELETE FROM rate_limits WHERE key LIKE 'login:%' OR key LIKE 'admin:%'`,
+		],
+	},
 ];
 
 const initialized = new WeakMap<D1Database, Promise<void>>();

@@ -1,13 +1,16 @@
 import {
+	clearAdminFailures,
 	clearRateLimit,
 	deleteUserCompletely,
-	isRateLimited,
+	emailFeatures,
+	isAdminRateLimited,
 	normalizeEmail,
 	normalizeUsername,
-	recordRateLimitFailure,
+	recordAdminFailure,
 	usernameProblem,
 } from "./auth.ts";
 import { hashPassword, newPassword, timingSafeEqualStrings } from "./crypto.ts";
+import { clearUserEmailFlows } from "./email-challenges.ts";
 import { clientIp, jsonError, notFound, readJson } from "./http.ts";
 import type { AppEnv, UserRow } from "./types.ts";
 
@@ -39,15 +42,15 @@ export async function handleAdminApi(
 			503,
 		);
 	}
-	const rateKey = `admin:${clientIp(request)}`;
-	if (await isRateLimited(env.DB, rateKey)) {
-		return jsonError("管理员密钥尝试次数过多，请 5 分钟后再试", 429);
+	const ip = clientIp(request);
+	if (await isAdminRateLimited(env.DB, ip)) {
+		return jsonError("管理员密钥尝试次数过多，请稍后重试", 429);
 	}
 	if (!(await isAdminAuthorized(request, env))) {
-		await recordRateLimitFailure(env.DB, rateKey);
+		await recordAdminFailure(env.DB, ip);
 		return jsonError("管理员密钥不正确", 401);
 	}
-	await clearRateLimit(env.DB, rateKey);
+	await clearAdminFailures(env.DB, ip);
 
 	const [, userId, action] = parts;
 
@@ -83,6 +86,7 @@ export async function handleAdminApi(
 			}>();
 
 		return Response.json({
+			...emailFeatures(env),
 			users: results.map((r) => ({
 				id: r.id,
 				username: r.username,
@@ -112,7 +116,9 @@ export async function handleAdminApi(
 			.first<Pick<UserRow, "id" | "username" | "email">>();
 		if (duplicate) {
 			return jsonError(
-				duplicate.username === username ? "用户名已存在" : "该邮箱已被占用",
+				duplicate.username === username
+					? `用户名「${username}」已被使用`
+					: "该邮箱已被使用，请使用其他邮箱",
 				409,
 			);
 		}
@@ -146,11 +152,40 @@ export async function handleAdminApi(
 
 	if (userId && request.method === "POST") {
 		const target = await env.DB.prepare(
-			"SELECT id, username FROM users WHERE id = ?",
+			"SELECT id, username, email FROM users WHERE id = ?",
 		)
 			.bind(userId)
-			.first<{ id: string; username: string }>();
+			.first<{ id: string; username: string; email: string | null }>();
 		if (!target) return jsonError("用户不存在", 404);
+
+		if (action === "email") {
+			const body = await readJson(request);
+			const email = normalizeEmail(body.email);
+			if (email === "") return jsonError("请输入有效的邮箱地址", 400);
+			if (target.email === email) {
+				return Response.json({ ok: true, email });
+			}
+			if (email !== null) {
+				const existing = await env.DB.prepare(
+					"SELECT id FROM users WHERE email = ? AND id != ? LIMIT 1",
+				)
+					.bind(email, userId)
+					.first<{ id: string }>();
+				if (existing) {
+					return jsonError("该邮箱已被使用，请使用其他邮箱", 409);
+				}
+			}
+			await env.DB.batch([
+				env.DB.prepare(
+					"UPDATE users SET email = ?, updated_at = ? WHERE id = ?",
+				).bind(email, Date.now(), userId),
+				env.DB.prepare("DELETE FROM user_sessions WHERE user_id = ?").bind(
+					userId,
+				),
+			]);
+			await clearUserEmailFlows(env.DB, userId);
+			return Response.json({ ok: true, email });
+		}
 
 		if (action === "reset-password") {
 			const password = newPassword();
@@ -163,6 +198,8 @@ export async function handleAdminApi(
 					userId,
 				),
 			]);
+			await clearUserEmailFlows(env.DB, userId);
+			await clearRateLimit(env.DB, `user:${userId}`);
 			return Response.json({ username: target.username, password });
 		}
 

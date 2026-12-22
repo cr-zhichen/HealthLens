@@ -31,6 +31,8 @@ export function mountAdminApp(
 ) {
 	let adminKey = sessionStorage.getItem(ADMIN_KEY_STORAGE) ?? "";
 	let users: AdminUser[] = [];
+	let emailAvailable = false;
+	let registrationOpen = false;
 	let query = "";
 	let loginError = "";
 
@@ -49,10 +51,14 @@ export function mountAdminApp(
 
 	async function loadUsers(): Promise<boolean> {
 		try {
-			const res = await adminFetch<{ users: AdminUser[] }>(
-				`/admin/api/users?q=${encodeURIComponent(query)}`,
-			);
+			const res = await adminFetch<{
+				users: AdminUser[];
+				emailAvailable?: boolean;
+				registrationOpen?: boolean;
+			}>(`/admin/api/users?q=${encodeURIComponent(query)}`);
 			users = res.users;
+			emailAvailable = Boolean(res.emailAvailable);
+			registrationOpen = Boolean(res.registrationOpen);
 			loginError = "";
 			return true;
 		} catch (err) {
@@ -118,7 +124,11 @@ export function mountAdminApp(
 					<div class="brand">
 						<span class="brand-logo"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
 						<span>健康透镜 管理后台</span>
-						<span class="badge">默认关闭公开注册</span>
+						${
+							registrationOpen
+								? '<span class="badge ok">已开放外部注册</span>'
+								: '<span class="badge">默认关闭公开注册</span>'
+						}
 					</div>
 					<div style="display:flex;align-items:center;gap:12px">
 						<a class="link-btn" href="/" style="text-decoration:none">返回用户台</a>
@@ -149,6 +159,7 @@ export function mountAdminApp(
 								</div>
 							</div>
 							<div style="display:flex;gap:6px;flex-wrap:wrap">
+								<button class="btn small" data-email="${escapeHtml(u.id)}">${u.email ? "修改邮箱" : "绑定邮箱"}</button>
 								<button class="btn small" data-reset="${escapeHtml(u.id)}" data-name="${escapeHtml(u.username)}">重置密码</button>
 								<button class="btn small" data-toggle="${escapeHtml(u.id)}" data-disabled="${u.disabled ? "1" : "0"}" data-name="${escapeHtml(u.username)}">${u.disabled ? "启用账号" : "禁用账号"}</button>
 								<button class="btn small danger" data-delete="${escapeHtml(u.id)}" data-name="${escapeHtml(u.username)}">删除用户</button>
@@ -240,6 +251,86 @@ export function mountAdminApp(
 						}
 					});
 			});
+
+		const userMap = new Map(users.map((u) => [u.id, u]));
+		for (const btn of root.querySelectorAll<HTMLButtonElement>(
+			"[data-email]",
+		)) {
+			btn.addEventListener("click", () => {
+				const target = userMap.get(btn.dataset.email ?? "");
+				if (!target) return;
+				const hasEmail = Boolean(target.email);
+				const uses = emailAvailable ? "登录和找回密码" : "登录";
+				helpers.openModal(`
+					<h3 style="margin:0 0 6px;font-size:17px">${escapeHtml(`${hasEmail ? "修改" : "绑定"} ${target.username} 的邮箱`)}</h3>
+					<p style="margin:0 0 14px;font-size:13px;color:var(--muted)">邮箱可用于${uses}，变更后用户需重新登录。</p>
+					<form id="admin-email-form">
+						<div style="margin-bottom:16px">
+							<label class="label" for="admin-user-email">邮箱</label>
+							<input id="admin-user-email" class="input" type="email" placeholder="name@example.com" maxlength="254" value="${escapeHtml(target.email ?? "")}" required />
+						</div>
+						<div class="modal-actions" style="justify-content:space-between;align-items:center">
+							<div>
+								${hasEmail ? '<button class="btn danger" type="button" id="admin-remove-email">解除绑定</button>' : ""}
+							</div>
+							<div style="display:flex;gap:8px">
+								<button class="btn" type="button" id="admin-cancel-email">取消</button>
+								<button class="btn primary" type="submit">${hasEmail ? "保存邮箱" : "绑定邮箱"}</button>
+							</div>
+						</div>
+					</form>
+				`);
+				document
+					.getElementById("admin-cancel-email")
+					?.addEventListener("click", helpers.closeModal);
+				document
+					.getElementById("admin-remove-email")
+					?.addEventListener("click", () => {
+						helpers.openConfirmModal(
+							"解除邮箱绑定",
+							`解除后该邮箱无法用于${uses}，用户 ${target.username} 需重新登录。`,
+							"解除绑定",
+							async () => {
+								await adminFetch(
+									`/admin/api/users/${encodeURIComponent(target.id)}/email`,
+									{
+										method: "POST",
+										body: JSON.stringify({ email: null }),
+									},
+								);
+								await loadUsers();
+								render();
+								helpers.toast(`已解除 ${target.username} 的邮箱绑定`);
+							},
+						);
+					});
+				document
+					.getElementById("admin-email-form")
+					?.addEventListener("submit", async (e) => {
+						e.preventDefault();
+						const nextEmail = (
+							document.getElementById("admin-user-email") as HTMLInputElement
+						).value.trim();
+						try {
+							await adminFetch(
+								`/admin/api/users/${encodeURIComponent(target.id)}/email`,
+								{
+									method: "POST",
+									body: JSON.stringify({ email: nextEmail }),
+								},
+							);
+							helpers.closeModal();
+							await loadUsers();
+							render();
+							helpers.toast(`已保存 ${target.username} 的邮箱`);
+						} catch (err) {
+							helpers.toast(
+								err instanceof Error ? err.message : "保存邮箱失败",
+							);
+						}
+					});
+			});
+		}
 
 		for (const btn of root.querySelectorAll<HTMLButtonElement>(
 			"[data-reset]",

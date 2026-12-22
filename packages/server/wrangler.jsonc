@@ -7,6 +7,7 @@
 	"compatibility_flags": ["global_fetch_strictly_public"],
 	// 自动部署时保留 Cloudflare 控制台与 CLI 中配置的环境变量和密钥
 	"keep_vars": true,
+	"send_email": [{ "name": "EMAIL" }],
 	"build": {
 		"command": "pnpm run build"
 	},

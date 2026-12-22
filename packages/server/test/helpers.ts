@@ -259,27 +259,86 @@ export function createMemoryR2() {
 	return { bucket, objects };
 }
 
-export function createExecutionContext(): ExecutionContext {
+export function createExecutionContext() {
 	const pending: Promise<unknown>[] = [];
-	return {
+	const ctx = {
 		waitUntil(p: Promise<unknown>) {
 			pending.push(p);
 		},
 		passThroughOnException() {},
 		props: {},
 	} as unknown as ExecutionContext;
+	async function flushWaitUntil(): Promise<void> {
+		while (pending.length > 0) {
+			const batch = pending.splice(0, pending.length);
+			await Promise.allSettled(batch);
+		}
+	}
+	return { ctx, flushWaitUntil };
 }
 
-export function createTestHarness(options: { adminKey?: string } = {}) {
+export interface RecordedEmail {
+	from: string;
+	to: string;
+	subject: string;
+	text: string;
+	html: string;
+}
+
+export function createTestHarness(
+	options: {
+		adminKey?: string;
+		emailFrom?: string;
+		allowRegistration?: boolean;
+		mockEmail?: boolean;
+	} = {},
+) {
 	const db = createSqliteD1();
 	const kv = createMemoryKV();
 	const r2 = createMemoryR2();
 	const assetRequests: string[] = [];
+	const sentEmails: RecordedEmail[] = [];
+	const failRecipients = new Set<string>();
+
+	const mockEmailBinding = options.mockEmail
+		? ({
+				async send(message: {
+					from: string;
+					to: string | string[];
+					subject?: string;
+					text?: string;
+					html?: string;
+				}) {
+					const recipients = Array.isArray(message.to)
+						? message.to
+						: [message.to];
+					for (const recipient of recipients) {
+						if (failRecipients.has(recipient)) {
+							throw new Error(`simulated email failure for ${recipient}`);
+						}
+					}
+					for (const recipient of recipients) {
+						sentEmails.push({
+							from: message.from,
+							to: recipient,
+							subject: message.subject ?? "",
+							text: message.text ?? "",
+							html: message.html ?? "",
+						});
+					}
+					return { messageId: `mock-${sentEmails.length}` };
+				},
+			} as unknown as SendEmail)
+		: undefined;
+
 	const env: AppEnv = {
 		DB: db,
 		OAUTH_KV: kv,
 		STORAGE: r2.bucket,
 		ADMIN_KEY: options.adminKey ?? "test-admin-secret-key",
+		EMAIL: mockEmailBinding,
+		EMAIL_FROM: options.emailFrom,
+		ALLOW_REGISTRATION: options.allowRegistration ? "true" : undefined,
 		ASSETS: {
 			async fetch(input: RequestInfo | URL): Promise<Response> {
 				const url =
@@ -296,7 +355,7 @@ export function createTestHarness(options: { adminKey?: string } = {}) {
 		} as unknown as Fetcher,
 	};
 
-	const ctx = createExecutionContext();
+	const { ctx, flushWaitUntil } = createExecutionContext();
 
 	function fetchWorker(
 		pathOrUrl: string,
@@ -308,7 +367,16 @@ export function createTestHarness(options: { adminKey?: string } = {}) {
 		return worker.fetch(new Request(url, init), env, ctx);
 	}
 
-	return { env, ctx, r2, assetRequests, fetchWorker };
+	return {
+		env,
+		ctx,
+		r2,
+		assetRequests,
+		sentEmails,
+		failRecipients,
+		flushWaitUntil,
+		fetchWorker,
+	};
 }
 
 export function extractCookie(response: Response): string {

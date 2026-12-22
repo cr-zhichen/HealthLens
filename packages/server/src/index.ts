@@ -22,7 +22,11 @@ import type { AgentGrantRow, AppEnv, UserRow } from "./types.ts";
 
 const defaultHandler: ExportedHandler<AppEnv> &
 	Pick<Required<ExportedHandler<AppEnv>>, "fetch"> = {
-	async fetch(request: Request, env: AppEnv): Promise<Response> {
+	async fetch(
+		request: Request,
+		env: AppEnv,
+		ctx: ExecutionContext,
+	): Promise<Response> {
 		const url = new URL(request.url);
 		const parts = url.pathname.split("/").filter(Boolean);
 
@@ -97,7 +101,7 @@ const defaultHandler: ExportedHandler<AppEnv> &
 			const [, group, ...rest] = parts;
 			switch (group) {
 				case "auth":
-					return handleAuthRoute(request, env, rest[0]);
+					return handleAuthRoute(request, env, rest, ctx);
 				case "settings":
 					if (rest[0] === "notifications") {
 						return handleNotificationSettings(request, env);
