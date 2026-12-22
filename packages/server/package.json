@@ -1,6 +1,6 @@
 {
 	"name": "healthlens-server",
-	"version": "0.1.3",
+	"version": "0.1.4",
 	"private": true,
 	"type": "module",
 	"description": "健康透镜服务端：个人健康数据存储、看板与远程 MCP 服务",
