@@ -36,5 +36,7 @@
 	// 数据库、OAuth 状态与原始归档存储；省略个人账号 ID，由 Wrangler 自动创建并复用
 	"d1_databases": [{ "binding": "DB" }],
 	"kv_namespaces": [{ "binding": "OAUTH_KV" }],
-	"r2_buckets": [{ "binding": "STORAGE" }]
+	"r2_buckets": [{ "binding": "STORAGE" }],
+	// 允许 Cloudflare Workers Builds 在非生产分支生成隔离的 Worker Preview，不连接生产存储资源
+	"previews": {}
 }
