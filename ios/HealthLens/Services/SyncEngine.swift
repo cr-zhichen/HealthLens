@@ -35,6 +35,8 @@ final class SyncEngine: ObservableObject {
     @Published var todayUploadedCount: Int
     @Published var backfillProgress: Int
     @Published var backfillDone: Bool
+    @Published var backfillEarliestDate: Date?
+    @Published var backfillStatusDetail: String?
     @Published var syncLogs: [SyncLogEntry]
     @Published var categoryLastSync: [String: Date]
     @Published var pushChannelState: PushChannelState = .unsupported
@@ -44,6 +46,8 @@ final class SyncEngine: ObservableObject {
     private var apnsEnv: String = "production"
     private var notificationAuth: String = "notDetermined"
     private var queuedSyncRequest: (id: String?, sourceLabel: String)?
+    private var pendingCategoryBackfills: Set<HealthCategory> = []
+    private var activeBackgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     private init() {
         let creds = keychain.load()
@@ -57,8 +61,38 @@ final class SyncEngine: ObservableObject {
         self.todayUploadedCount = stateStore.todayUploadedCount
         self.backfillProgress = stateStore.backfillProgress
         self.backfillDone = stateStore.backfillDone
+        self.backfillEarliestDate = stateStore.backfillEarliestDate
         self.syncLogs = stateStore.syncLogs
         self.categoryLastSync = stateStore.categoryLastSync
+    }
+
+    var historyCompletedSummaryText: String {
+        guard let earliest = backfillEarliestDate else { return "全部历史数据" }
+        return "全部历史数据（自 \(Self.ymString(from: earliest)) 起）"
+    }
+
+    private static func ymString(from date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = .current
+        fmt.dateFormat = "yyyy-MM"
+        return fmt.string(from: date)
+    }
+
+    private func startBackgroundProtection(name: String) {
+        endBackgroundProtection()
+        activeBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor in
+                self?.endBackgroundProtection()
+            }
+        }
+    }
+
+    private func endBackgroundProtection() {
+        guard activeBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(activeBackgroundTask)
+        activeBackgroundTask = .invalid
     }
 
     var serverHostLabel: String {
@@ -100,10 +134,13 @@ final class SyncEngine: ObservableObject {
         guard onboardingCompleted, let credentials else { return }
         await flushRetryQueue(credentials: credentials)
         await checkPendingRemoteRequests()
-        // 超过 15 分钟未同步时自动执行一次前台补偿增量同步
+        // 超过 15 分钟未同步，或尚有未完成的历史数据时自动执行前台同步与续传
         let staleSec = lastSyncDate.map { Date().timeIntervalSince($0) } ?? .infinity
-        if staleSec >= 15 * 60 && !isSyncing {
-            await syncNow(sourceLabel: "前台自动同步", daysWindow: dynamicDaysWindow())
+        if (staleSec >= 15 * 60 || !backfillDone) && !isSyncing {
+            await syncNow(
+                sourceLabel: !backfillDone ? "自动续传历史数据" : "前台自动同步",
+                daysWindow: dynamicDaysWindow()
+            )
         }
     }
 
@@ -117,7 +154,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -157,11 +194,8 @@ final class SyncEngine: ObservableObject {
         onboardingCompleted = true
         selectedTab = .sync
         await pushDeviceMetadata()
-        await syncNow(sourceLabel: "首次同步（近 30 天）", daysWindow: 30)
+        await syncNow(sourceLabel: "首次全量同步", daysWindow: 30)
         scheduleBackgroundTasks()
-        Task {
-            _ = await runNextBackfillChunk()
-        }
     }
 
     func toggleCategory(_ category: HealthCategory, enabled: Bool) {
@@ -176,7 +210,7 @@ final class SyncEngine: ObservableObject {
         if enabled {
             Task {
                 try? await authorizeHealthKit()
-                await syncNow(sourceLabel: "补齐「\(category.displayName)」历史", daysWindow: 30)
+                await backfillSingleCategoryHistory(category)
             }
         } else {
             healthKit.setupBackgroundDelivery(for: enabledCategories) { [weak self] in
@@ -219,7 +253,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
@@ -256,7 +290,9 @@ final class SyncEngine: ObservableObject {
             return
         }
         isSyncing = true
+        startBackgroundProtection(name: "HealthLensSync")
 
+        let hadAnchors = stateStore.hasAnyAnchors
         let window = daysWindow ?? dynamicDaysWindow(minimum: 7)
         await flushRetryQueue(credentials: credentials)
 
@@ -272,6 +308,7 @@ final class SyncEngine: ObservableObject {
             }
         }
 
+        var recentSucceeded = false
         do {
             let collected = try await healthKit.collectBatch(
                 categories: enabledCategories,
@@ -281,7 +318,7 @@ final class SyncEngine: ObservableObject {
                 useAnchors: !reconcile,
                 syncRequestId: syncRequestId,
                 reconcileDates: reconcileDates,
-                backfillProgress: max(backfillProgress, stateStore.backfillCompletedMonths == 0 ? 8 : backfillProgress),
+                backfillProgress: backfillProgress,
                 backfillDone: backfillDone
             )
             do {
@@ -289,11 +326,14 @@ final class SyncEngine: ObservableObject {
                 for (key, anchor) in collected.pendingAnchors {
                     stateStore.saveAnchor(anchor, for: key)
                 }
-                recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount, daysWindow: window)
+                recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
+                recentSucceeded = true
                 let count = res.uploadedCount ?? collected.batch.totalItemCount
                 let delText = (res.deletedCount ?? 0) > 0 ? "，删除 \(res.deletedCount ?? 0) 条" : ""
                 appendLog(source: sourceLabel, detail: "同步 \(count) 条记录\(delText)", status: "已完成", ok: true)
-                showBanner("已同步 \(count) 条健康记录")
+                if stateStore.backfillDone || reconcile {
+                    showBanner("已同步 \(count) 条健康记录")
+                }
             } catch let apiErr as APIClientError {
                 switch apiErr {
                 case .unauthorized:
@@ -324,7 +364,25 @@ final class SyncEngine: ObservableObject {
             showBanner(error.localizedDescription)
         }
 
+        if recentSucceeded && !reconcile && !stateStore.backfillDone {
+            await drainHistoricalBackfill(
+                credentials: credentials,
+                initialCursorIfFresh: (!hadAnchors && window >= 30) ? start : nil
+            )
+        }
+
+        backfillStatusDetail = nil
+        endBackgroundProtection()
         isSyncing = false
+
+        if !pendingCategoryBackfills.isEmpty {
+            let queuedCategories = pendingCategoryBackfills
+            pendingCategoryBackfills.removeAll()
+            for cat in queuedCategories where enabledCategories.contains(cat) {
+                await backfillSingleCategoryHistory(cat)
+            }
+        }
+
         if let pending = queuedSyncRequest {
             queuedSyncRequest = nil
             await syncNow(syncRequestId: pending.id, sourceLabel: pending.sourceLabel)
@@ -355,7 +413,7 @@ final class SyncEngine: ObservableObject {
             for (k, anchor) in collected.pendingAnchors {
                 stateStore.saveAnchor(anchor, for: k)
             }
-            recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount, daysWindow: window)
+            recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
             appendLog(source: "\(initiator) 请求同步", detail: "静默唤醒完成，新增 \(res.uploadedCount ?? 0) 条记录", status: "已完成", ok: true)
             return .uploaded
         } catch HealthKitAccessError.databaseLocked {
@@ -395,36 +453,212 @@ final class SyncEngine: ObservableObject {
         }
     }
 
-    @discardableResult
-    func runNextBackfillChunk() async -> Bool {
-        guard let credentials, !stateStore.backfillDone, !isSyncing else { return false }
+    func resumeHistoricalBackfill() async {
+        guard let credentials, !stateStore.backfillDone, !isSyncing else { return }
         isSyncing = true
-        defer { isSyncing = false }
+        startBackgroundProtection(name: "HealthLensBackfill")
+        await drainHistoricalBackfill(credentials: credentials, initialCursorIfFresh: nil)
+        backfillStatusDetail = nil
+        endBackgroundProtection()
+        isSyncing = false
+    }
 
-        let doneMonths = stateStore.backfillCompletedMonths
-        let end = Calendar.current.date(byAdding: .day, value: -(doneMonths * 30), to: Date()) ?? Date()
-        let start = Calendar.current.date(byAdding: .day, value: -30, to: end) ?? end.addingTimeInterval(-30 * 86400)
-        let nextMonths = min(12, doneMonths + 1)
-        let nextProgress = Int((Double(nextMonths) / 12.0 * 100.0).rounded())
+    private func drainHistoricalBackfill(
+        credentials: PairedCredentials,
+        initialCursorIfFresh: Date?
+    ) async {
+        guard !stateStore.backfillDone else { return }
 
         do {
-            let collected = try await healthKit.collectBatch(
-                categories: enabledCategories,
-                startDate: start,
-                endDate: end,
-                stateStore: stateStore,
-                useAnchors: false,
-                syncRequestId: nil,
-                backfillProgress: nextProgress,
-                backfillDone: nextMonths >= 12
+            if stateStore.backfillCursorDate == nil || stateStore.backfillAnchorStartDate == nil {
+                backfillStatusDetail = "正在扫描 Apple 健康历史范围…"
+                let earliest = try await healthKit.earliestSampleDate(for: enabledCategories)
+                let startCursor = initialCursorIfFresh ?? Date()
+                stateStore.backfillEarliestDate = earliest
+                backfillEarliestDate = earliest
+
+                guard let earliest, earliest < startCursor else {
+                    stateStore.backfillDone = true
+                    backfillDone = true
+                    backfillProgress = 100
+                    await pushDeviceMetadata()
+                    return
+                }
+                stateStore.backfillAnchorStartDate = startCursor
+                stateStore.backfillCursorDate = startCursor
+                backfillProgress = stateStore.backfillProgress
+            } else {
+                backfillEarliestDate = stateStore.backfillEarliestDate
+            }
+
+            var recordsUploaded = 0
+            while !Task.isCancelled,
+                  let cursor = stateStore.backfillCursorDate,
+                  let earliest = stateStore.backfillEarliestDate {
+                if cursor <= earliest {
+                    stateStore.backfillDone = true
+                    backfillDone = true
+                    backfillProgress = 100
+                    await pushDeviceMetadata()
+                    break
+                }
+
+                let chunkEnd = cursor
+                let rawStart = Calendar.current.date(byAdding: .day, value: -30, to: chunkEnd) ?? chunkEnd.addingTimeInterval(-30 * 86400)
+                let chunkStart = max(earliest, rawStart)
+                let isFinalChunk = chunkStart <= earliest
+
+                backfillStatusDetail = "正在同步 \(Self.ymString(from: chunkStart)) 历史数据…"
+
+                let nextProgress: Int = {
+                    if isFinalChunk { return 100 }
+                    guard let anchorStart = stateStore.backfillAnchorStartDate else { return backfillProgress }
+                    let total = anchorStart.timeIntervalSince(earliest)
+                    guard total > 0 else { return 100 }
+                    let covered = max(0, min(total, anchorStart.timeIntervalSince(chunkStart)))
+                    return min(99, max(1, Int((covered / total * 100.0).rounded())))
+                }()
+
+                let collected = try await healthKit.collectBatch(
+                    categories: enabledCategories,
+                    startDate: chunkStart,
+                    endDate: chunkEnd,
+                    stateStore: stateStore,
+                    useAnchors: false,
+                    syncRequestId: nil,
+                    includeRecentHourly: false,
+                    backfillProgress: nextProgress,
+                    backfillDone: isFinalChunk
+                )
+
+                if collected.batch.totalItemCount == 0 {
+                    stateStore.backfillCursorDate = chunkStart
+                    if isFinalChunk {
+                        stateStore.backfillDone = true
+                        backfillDone = true
+                        backfillProgress = 100
+                        await pushDeviceMetadata()
+                        break
+                    }
+                    backfillProgress = stateStore.backfillProgress
+                    continue
+                }
+
+                let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
+                let count = res.uploadedCount ?? collected.batch.totalItemCount
+                recordsUploaded += count
+                recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
+
+                stateStore.backfillCursorDate = chunkStart
+                if isFinalChunk {
+                    stateStore.backfillDone = true
+                }
+                backfillProgress = stateStore.backfillProgress
+                backfillDone = stateStore.backfillDone
+            }
+
+            if stateStore.backfillDone {
+                let sinceText = stateStore.backfillEarliestDate.map { "自 \(Self.ymString(from: $0)) 起的" } ?? ""
+                appendLog(
+                    source: "全量历史同步",
+                    detail: "已同步\(sinceText)全部历史，共 \(recordsUploaded) 条记录",
+                    status: "已完成",
+                    ok: true
+                )
+                showBanner("全部历史数据已同步完成")
+            }
+        } catch HealthKitAccessError.databaseLocked {
+            let cursorText = stateStore.backfillCursorDate.map { Self.ymString(from: $0) } ?? ""
+            appendLog(
+                source: "历史数据同步",
+                detail: "手机锁屏已暂停（\(backfillProgress)% \(cursorText)），解锁打开后自动继续",
+                status: "待续传",
+                ok: false
             )
-            _ = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
-            stateStore.backfillCompletedMonths = nextMonths
-            backfillProgress = stateStore.backfillProgress
-            backfillDone = stateStore.backfillDone
-            return true
+            scheduleBackgroundTasks()
         } catch {
-            return false
+            appendLog(
+                source: "历史数据同步",
+                detail: "已同步至 \(backfillProgress)%，\(error.localizedDescription)",
+                status: "待续传",
+                ok: false
+            )
+            scheduleBackgroundTasks()
+        }
+    }
+
+    private func backfillSingleCategoryHistory(_ category: HealthCategory) async {
+        guard let credentials else { return }
+        if isSyncing {
+            pendingCategoryBackfills.insert(category)
+            return
+        }
+        if !stateStore.backfillDone {
+            await syncNow(sourceLabel: "同步「\(category.displayName)」历史", daysWindow: 30)
+            return
+        }
+
+        isSyncing = true
+        startBackgroundProtection(name: "HealthLensCategoryBackfill")
+        defer {
+            backfillStatusDetail = nil
+            endBackgroundProtection()
+            isSyncing = false
+        }
+
+        do {
+            let targetSet: Set<HealthCategory> = [category]
+            guard let earliest = try await healthKit.earliestSampleDate(for: targetSet) else {
+                appendLog(source: "同步「\(category.displayName)」", detail: "Apple 健康中暂无该分类的历史记录", status: "已完成", ok: true)
+                await pushDeviceMetadata()
+                return
+            }
+
+            var cursor = Date()
+            var totalUploaded = 0
+            while !Task.isCancelled && cursor > earliest {
+                let rawStart = Calendar.current.date(byAdding: .day, value: -30, to: cursor) ?? cursor.addingTimeInterval(-30 * 86400)
+                let chunkStart = max(earliest, rawStart)
+                backfillStatusDetail = "正在同步「\(category.displayName)」\(Self.ymString(from: chunkStart))…"
+
+                let collected = try await healthKit.collectBatch(
+                    categories: targetSet,
+                    startDate: chunkStart,
+                    endDate: cursor,
+                    stateStore: stateStore,
+                    useAnchors: false,
+                    syncRequestId: nil,
+                    includeRecentHourly: false
+                )
+                if collected.batch.totalItemCount > 0 {
+                    let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
+                    totalUploaded += res.uploadedCount ?? collected.batch.totalItemCount
+                    recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
+                }
+                cursor = chunkStart
+            }
+
+            if let prevEarliest = stateStore.backfillEarliestDate {
+                if earliest < prevEarliest {
+                    stateStore.backfillEarliestDate = earliest
+                    backfillEarliestDate = earliest
+                }
+            } else {
+                stateStore.backfillEarliestDate = earliest
+                backfillEarliestDate = earliest
+            }
+
+            appendLog(
+                source: "同步「\(category.displayName)」",
+                detail: "已同步自 \(Self.ymString(from: earliest)) 起的全部历史，共 \(totalUploaded) 条记录",
+                status: "已完成",
+                ok: true
+            )
+            showBanner("已同步「\(category.displayName)」全部历史")
+            await pushDeviceMetadata()
+        } catch {
+            appendLog(source: "同步「\(category.displayName)」", detail: error.localizedDescription, status: "同步失败", ok: false)
+            showBanner(error.localizedDescription)
         }
     }
 
@@ -445,6 +679,8 @@ final class SyncEngine: ObservableObject {
         todayUploadedCount = 0
         backfillProgress = 0
         backfillDone = false
+        backfillEarliestDate = nil
+        backfillStatusDetail = nil
         syncLogs = []
         categoryLastSync = [:]
         enabledCategories = HealthCategory.defaultSet
@@ -464,18 +700,13 @@ final class SyncEngine: ObservableObject {
         }
     }
 
-    private func recordSuccessfulUpload(res: SyncUploadResponse, fallbackCount: Int, daysWindow: Int) {
+    private func recordSuccessfulUpload(res: SyncUploadResponse, fallbackCount: Int) {
         let now = Date()
         lastSyncDate = now
         stateStore.lastSyncDate = now
         let nextToday = res.todayUploadedCount ?? (stateStore.todayUploadedCount + fallbackCount)
         todayUploadedCount = nextToday
         stateStore.todayUploadedCount = nextToday
-        if stateStore.backfillCompletedMonths == 0 && daysWindow >= 30 {
-            stateStore.backfillCompletedMonths = 1
-            backfillProgress = stateStore.backfillProgress
-            backfillDone = stateStore.backfillDone
-        }
         var map = categoryLastSync
         for cat in enabledCategories {
             map[cat.rawValue] = now

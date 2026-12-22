@@ -54,10 +54,7 @@ final class PushNotificationManager: NSObject, UIApplicationDelegate, UNUserNoti
 
         BGTaskScheduler.shared.register(forTaskWithIdentifier: "cn.ccrui.healthlens.backfill", using: nil) { task in
             let work = Task { @MainActor in
-                while !Task.isCancelled && !SyncEngine.shared.backfillDone {
-                    let progressed = await SyncEngine.shared.runNextBackfillChunk()
-                    if !progressed { break }
-                }
+                await SyncEngine.shared.resumeHistoricalBackfill()
                 SyncEngine.shared.scheduleBackgroundTasks()
                 task.setTaskCompleted(success: !Task.isCancelled)
             }

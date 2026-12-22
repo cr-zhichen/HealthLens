@@ -493,7 +493,7 @@ export async function queryMetricSeries(
 
 	const now = opts.nowMs ?? Date.now();
 	const endDate = opts.endDate ?? localDateInTimezone(now, user.timezone);
-	const days = Math.min(365, Math.max(1, opts.days ?? 30));
+	const days = Math.min(3650, Math.max(1, opts.days ?? 30));
 	const startDate = opts.startDate ?? shiftDate(endDate, -(days - 1));
 	const spanDays = Math.max(
 		1,
@@ -631,7 +631,7 @@ export async function analyzeSleep(
 	nowMs = Date.now(),
 ) {
 	const end = endDate ?? localDateInTimezone(nowMs, user.timezone);
-	const clampedDays = Math.min(90, Math.max(1, days));
+	const clampedDays = Math.min(365, Math.max(1, days));
 	const start = shiftDate(end, -(clampedDays - 1));
 	const { results } = await db
 		.prepare(
@@ -707,7 +707,7 @@ export async function analyzeWorkouts(
 ) {
 	const now = opts.nowMs ?? Date.now();
 	const end = localDateInTimezone(now, user.timezone);
-	const days = Math.min(365, Math.max(1, opts.days ?? 30));
+	const days = Math.min(3650, Math.max(1, opts.days ?? 30));
 	const start = shiftDate(end, -(days - 1));
 	const limit = Math.min(100, Math.max(1, opts.limit ?? 30));
 
@@ -942,7 +942,7 @@ export async function queryHealthRecords(
 	}
 	const now = opts.nowMs ?? Date.now();
 	const end = localDateInTimezone(now, user.timezone);
-	const days = Math.min(365, Math.max(1, opts.days ?? 30));
+	const days = Math.min(3650, Math.max(1, opts.days ?? 30));
 	const start = shiftDate(end, -(days - 1));
 	const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
 	const placeholders = targetCats.map(() => "?").join(", ");

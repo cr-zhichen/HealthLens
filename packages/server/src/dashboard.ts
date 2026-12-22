@@ -14,6 +14,7 @@ const RANGE_DAYS: Record<string, number> = {
 	"30d": 30,
 	"90d": 90,
 	"1y": 365,
+	all: 3650,
 };
 
 export async function handleDashboardRoute(

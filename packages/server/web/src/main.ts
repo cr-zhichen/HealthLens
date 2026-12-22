@@ -835,7 +835,11 @@ function renderTrendsTab(el: HTMLElement) {
 		.filter((v): v is number => v !== null);
 	const labels = points
 		.filter((p) => p.value !== null)
-		.map((p) => p.date.slice(5));
+		.map((p) =>
+			trendRange === "1y" || trendRange === "all"
+				? p.date.slice(0, 7)
+				: p.date.slice(5),
+		);
 	const stats = series?.stats ?? {};
 	const baseline = series?.baseline30d;
 	const unit = series?.unit ?? "";
@@ -857,6 +861,7 @@ function renderTrendsTab(el: HTMLElement) {
 					["30d", "30 天"],
 					["90d", "90 天"],
 					["1y", "1 年"],
+					["all", "全部"],
 				]
 					.map(
 						([k, lb]) =>

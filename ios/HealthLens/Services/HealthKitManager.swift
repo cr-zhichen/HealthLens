@@ -111,6 +111,75 @@ final class HealthKitManager {
         }
     }
 
+    private static let earliestValidHealthDate = Date(timeIntervalSince1970: 1_167_609_600)
+
+    /// 并发探测已开启健康分类在 Apple Health 中最早的一条有效记录日期（过滤早于 2007-01-01 的异常时间戳）。
+    func earliestSampleDate(for categories: Set<HealthCategory>) async throws -> Date? {
+        guard isAvailable else { throw HealthKitAccessError.unavailable }
+        #if targetEnvironment(simulator)
+        if simulatedLocked {
+            throw HealthKitAccessError.databaseLocked
+        }
+        #endif
+        let protectedAvailable = await MainActor.run { UIApplication.shared.isProtectedDataAvailable }
+        if !protectedAvailable {
+            throw HealthKitAccessError.databaseLocked
+        }
+
+        let sampleTypes = HealthKitCatalog.readTypes(for: categories).compactMap { $0 as? HKSampleType }
+        guard !sampleTypes.isEmpty else { return nil }
+        let now = Date()
+        let floorDate = Self.earliestValidHealthDate
+
+        var earliest: Date?
+        try await withThrowingTaskGroup(of: Date?.self) { group in
+            for sampleType in sampleTypes {
+                group.addTask { [store] in
+                    try await Self.queryEarliestDate(
+                        store: store,
+                        sampleType: sampleType,
+                        floorDate: floorDate,
+                        endDate: now
+                    )
+                }
+            }
+            for try await candidate in group {
+                guard let candidate else { continue }
+                if let current = earliest {
+                    if candidate < current { earliest = candidate }
+                } else {
+                    earliest = candidate
+                }
+            }
+        }
+        return earliest.map { Calendar.current.startOfDay(for: $0) }
+    }
+
+    private static func queryEarliestDate(
+        store: HKHealthStore,
+        sampleType: HKSampleType,
+        floorDate: Date,
+        endDate: Date
+    ) async throws -> Date? {
+        let predicate = HKQuery.predicateForSamples(withStart: floorDate, end: endDate, options: [])
+        let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
+        return try await withCheckedThrowingContinuation { continuation in
+            let query = HKSampleQuery(
+                sampleType: sampleType,
+                predicate: predicate,
+                limit: 1,
+                sortDescriptors: [sort]
+            ) { _, results, error in
+                if let error = error as NSError?, error.code == HKError.Code.errorDatabaseInaccessible.rawValue {
+                    continuation.resume(throwing: HealthKitAccessError.databaseLocked)
+                    return
+                }
+                continuation.resume(returning: results?.first?.startDate)
+            }
+            store.execute(query)
+        }
+    }
+
     /// 采集指定时间窗口内的汇总指标、睡眠、运动与离散样本；支持增量 Anchor 及删除同步。
     func collectBatch(
         categories: Set<HealthCategory>,
@@ -119,6 +188,7 @@ final class HealthKitManager {
         stateStore: SyncStateStore,
         useAnchors: Bool,
         syncRequestId: String?,
+        includeRecentHourly: Bool = true,
         reconcileDates: [String] = [],
         backfillProgress: Int? = nil,
         backfillDone: Bool? = nil
@@ -149,11 +219,13 @@ final class HealthKitManager {
             dailyMetrics.append(contentsOf: daily)
         }
 
-        // 近 48 小时核心指标小时级聚合（步数、心率）
-        let recent48h = max(startDate, endDate.addingTimeInterval(-48 * 3600))
-        for spec in specs where spec.key == "steps" || spec.key == "heart_rate" {
-            let hourly = try await queryHourlyStatistics(spec: spec, startDate: recent48h, endDate: endDate)
-            hourlyMetrics.append(contentsOf: hourly)
+        // 近 48 小时核心指标小时级聚合（步数、心率），历史回填分片跳过
+        if includeRecentHourly {
+            let recent48h = max(startDate, endDate.addingTimeInterval(-48 * 3600))
+            for spec in specs where spec.key == "steps" || spec.key == "heart_rate" {
+                let hourly = try await queryHourlyStatistics(spec: spec, startDate: recent48h, endDate: endDate)
+                hourlyMetrics.append(contentsOf: hourly)
+            }
         }
 
         // 2. 睡眠阶段聚合与夜间生命体征补充

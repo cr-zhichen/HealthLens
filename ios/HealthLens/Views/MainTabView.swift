@@ -103,11 +103,11 @@ private struct SyncTabView: View {
                         PanelCard {
                             if engine.backfillDone {
                                 HStack {
-                                    Text("过去 1 年历史数据")
+                                    Text(engine.historyCompletedSummaryText)
                                         .font(.subheadline)
                                         .foregroundStyle(.primary)
                                     Spacer()
-                                    Text("已完成")
+                                    Text("已同步")
                                         .font(.footnote)
                                         .foregroundStyle(.secondary)
                                 }
@@ -115,7 +115,7 @@ private struct SyncTabView: View {
                             } else {
                                 VStack(alignment: .leading, spacing: 10) {
                                     HStack {
-                                        Text("正在补齐过去 1 年历史")
+                                        Text(engine.backfillStatusDetail ?? "正在同步全部历史数据")
                                             .font(.subheadline)
                                             .foregroundStyle(.primary)
                                         Spacer()
@@ -140,7 +140,11 @@ private struct SyncTabView: View {
                         }
 
                         if !engine.backfillDone {
-                            SectionFooterLabel(text: "近 30 天数据已就绪，其余历史将在充电与 Wi-Fi 下自动分批完成。")
+                            SectionFooterLabel(
+                                text: engine.isSyncing
+                                    ? "保持应用开启即可一次性同步全部历史记录，中途离开也会自动续传。"
+                                    : "点击上方「立即同步」即可继续同步剩余历史记录。"
+                            )
                         }
                     }
 
@@ -272,7 +276,7 @@ private struct MetricsTabView: View {
                         }
                     }
 
-                    SectionFooterLabel(text: "点击分类查看包含的健康指标，新开启的分类会自动补齐近 30 天记录。")
+                    SectionFooterLabel(text: "点击分类查看包含的健康指标，新开启的分类会自动同步全部历史记录。")
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)

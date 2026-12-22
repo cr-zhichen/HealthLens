@@ -75,10 +75,26 @@ final class HealthLensCoreTests: XCTestCase {
         store.enqueuePendingBatch(b1)
         XCTAssertEqual(store.loadPendingBatches().count, 1)
 
-        store.backfillCompletedMonths = 6
+        let anchorStart = Date(timeIntervalSince1970: 1_798_000_000)
+        let earliest = anchorStart.addingTimeInterval(-1000 * 86_400)
+        store.backfillEarliestDate = earliest
+        store.backfillAnchorStartDate = anchorStart
+        store.backfillCursorDate = anchorStart
+        XCTAssertEqual(store.backfillProgress, 0)
+        XCTAssertFalse(store.backfillDone)
+
+        store.backfillCursorDate = anchorStart.addingTimeInterval(-500 * 86_400)
         XCTAssertEqual(store.backfillProgress, 50)
         XCTAssertFalse(store.backfillDone)
-        store.backfillCompletedMonths = 12
+
+        store.backfillCursorDate = earliest
+        store.backfillDone = true
+        XCTAssertEqual(store.backfillProgress, 100)
         XCTAssertTrue(store.backfillDone)
+
+        store.resetBackfill()
+        XCTAssertEqual(store.backfillProgress, 0)
+        XCTAssertFalse(store.backfillDone)
+        XCTAssertFalse(store.hasAnyAnchors)
     }
 }

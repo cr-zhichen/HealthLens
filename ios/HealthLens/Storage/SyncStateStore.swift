@@ -66,17 +66,59 @@ final class SyncStateStore {
         return fmt.string(from: Date())
     }
 
-    var backfillCompletedMonths: Int {
-        get { defaults.integer(forKey: prefix + "backfill_months") }
-        set { defaults.set(min(12, max(0, newValue)), forKey: prefix + "backfill_months") }
+    var backfillDone: Bool {
+        get { defaults.bool(forKey: prefix + "history_done") }
+        set { defaults.set(newValue, forKey: prefix + "history_done") }
+    }
+
+    var backfillAnchorStartDate: Date? {
+        get {
+            let ts = defaults.double(forKey: prefix + "history_start_ts")
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }
+        set {
+            defaults.set(newValue?.timeIntervalSince1970 ?? 0, forKey: prefix + "history_start_ts")
+        }
+    }
+
+    var backfillCursorDate: Date? {
+        get {
+            let ts = defaults.double(forKey: prefix + "history_cursor_ts")
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }
+        set {
+            defaults.set(newValue?.timeIntervalSince1970 ?? 0, forKey: prefix + "history_cursor_ts")
+        }
+    }
+
+    var backfillEarliestDate: Date? {
+        get {
+            let ts = defaults.double(forKey: prefix + "history_earliest_ts")
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }
+        set {
+            defaults.set(newValue?.timeIntervalSince1970 ?? 0, forKey: prefix + "history_earliest_ts")
+        }
     }
 
     var backfillProgress: Int {
-        Int((Double(backfillCompletedMonths) / 12.0 * 100.0).rounded())
+        if backfillDone { return 100 }
+        guard let start = backfillAnchorStartDate,
+              let cursor = backfillCursorDate,
+              let earliest = backfillEarliestDate else {
+            return 0
+        }
+        let totalSpan = start.timeIntervalSince(earliest)
+        guard totalSpan > 0 else { return 100 }
+        let covered = max(0, min(totalSpan, start.timeIntervalSince(cursor)))
+        return min(99, max(0, Int((covered / totalSpan * 100.0).rounded())))
     }
 
-    var backfillDone: Bool {
-        backfillCompletedMonths >= 12
+    func resetBackfill() {
+        defaults.removeObject(forKey: prefix + "history_done")
+        defaults.removeObject(forKey: prefix + "history_start_ts")
+        defaults.removeObject(forKey: prefix + "history_cursor_ts")
+        defaults.removeObject(forKey: prefix + "history_earliest_ts")
     }
 
     var categoryLastSync: [String: Date] {
@@ -125,6 +167,10 @@ final class SyncStateStore {
         if let data = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) {
             defaults.set(data, forKey: prefix + "anchor_" + key)
         }
+    }
+
+    var hasAnyAnchors: Bool {
+        defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix(prefix + "anchor_") }
     }
 
     func clearAnchors() {

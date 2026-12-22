@@ -121,7 +121,7 @@ function buildMcpServer(
 					.number()
 					.int()
 					.min(1)
-					.max(365)
+					.max(3650)
 					.optional()
 					.describe("向前回溯的天数，默认 30 天"),
 				start_date: z
@@ -175,7 +175,7 @@ function buildMcpServer(
 					.number()
 					.int()
 					.min(1)
-					.max(90)
+					.max(365)
 					.optional()
 					.describe("分析天数，默认 14 天"),
 				end_date: z
@@ -206,7 +206,7 @@ function buildMcpServer(
 					.number()
 					.int()
 					.min(1)
-					.max(365)
+					.max(3650)
 					.optional()
 					.describe("分析天数，默认 30 天"),
 				activity_type: z
@@ -300,7 +300,7 @@ function buildMcpServer(
 					.number()
 					.int()
 					.min(1)
-					.max(365)
+					.max(3650)
 					.optional()
 					.describe("回溯天数，默认 30 天"),
 				limit: z

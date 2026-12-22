@@ -286,5 +286,43 @@ describe("Device pairing, HealthKit sync, deletion, and export", () => {
 		).json()) as TestOverview;
 		assert.equal(ovAfterWipe.bodyAndVitals.weightKg, null);
 		assert.equal(ovAfterWipe.activity.steps, 8420);
+
+		// 7. Multi-year (> 1 year) history uploads and queries via trends range=all
+		const oldYearRes = await h.fetchWorker("/api/sync/upload", {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${exchanged.deviceToken}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				batchId: "batch-history-2023",
+				categories: ["heart"],
+				dailyMetrics: [
+					{
+						date: "2023-06-15",
+						metric: "hrv_sdnn",
+						unit: "ms",
+						avg: 52,
+						sampleCount: 3,
+					},
+				],
+				backfillProgress: 100,
+				backfillDone: true,
+			}),
+		});
+		assert.equal(oldYearRes.status, 200);
+		const allTrends = (await (
+			await h.fetchWorker("/api/dashboard/trends?metric=hrv_sdnn&range=all", {
+				headers: { Cookie: user.cookie },
+			})
+		).json()) as {
+			series: { points: Array<{ date: string; value: number | null }> };
+		};
+		assert.ok(
+			allTrends.series.points.some(
+				(p) => p.date === "2023-06-15" && p.value === 52,
+			),
+			"range=all should include multi-year historical points",
+		);
 	});
 });
