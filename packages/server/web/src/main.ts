@@ -195,6 +195,44 @@ interface SleepOverview {
 	naps?: SleepNapItem[];
 }
 
+interface LocationSnapshotPayload {
+	country?: string | null;
+	region?: string | null;
+	city?: string | null;
+	district?: string | null;
+	localityDetail?: string | null;
+	placeLabel?: string | null;
+	locationTimezone?: string | null;
+	source?: string;
+	latitude?: number;
+	longitude?: number;
+	horizontalAccuracyM?: number | null;
+}
+
+interface LocationVisitPayload {
+	arrivalAt: number;
+	departureAt?: number | null;
+	durationMin: number;
+	isOngoing: boolean;
+	city?: string | null;
+	district?: string | null;
+	placeLabel?: string | null;
+	localityDetail?: string | null;
+}
+
+interface LocationContextPayload {
+	hasLocation: boolean;
+	precision: "semantic" | "exact";
+	freshness: {
+		recordedAt?: number | null;
+		ageText: string;
+		isStale: boolean;
+		deviceName?: string | null;
+	};
+	current?: LocationSnapshotPayload | null;
+	recentVisits?: LocationVisitPayload[];
+}
+
 interface OverviewPayload {
 	freshness?: {
 		hasDevice?: boolean;
@@ -239,6 +277,7 @@ interface OverviewPayload {
 		recentWindowDays?: number;
 		recentItems: WorkoutItem[];
 	};
+	location?: LocationContextPayload | null;
 }
 
 interface SleepNightItem {
@@ -301,6 +340,7 @@ interface AgentItem {
 	sourceDomain?: string;
 	canRequestSync: boolean;
 	canNotifyUser: boolean;
+	canReadExactLocation?: boolean;
 	allowedCategories?: string[];
 	lastUsedText: string;
 }
@@ -1268,6 +1308,62 @@ function renderOverviewTab(el: HTMLElement) {
 		weekMinutes: 0,
 		recentItems: [],
 	};
+	const location = d.location?.hasLocation ? d.location : null;
+	const locationCardHtml = (() => {
+		if (!location?.current) return "";
+		const cur = location.current;
+		const areaParts = [cur.city, cur.district].filter(Boolean);
+		const primaryPlace =
+			areaParts.length > 0
+				? areaParts.join(" · ")
+				: cur.region || cur.country || "已上报位置";
+		const subParts: string[] = [];
+		if (cur.localityDetail) subParts.push(cur.localityDetail);
+		if (location.freshness.recordedAt) {
+			subParts.push(
+				`更新于 ${formatDateTimeShort(location.freshness.recordedAt)}`,
+			);
+		}
+		if (cur.horizontalAccuracyM != null) {
+			subParts.push(`精度约 ${Math.round(cur.horizontalAccuracyM)} m`);
+		}
+		const visits = (location.recentVisits ?? []).slice(0, 3);
+		const visitsHtml =
+			visits.length > 0
+				? `<div class="nap-list num" style="margin-top:10px">${visits
+						.map((v) => {
+							const label =
+								v.placeLabel ||
+								[v.city, v.district].filter(Boolean).join(" ") ||
+								"停留点";
+							const span = v.isOngoing
+								? `${formatClock(v.arrivalAt)} 起停留中`
+								: `${formatClock(v.arrivalAt)} → ${formatClock(v.departureAt ?? v.arrivalAt)}`;
+							return `<div class="nap-row">
+								<span class="nap-label">${escapeHtml(label)}${v.localityDetail ? ` · ${escapeHtml(v.localityDetail)}` : ""}</span>
+								<span style="color:var(--muted)">${span} · ${formatDurationMin(v.durationMin)}</span>
+							</div>`;
+						})
+						.join("")}</div>`
+				: "";
+		return `
+			<div class="card span-2">
+				<div class="card-head">
+					<span class="card-title">当前位置与停留</span>
+					<div style="display:flex;align-items:center;gap:8px">
+						<span class="badge ${location.freshness.isStale ? "warn" : "ok"}">${escapeHtml(location.freshness.ageText)}</span>
+						<button class="btn small" id="btn-refresh-location">刷新位置</button>
+					</div>
+				</div>
+				<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+					<div style="font-size:20px;font-weight:600">${escapeHtml(primaryPlace)}</div>
+					${cur.placeLabel ? `<span class="badge ok">${escapeHtml(cur.placeLabel)}</span>` : ""}
+				</div>
+				${subParts.length ? `<div class="metric-delta num" style="margin-top:4px">${escapeHtml(subParts.join(" · "))}</div>` : ""}
+				${visitsHtml}
+			</div>
+		`;
+	})();
 
 	const stripText = syncBannerNote
 		? syncBannerNote
@@ -1481,6 +1577,7 @@ function renderOverviewTab(el: HTMLElement) {
 				</div>
 				${renderWorkoutsTable(workouts.recentItems ?? [])}
 			</div>
+			${locationCardHtml}
 		</div>
 	`;
 
@@ -1508,6 +1605,11 @@ function renderOverviewTab(el: HTMLElement) {
 		.getElementById("btn-sync-now")
 		?.addEventListener("click", async () => {
 			await triggerWebSync();
+		});
+	document
+		.getElementById("btn-refresh-location")
+		?.addEventListener("click", async () => {
+			await triggerWebSync(undefined, ["location"]);
 		});
 	document.getElementById("btn-go-devices")?.addEventListener("click", () => {
 		currentTab = "devices";
@@ -1786,7 +1888,7 @@ function renderDevicesTab(el: HTMLElement) {
 								${dev.pushCapable ? '<span class="badge ok">远程唤醒已就绪</span>' : '<span class="badge">本地主动同步</span>'}
 							</div>
 							<div style="font-size:12px;color:var(--muted);margin-top:2px">
-								${dev.systemVersion ? `iOS ${escapeHtml(dev.systemVersion)} · ` : ""}已开启 ${(dev.enabledCategories ?? []).length} / ${categories.length} 类健康指标 · 上次同步：${escapeHtml(dev.lastSyncText)}
+								${dev.systemVersion ? `iOS ${escapeHtml(dev.systemVersion)} · ` : ""}已开启 ${(dev.enabledCategories ?? []).length} / ${categories.length} 类数据 · 上次同步：${escapeHtml(dev.lastSyncText)}
 							</div>
 						</div>
 					</div>
@@ -2018,14 +2120,17 @@ async function openPairingModal() {
 	}
 }
 
-async function triggerWebSync(deviceId?: string) {
+async function triggerWebSync(deviceId?: string, categoriesArg?: string[]) {
 	try {
+		const payload: Record<string, unknown> = {};
+		if (deviceId) payload.deviceId = deviceId;
+		if (categoriesArg?.length) payload.categories = categoriesArg;
 		const res = await apiFetch<{
 			alreadyFresh: boolean;
 			syncRequest?: { note: string };
 		}>("/api/sync/request", {
 			method: "POST",
-			body: JSON.stringify(deviceId ? { deviceId } : {}),
+			body: JSON.stringify(payload),
 		});
 		syncBannerNote = res.syncRequest?.note ?? "已发送同步请求";
 		toast(syncBannerNote);
@@ -2076,6 +2181,7 @@ function renderAgentsTab(el: HTMLElement) {
 						</div>
 						<div class="choice-box">
 							${categories
+								.filter((c) => c.id !== "location")
 								.map(
 									(c) => `
 								<label class="choice-row">
@@ -2086,6 +2192,8 @@ function renderAgentsTab(el: HTMLElement) {
 								.join("")}
 						</div>
 						<div style="display:flex;gap:18px;flex-wrap:wrap;font-size:13px">
+							<label class="chk"><input type="checkbox" id="key-cat-location" name="key-cat" value="location" /><span>允许读取位置与停留</span></label>
+							<label class="chk"><input type="checkbox" id="key-can-exact-loc" disabled /><span>允许读取精确坐标</span></label>
 							<label class="chk"><input type="checkbox" id="key-can-sync" checked /><span>允许请求同步</span></label>
 							<label class="chk"><input type="checkbox" id="key-can-notify" /><span>允许发送解锁通知</span></label>
 						</div>
@@ -2111,7 +2219,16 @@ function renderAgentsTab(el: HTMLElement) {
 							${a.canNotifyUser ? '<span class="badge warn">允许发送解锁通知</span>' : ""}
 						</div>
 						<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:8px">
-							${(a.allowedCategories ?? []).map((cid: string) => `<span class="badge">${escapeHtml(catName(cid))}</span>`).join("")}
+							${(a.allowedCategories ?? [])
+								.map((cid: string) => {
+									if (cid === "location") {
+										return a.canReadExactLocation
+											? '<span class="badge warn">位置与停留（含精确坐标）</span>'
+											: '<span class="badge">位置与停留（仅城市与地点标签）</span>';
+									}
+									return `<span class="badge">${escapeHtml(catName(cid))}</span>`;
+								})
+								.join("")}
 						</div>
 						<div style="font-size:12px;color:var(--muted);margin-top:6px">最近访问：${escapeHtml(a.lastUsedText)}</div>
 					</div>
@@ -2137,6 +2254,40 @@ function renderAgentsTab(el: HTMLElement) {
 		copyText(d.mcpUrl, "已复制 MCP 地址");
 	});
 
+	const keyLocCb = document.getElementById(
+		"key-cat-location",
+	) as HTMLInputElement | null;
+	const keyExactCb = document.getElementById(
+		"key-can-exact-loc",
+	) as HTMLInputElement | null;
+	const keySyncCb = document.getElementById(
+		"key-can-sync",
+	) as HTMLInputElement | null;
+	const keyNotifyCb = document.getElementById(
+		"key-can-notify",
+	) as HTMLInputElement | null;
+	const syncKeyFormControls = () => {
+		if (keyLocCb && keyExactCb) {
+			if (!keyLocCb.checked) {
+				keyExactCb.checked = false;
+				keyExactCb.disabled = true;
+			} else {
+				keyExactCb.disabled = false;
+			}
+		}
+		if (keySyncCb && keyNotifyCb) {
+			if (!keySyncCb.checked) {
+				keyNotifyCb.checked = false;
+				keyNotifyCb.disabled = true;
+			} else {
+				keyNotifyCb.disabled = false;
+			}
+		}
+	};
+	keyLocCb?.addEventListener("change", syncKeyFormControls);
+	keySyncCb?.addEventListener("change", syncKeyFormControls);
+	syncKeyFormControls();
+
 	document
 		.getElementById("key-url-form")
 		?.addEventListener("submit", async (e) => {
@@ -2153,6 +2304,10 @@ function renderAgentsTab(el: HTMLElement) {
 			const canNotifyUser =
 				canRequestSync &&
 				(document.getElementById("key-can-notify") as HTMLInputElement).checked;
+			const canReadExactLocation =
+				allowedCategories.includes("location") &&
+				(document.getElementById("key-can-exact-loc") as HTMLInputElement)
+					.checked;
 			try {
 				const res = await apiFetch<{
 					displayName: string;
@@ -2164,6 +2319,7 @@ function renderAgentsTab(el: HTMLElement) {
 						allowedCategories,
 						canRequestSync,
 						canNotifyUser,
+						canReadExactLocation,
 					}),
 				});
 				await loadAndRenderTab();
@@ -2207,6 +2363,7 @@ function renderAgentsTab(el: HTMLElement) {
 					<label class="label">允许读取的健康指标</label>
 					<div class="choice-box" style="margin-bottom:14px">
 						${categories
+							.filter((c) => c.id !== "location")
 							.map(
 								(c) => `
 							<label class="choice-row">
@@ -2218,12 +2375,20 @@ function renderAgentsTab(el: HTMLElement) {
 					</div>
 					<div class="list-card">
 						<div class="list-row" style="padding:10px 12px">
+							<span style="font-size:13px;font-weight:500">允许读取位置与停留</span>
+							<label class="switch"><input id="ed-loc" type="checkbox" ${allowedSet.has("location") ? "checked" : ""} /></label>
+						</div>
+						<div class="list-row" style="padding:10px 12px">
+							<span style="font-size:13px;font-weight:500">允许读取精确坐标</span>
+							<label class="switch"><input id="ed-exact-loc" type="checkbox" ${allowedSet.has("location") && a.canReadExactLocation ? "checked" : ""} ${allowedSet.has("location") ? "" : "disabled"} /></label>
+						</div>
+						<div class="list-row" style="padding:10px 12px">
 							<span style="font-size:13px;font-weight:500">允许请求同步</span>
 							<label class="switch"><input id="ed-sync" type="checkbox" ${a.canRequestSync ? "checked" : ""} /></label>
 						</div>
 						<div class="list-row" style="padding:10px 12px">
 							<span style="font-size:13px;font-weight:500">允许发送解锁通知</span>
-							<label class="switch"><input id="ed-notify" type="checkbox" ${a.canNotifyUser ? "checked" : ""} /></label>
+							<label class="switch"><input id="ed-notify" type="checkbox" ${a.canNotifyUser ? "checked" : ""} ${a.canRequestSync ? "" : "disabled"} /></label>
 						</div>
 					</div>
 					<div class="modal-actions">
@@ -2232,6 +2397,28 @@ function renderAgentsTab(el: HTMLElement) {
 					</div>
 				</form>
 			`);
+			const edLoc = document.getElementById("ed-loc") as HTMLInputElement;
+			const edExactLoc = document.getElementById(
+				"ed-exact-loc",
+			) as HTMLInputElement;
+			const edSync = document.getElementById("ed-sync") as HTMLInputElement;
+			const edNotify = document.getElementById("ed-notify") as HTMLInputElement;
+			const syncEditModalControls = () => {
+				if (!edLoc.checked) {
+					edExactLoc.checked = false;
+					edExactLoc.disabled = true;
+				} else {
+					edExactLoc.disabled = false;
+				}
+				if (!edSync.checked) {
+					edNotify.checked = false;
+					edNotify.disabled = true;
+				} else {
+					edNotify.disabled = false;
+				}
+			};
+			edLoc.addEventListener("change", syncEditModalControls);
+			edSync.addEventListener("change", syncEditModalControls);
 			document
 				.getElementById("cancel-ed-agent")
 				?.addEventListener("click", closeModal);
@@ -2244,12 +2431,12 @@ function renderAgentsTab(el: HTMLElement) {
 							'input[name="ed-cat"]:checked',
 						),
 					).map((i) => i.value);
-					const canRequestSync = (
-						document.getElementById("ed-sync") as HTMLInputElement
-					).checked;
-					const canNotifyUser =
-						canRequestSync &&
-						(document.getElementById("ed-notify") as HTMLInputElement).checked;
+					if (edLoc.checked) {
+						allowedCategories.push("location");
+					}
+					const canReadExactLocation = edLoc.checked && edExactLoc.checked;
+					const canRequestSync = edSync.checked;
+					const canNotifyUser = canRequestSync && edNotify.checked;
 					const displayName = (
 						document.getElementById("ed-name") as HTMLInputElement
 					).value.trim();
@@ -2261,6 +2448,7 @@ function renderAgentsTab(el: HTMLElement) {
 								allowedCategories,
 								canRequestSync,
 								canNotifyUser,
+								canReadExactLocation,
 							}),
 						});
 						closeModal();

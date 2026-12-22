@@ -20,6 +20,7 @@ import {
 	CATEGORY_IDS,
 	isCategoryId,
 	metricCategoryOf,
+	parseJsonCategories,
 	sanitizeCategories,
 } from "./taxonomy.ts";
 import type {
@@ -639,6 +640,7 @@ export async function handleSyncUpload(
 				 SET status = 'completed', uploaded_count = ?, completed_at = ?, updated_at = ?,
 				     note = CASE WHEN delivery_mode = 'alert' THEN '解锁后自动完成' ELSE '已完成同步' END
 				 WHERE user_id = ? AND status IN ('silent_sent', 'notified_user', 'no_push_channel')
+				   AND requested_categories_json != '["location"]'
 				   AND created_at >= ?`,
 			).bind(totalRecords, now, now, user.id, now - 6 * 60 * 60 * 1000),
 		);
@@ -667,7 +669,7 @@ export async function handlePendingSyncRequests(
 	if (auth instanceof Response) return auth;
 
 	const { results } = await env.DB.prepare(
-		`SELECT id, initiator_label, requested_categories_json, reason, status, delivery_mode, created_at
+		`SELECT id, initiator_label, requested_categories_json, reason, notify_if_locked, status, delivery_mode, created_at
 		 FROM sync_requests
 		 WHERE user_id = ?
 		   AND (device_id IS NULL OR device_id = ?)
@@ -682,6 +684,7 @@ export async function handlePendingSyncRequests(
 			initiator_label: string;
 			requested_categories_json: string;
 			reason: string;
+			notify_if_locked: number;
 			status: SyncRequestStatus;
 			delivery_mode: string;
 			created_at: number;
@@ -693,6 +696,7 @@ export async function handlePendingSyncRequests(
 			initiator: r.initiator_label,
 			categories: sanitizeCategories(JSON.parse(r.requested_categories_json)),
 			reason: r.reason,
+			notifyIfLocked: r.notify_if_locked !== 0,
 			status: r.status,
 			deliveryMode: r.delivery_mode,
 			createdAt: r.created_at,
@@ -752,15 +756,28 @@ export async function requestActiveSync(
 		throw new Error("尚未配对任何 iPhone 设备，请先在「设备与同步」中添加设备");
 	}
 
+	const requestedCats = opts.categories?.length
+		? opts.categories
+		: [...CATEGORY_IDS];
+	const isLocationOnly =
+		requestedCats.length === 1 && requestedCats[0] === "location";
+	const includesLocation = requestedCats.includes("location");
+	// 位置刷新可在锁屏状态通过 CoreLocation 直接完成，无需升级锁屏可见提醒
+	const effectiveNotifyIfLocked = isLocationOnly ? false : opts.notifyIfLocked;
+
 	const device = opts.deviceId
 		? activeDevices.find((d) => d.id === opts.deviceId)
-		: activeDevices[0];
+		: isLocationOnly
+			? (activeDevices.find((d) =>
+					parseJsonCategories(d.enabled_categories_json).includes("location"),
+				) ?? activeDevices[0])
+			: activeDevices[0];
 	if (!device) {
 		throw new Error("指定的设备不存在或已断开配对");
 	}
 
-	// 新鲜度以该账号最新一次同步为准（指定设备时以该设备为准）
-	const latestSyncAt = opts.deviceId
+	// 新鲜度以目标分类最新同步时间为准：纯位置看 location_latest；健康数据看 devices.last_sync_at
+	const latestHealthSyncAt = opts.deviceId
 		? device.last_sync_at
 		: activeDevices.reduce<number | null>(
 				(maxTs, d) =>
@@ -769,8 +786,36 @@ export async function requestActiveSync(
 						: maxTs,
 				null,
 			);
+	let latestSyncAt = latestHealthSyncAt;
+	if (includesLocation) {
+		const locRow = await env.DB.prepare(
+			"SELECT recorded_at FROM location_latest WHERE user_id = ?",
+		)
+			.bind(opts.user.id)
+			.first<{ recorded_at: number }>();
+		if (isLocationOnly) {
+			latestSyncAt = locRow?.recorded_at ?? null;
+		} else {
+			const locationActiveOnDevice = opts.deviceId
+				? parseJsonCategories(device.enabled_categories_json).includes(
+						"location",
+					)
+				: activeDevices.some((d) =>
+						parseJsonCategories(d.enabled_categories_json).includes("location"),
+					);
+			if (locationActiveOnDevice) {
+				latestSyncAt =
+					latestHealthSyncAt !== null && locRow
+						? Math.min(latestHealthSyncAt, locRow.recorded_at)
+						: null;
+			}
+		}
+	}
+
 	const ageMinutes =
-		latestSyncAt !== null ? Math.floor((now - latestSyncAt) / 60_000) : null;
+		latestSyncAt !== null
+			? Math.max(0, Math.floor((now - latestSyncAt) / 60_000))
+			: null;
 	if (
 		!opts.simulateLocked &&
 		ageMinutes !== null &&
@@ -786,18 +831,15 @@ export async function requestActiveSync(
 
 	const provider = opts.pushProvider ?? pushProviderFor(env);
 	const requestId = crypto.randomUUID();
-	const requestedCats = opts.categories?.length
-		? opts.categories
-		: [...CATEGORY_IDS];
 
-	if (opts.simulateLocked) {
+	if (opts.simulateLocked && !isLocationOnly) {
 		const escalated = await evaluateLockEscalation(env, {
 			requestId,
 			user: opts.user,
 			device,
 			grant: opts.grant,
 			initiatorLabel: opts.initiatorLabel,
-			notifyIfLocked: opts.notifyIfLocked,
+			notifyIfLocked: effectiveNotifyIfLocked,
 			provider,
 			nowMs: now,
 			simulateLocked: true,
@@ -816,7 +858,7 @@ export async function requestActiveSync(
 				device.id,
 				JSON.stringify(requestedCats),
 				opts.reason ?? "",
-				opts.notifyIfLocked ? 1 : 0,
+				effectiveNotifyIfLocked ? 1 : 0,
 				escalated.status,
 				escalated.deliveryMode,
 				escalated.note,
@@ -852,14 +894,17 @@ export async function requestActiveSync(
 				kind: "background",
 				syncRequestId: requestId,
 				initiator: opts.initiatorLabel,
-				notifyIfLocked: opts.notifyIfLocked,
+				categories: requestedCats,
+				notifyIfLocked: effectiveNotifyIfLocked,
 				ttlSeconds: 300,
 			},
 		);
 		if (pushRes.outcome === "ok") {
 			status = "silent_sent";
 			deliveryMode = "silent";
-			note = "已发送静默同步唤醒，等待手机上传最新数据";
+			note = isLocationOnly
+				? "已发送静默位置刷新唤醒，等待手机上报当前位置"
+				: "已发送静默同步唤醒，等待手机上传最新数据";
 		} else if (pushRes.outcome === "gone") {
 			await env.DB.prepare(
 				"UPDATE devices SET apns_token = NULL, push_capable = 0 WHERE id = ?",
@@ -894,7 +939,7 @@ export async function requestActiveSync(
 			device.id,
 			JSON.stringify(requestedCats),
 			opts.reason ?? "",
-			opts.notifyIfLocked ? 1 : 0,
+			effectiveNotifyIfLocked ? 1 : 0,
 			status,
 			deliveryMode,
 			note,
@@ -1141,6 +1186,10 @@ export async function handleReportLockedSync(
 		provider: pushProvider ?? pushProviderFor(env),
 		nowMs,
 	});
+	const finalNote =
+		syncReq.uploaded_count > 0
+			? `位置已后台刷新；${escalated.note}`
+			: escalated.note;
 
 	await env.DB.prepare(
 		`UPDATE sync_requests
@@ -1150,7 +1199,7 @@ export async function handleReportLockedSync(
 		.bind(
 			escalated.status,
 			escalated.deliveryMode,
-			escalated.note,
+			finalNote,
 			escalated.alertPayload ? JSON.stringify(escalated.alertPayload) : null,
 			nowMs,
 			syncReq.id,
@@ -1162,7 +1211,7 @@ export async function handleReportLockedSync(
 		id: syncReq.id,
 		status: escalated.status,
 		deliveryMode: escalated.deliveryMode,
-		note: escalated.note,
+		note: finalNote,
 		alertPayload: escalated.alertPayload,
 	});
 }
@@ -1190,6 +1239,11 @@ export async function handleWebSyncRequest(
 		typeof body.initiator === "string" && body.initiator.trim()
 			? body.initiator.trim().slice(0, 40)
 			: "健康透镜控制台";
+	const categories = Array.isArray(body.categories)
+		? sanitizeCategories(body.categories)
+		: undefined;
+	const isLocationOnly =
+		categories?.length === 1 && categories[0] === "location";
 	try {
 		const res = await requestActiveSync(env, {
 			user: session.user,
@@ -1197,9 +1251,12 @@ export async function handleWebSyncRequest(
 			initiatorLabel: initiator,
 			maxAgeMinutes: 0,
 			deviceId,
-			notifyIfLocked: true,
+			categories: categories?.length ? categories : undefined,
+			notifyIfLocked: !isLocationOnly,
 			simulateLocked,
-			reason: "用户在网页控制台手动请求同步",
+			reason: isLocationOnly
+				? "用户在网页控制台手动请求刷新位置"
+				: "用户在网页控制台手动请求同步",
 		});
 		return Response.json(res);
 	} catch (err) {

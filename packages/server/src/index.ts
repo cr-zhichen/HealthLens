@@ -9,6 +9,7 @@ import { handleDataRoute, handleDownloadRoute } from "./data.ts";
 import { ensureSchema } from "./db/schema.ts";
 import { handleDevicesRoute, handlePairExchange } from "./devices.ts";
 import { jsonError, notFound } from "./http.ts";
+import { handleLocationReport } from "./location.ts";
 import { handleMcp } from "./mcp.ts";
 import { providerFor } from "./oauth.ts";
 import {
@@ -126,6 +127,11 @@ const defaultHandler: ExportedHandler<AppEnv> &
 					}
 					if (rest[0] === "requests" && rest[1] && rest[2] === "locked") {
 						return handleReportLockedSync(request, env, rest[1]);
+					}
+					return notFound();
+				case "location":
+					if (rest[0] === "report") {
+						return handleLocationReport(request, env);
 					}
 					return notFound();
 				case "dashboard":

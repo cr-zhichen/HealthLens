@@ -1,4 +1,5 @@
 import BackgroundTasks
+import CoreLocation
 import Foundation
 import HealthKit
 import UIKit
@@ -23,6 +24,7 @@ final class SyncEngine: ObservableObject {
     let stateStore = SyncStateStore()
     let api = APIClient()
     let healthKit = HealthKitManager()
+    let locationManager = LocationManager()
 
     @Published var credentials: PairedCredentials?
     @Published var onboardingCompleted: Bool
@@ -41,13 +43,22 @@ final class SyncEngine: ObservableObject {
     @Published var categoryLastSync: [String: Date]
     @Published var pushChannelState: PushChannelState = .unsupported
     @Published var bannerMessage: String?
+    @Published var recordBriefVisits: Bool
+    @Published var locationFences: [LocationPlaceFence]
+    @Published var lastLocationSummary: String?
+    @Published var lastLocationUpdatedAt: Date?
+    @Published var locationAuthStatus: CLAuthorizationStatus
 
     private var apnsToken: String?
     private var apnsEnv: String = "production"
     private var notificationAuth: String = "notDetermined"
     private var queuedSyncRequest: (id: String?, sourceLabel: String)?
     private var pendingCategoryBackfills: Set<HealthCategory> = []
-    private var activeBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var lastUploadedLocation: (lat: Double, lon: Double, label: String?, at: Date)?
+
+    var enabledHealthCategories: Set<HealthCategory> {
+        enabledCategories.subtracting([.location])
+    }
 
     private init() {
         let creds = keychain.load()
@@ -64,6 +75,36 @@ final class SyncEngine: ObservableObject {
         self.backfillEarliestDate = stateStore.backfillEarliestDate
         self.syncLogs = stateStore.syncLogs
         self.categoryLastSync = stateStore.categoryLastSync
+        self.recordBriefVisits = stateStore.recordBriefVisits
+        self.locationFences = stateStore.locationFences
+        self.lastLocationSummary = stateStore.lastLocationSummary
+        self.lastLocationUpdatedAt = stateStore.lastLocationUpdatedAt
+        self.locationAuthStatus = locationManager.authorizationStatus
+        bindLocationCallbacks()
+    }
+
+    private func bindLocationCallbacks() {
+        locationManager.onAuthorizationChanged = { [weak self] status in
+            guard let self else { return }
+            self.locationAuthStatus = status
+            guard self.onboardingCompleted, self.enabledCategories.contains(.location) else { return }
+            self.locationManager.configureMonitoring(enabled: true, fences: self.locationFences)
+            if self.locationManager.isAuthorized && self.lastLocationUpdatedAt == nil {
+                _ = await self.reportCurrentLocation(source: .manual, syncRequestId: nil)
+            }
+        }
+        locationManager.onBackgroundLocation = { [weak self] location, source in
+            guard let self else { return }
+            await self.handleBackgroundLocationCapture(location, source: source)
+        }
+        locationManager.onVisit = { [weak self] visit in
+            guard let self else { return }
+            await self.handleCapturedVisit(visit)
+        }
+        locationManager.onRegionTransition = { [weak self] fenceId, isEntry in
+            guard let self else { return }
+            await self.handleGeofenceTransition(fenceId: fenceId, isEntry: isEntry)
+        }
     }
 
     var historyCompletedSummaryText: String {
@@ -80,19 +121,21 @@ final class SyncEngine: ObservableObject {
         return fmt.string(from: date)
     }
 
-    private func startBackgroundProtection(name: String) {
-        endBackgroundProtection()
-        activeBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-            Task { @MainActor in
-                self?.endBackgroundProtection()
+    /// 为每次后台任务分配独立的 UIBackgroundTaskIdentifier，避免健康同步与位置回调并发时互相提前终止。
+    private func beginBackgroundProtection(name: String) -> UIBackgroundTaskIdentifier {
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        taskId = UIApplication.shared.beginBackgroundTask(withName: name) {
+            if taskId != .invalid {
+                UIApplication.shared.endBackgroundTask(taskId)
+                taskId = .invalid
             }
         }
+        return taskId
     }
 
-    private func endBackgroundProtection() {
-        guard activeBackgroundTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(activeBackgroundTask)
-        activeBackgroundTask = .invalid
+    private func endBackgroundProtection(_ taskId: UIBackgroundTaskIdentifier) {
+        guard taskId != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(taskId)
     }
 
     var serverHostLabel: String {
@@ -123,16 +166,22 @@ final class SyncEngine: ObservableObject {
 
     func restoreBackgroundServicesOnLaunch() {
         guard onboardingCompleted, credentials != nil else { return }
-        healthKit.setupBackgroundDelivery(for: enabledCategories) { [weak self] in
+        healthKit.setupBackgroundDelivery(for: enabledHealthCategories) { [weak self] in
             await self?.syncNow(sourceLabel: "后台自动同步")
         }
+        locationManager.configureMonitoring(
+            enabled: enabledCategories.contains(.location),
+            fences: locationFences
+        )
         scheduleBackgroundTasks()
     }
 
     func handleAppBecameActive() async {
         todayUploadedCount = stateStore.todayUploadedCount
+        locationAuthStatus = locationManager.authorizationStatus
         guard onboardingCompleted, let credentials else { return }
         await flushRetryQueue(credentials: credentials)
+        await flushPendingLocationReport(credentials: credentials)
         await checkPendingRemoteRequests()
         // 一次性将近 90 天睡眠记录按「夜间主睡眠 / 白天小睡」重新拆分上传，修正旧版混入白天心率的记录
         if !stateStore.sleepSplitV2Migrated && enabledCategories.contains(.sleep) && !isSyncing {
@@ -158,7 +207,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.3"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -180,9 +229,11 @@ final class SyncEngine: ObservableObject {
         #else
         let shareTypes = Set<HKSampleType>()
         #endif
-        try await healthKit.requestReadAuthorization(for: enabledCategories, shareTypes: shareTypes)
-        healthKit.setupBackgroundDelivery(for: enabledCategories) { [weak self] in
-            await self?.syncNow(sourceLabel: "后台自动同步")
+        if !enabledHealthCategories.isEmpty || !shareTypes.isEmpty {
+            try await healthKit.requestReadAuthorization(for: enabledHealthCategories, shareTypes: shareTypes)
+            healthKit.setupBackgroundDelivery(for: enabledHealthCategories) { [weak self] in
+                await self?.syncNow(sourceLabel: "后台自动同步")
+            }
         }
         await pushDeviceMetadata()
     }
@@ -197,6 +248,10 @@ final class SyncEngine: ObservableObject {
         stateStore.onboardingCompleted = true
         onboardingCompleted = true
         selectedTab = .sync
+        locationManager.configureMonitoring(
+            enabled: enabledCategories.contains(.location),
+            fences: locationFences
+        )
         await pushDeviceMetadata()
         stateStore.sleepSplitV2Migrated = true
         await syncNow(sourceLabel: "首次全量同步", daysWindow: 30)
@@ -210,6 +265,28 @@ final class SyncEngine: ObservableObject {
             enabledCategories.remove(category)
         }
         stateStore.enabledCategories = enabledCategories
+
+        if category == .location {
+            if enabled {
+                // 位置权限与健康指标独立申请，在引导页或指标页开启开关时即刻请求
+                locationManager.requestAlwaysPermission()
+                guard onboardingCompleted else { return }
+                locationManager.configureMonitoring(enabled: true, fences: locationFences)
+                Task {
+                    await pushDeviceMetadata()
+                    if locationManager.isAuthorized {
+                        _ = await reportCurrentLocation(source: .manual, syncRequestId: nil)
+                    }
+                }
+            } else {
+                locationManager.stopAllMonitoring()
+                stateStore.pendingLocationReport = nil
+                guard onboardingCompleted else { return }
+                Task { await pushDeviceMetadata() }
+            }
+            return
+        }
+
         guard onboardingCompleted else { return }
 
         if enabled {
@@ -218,10 +295,93 @@ final class SyncEngine: ObservableObject {
                 await backfillSingleCategoryHistory(category)
             }
         } else {
-            healthKit.setupBackgroundDelivery(for: enabledCategories) { [weak self] in
+            healthKit.setupBackgroundDelivery(for: enabledHealthCategories) { [weak self] in
                 await self?.syncNow(sourceLabel: "后台自动同步")
             }
             Task { await pushDeviceMetadata() }
+        }
+    }
+
+    func setRecordBriefVisits(_ enabled: Bool) {
+        recordBriefVisits = enabled
+        stateStore.recordBriefVisits = enabled
+        guard !enabled, let credentials else { return }
+        Task {
+            let clearReq = LocationReportRequest(
+                syncRequestId: nil,
+                current: nil,
+                visits: [],
+                clearVisits: true
+            )
+            do {
+                _ = try await api.reportLocation(credentials: credentials, report: clearReq)
+                stateStore.pendingLocationReport = nil
+            } catch {
+                stateStore.savePendingLocationReport(clearReq)
+            }
+        }
+    }
+
+    func addLocationFence(
+        label: String,
+        latitude: Double,
+        longitude: Double,
+        radiusMeters: Double = 200
+    ) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let fence = LocationPlaceFence(
+            label: String(trimmed.prefix(24)),
+            latitude: latitude,
+            longitude: longitude,
+            radiusMeters: radiusMeters
+        )
+        locationFences.append(fence)
+        if locationFences.count > 20 {
+            locationFences = Array(locationFences.suffix(20))
+        }
+        stateStore.locationFences = locationFences
+        locationManager.configureMonitoring(
+            enabled: enabledCategories.contains(.location),
+            fences: locationFences
+        )
+        showBanner("已添加常用地点「\(fence.label)」")
+    }
+
+    func addCurrentLocationFence(label: String, radiusMeters: Double = 200) async throws {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let safeLabel = String(trimmed.prefix(24))
+        let loc = try await locationManager.requestSingleLocation(timeoutSeconds: 12)
+        addLocationFence(
+            label: safeLabel,
+            latitude: loc.coordinate.latitude,
+            longitude: loc.coordinate.longitude,
+            radiusMeters: radiusMeters
+        )
+        _ = await uploadLocation(
+            loc,
+            source: .manual,
+            visit: nil,
+            syncRequestId: nil,
+            overridePlaceLabel: safeLabel
+        )
+    }
+
+    func removeLocationFence(id: UUID) {
+        locationFences.removeAll { $0.id == id }
+        stateStore.locationFences = locationFences
+        locationManager.configureMonitoring(
+            enabled: enabledCategories.contains(.location),
+            fences: locationFences
+        )
+    }
+
+    func refreshLocationManually() async {
+        guard enabledCategories.contains(.location) else { return }
+        let ok = await reportCurrentLocation(source: .manual, syncRequestId: nil)
+        if ok {
+            showBanner(lastLocationSummary.map { "已更新位置：\($0)" } ?? "已更新当前位置")
         }
     }
 
@@ -258,7 +418,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.3",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
@@ -295,89 +455,119 @@ final class SyncEngine: ObservableObject {
             return
         }
         isSyncing = true
-        startBackgroundProtection(name: "HealthLensSync")
+        let bgTask = beginBackgroundProtection(name: "HealthLensSync")
 
         let hadAnchors = stateStore.hasAnyAnchors
         let window = daysWindow ?? dynamicDaysWindow(minimum: 7)
+        let healthCategories = enabledHealthCategories
         await flushRetryQueue(credentials: credentials)
-
-        let end = Date()
-        let start = Calendar.current.date(byAdding: .day, value: -window, to: end) ?? end.addingTimeInterval(-Double(window) * 86400)
-        var reconcileDates: [String] = []
-        if reconcile {
-            let fmt = HealthKitManager.ymdFormatter()
-            for offset in 0..<window {
-                if let d = Calendar.current.date(byAdding: .day, value: -offset, to: end) {
-                    reconcileDates.append(fmt.string(from: d))
-                }
+        var locationUpdated = false
+        if enabledCategories.contains(.location) {
+            await flushPendingLocationReport(credentials: credentials)
+            let isManualTrigger = sourceLabel.contains("手动")
+                || sourceLabel.contains("下拉")
+                || sourceLabel.contains("首次")
+            let locStaleSec = lastLocationUpdatedAt.map { Date().timeIntervalSince($0) } ?? .infinity
+            if locationManager.isAuthorized && (isManualTrigger || locStaleSec >= 30 * 60) {
+                locationUpdated = await reportCurrentLocation(
+                    source: .manual,
+                    syncRequestId: healthCategories.isEmpty ? syncRequestId : nil
+                )
             }
         }
 
-        var recentSucceeded = false
-        do {
-            let collected = try await healthKit.collectBatch(
-                categories: enabledCategories,
-                startDate: start,
-                endDate: end,
-                stateStore: stateStore,
-                useAnchors: !reconcile,
-                syncRequestId: syncRequestId,
-                reconcileDates: reconcileDates,
-                backfillProgress: backfillProgress,
-                backfillDone: backfillDone
-            )
+        if healthCategories.isEmpty {
+            stateStore.backfillDone = true
+            backfillDone = true
+            backfillProgress = 100
+            if locationUpdated {
+                appendLog(
+                    source: sourceLabel,
+                    detail: lastLocationSummary.map { "已更新位置：\($0)" } ?? "已更新当前位置",
+                    status: "已完成",
+                    ok: true
+                )
+                showBanner(lastLocationSummary.map { "已更新位置：\($0)" } ?? "已更新当前位置")
+            }
+        } else {
+            let end = Date()
+            let start = Calendar.current.date(byAdding: .day, value: -window, to: end) ?? end.addingTimeInterval(-Double(window) * 86400)
+            var reconcileDates: [String] = []
+            if reconcile {
+                let fmt = HealthKitManager.ymdFormatter()
+                for offset in 0..<window {
+                    if let d = Calendar.current.date(byAdding: .day, value: -offset, to: end) {
+                        reconcileDates.append(fmt.string(from: d))
+                    }
+                }
+            }
+
+            var recentSucceeded = false
             do {
-                let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
-                for (key, anchor) in collected.pendingAnchors {
-                    stateStore.saveAnchor(anchor, for: key)
-                }
-                recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
-                recentSucceeded = true
-                let count = res.uploadedCount ?? collected.batch.totalItemCount
-                let delText = (res.deletedCount ?? 0) > 0 ? "，删除 \(res.deletedCount ?? 0) 条" : ""
-                appendLog(source: sourceLabel, detail: "同步 \(count) 条记录\(delText)", status: "已完成", ok: true)
-                if stateStore.backfillDone || reconcile {
-                    showBanner("已同步 \(count) 条健康记录")
-                }
-            } catch let apiErr as APIClientError {
-                switch apiErr {
-                case .unauthorized:
-                    appendLog(source: sourceLabel, detail: apiErr.localizedDescription, status: "需重新配对", ok: false)
-                    showBanner(apiErr.localizedDescription)
-                case .serverError(let status, _) where status >= 400 && status < 500 && status != 429:
-                    appendLog(source: sourceLabel, detail: apiErr.localizedDescription, status: "同步失败", ok: false)
-                    showBanner(apiErr.localizedDescription)
-                default:
+                let collected = try await healthKit.collectBatch(
+                    categories: healthCategories,
+                    startDate: start,
+                    endDate: end,
+                    stateStore: stateStore,
+                    useAnchors: !reconcile,
+                    syncRequestId: syncRequestId,
+                    reconcileDates: reconcileDates,
+                    backfillProgress: backfillProgress,
+                    backfillDone: backfillDone
+                )
+                do {
+                    let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
+                    for (key, anchor) in collected.pendingAnchors {
+                        stateStore.saveAnchor(anchor, for: key)
+                    }
+                    recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
+                    recentSucceeded = true
+                    let count = res.uploadedCount ?? collected.batch.totalItemCount
+                    let delText = (res.deletedCount ?? 0) > 0 ? "，删除 \(res.deletedCount ?? 0) 条" : ""
+                    appendLog(source: sourceLabel, detail: "同步 \(count) 条记录\(delText)", status: "已完成", ok: true)
+                    if stateStore.backfillDone || reconcile {
+                        showBanner("已同步 \(count) 条健康记录")
+                    }
+                } catch let apiErr as APIClientError {
+                    switch apiErr {
+                    case .unauthorized:
+                        appendLog(source: sourceLabel, detail: apiErr.localizedDescription, status: "需重新配对", ok: false)
+                        showBanner(apiErr.localizedDescription)
+                    case .serverError(let status, _) where status >= 400 && status < 500 && status != 429:
+                        appendLog(source: sourceLabel, detail: apiErr.localizedDescription, status: "同步失败", ok: false)
+                        showBanner(apiErr.localizedDescription)
+                    default:
+                        stateStore.enqueuePendingBatch(collected.batch)
+                        appendLog(source: sourceLabel, detail: "网络暂不可用，已加入离线重试队列", status: "待重试", ok: false)
+                        showBanner(apiErr.localizedDescription)
+                    }
+                } catch {
                     stateStore.enqueuePendingBatch(collected.batch)
                     appendLog(source: sourceLabel, detail: "网络暂不可用，已加入离线重试队列", status: "待重试", ok: false)
-                    showBanner(apiErr.localizedDescription)
+                    showBanner(error.localizedDescription)
+                }
+            } catch HealthKitAccessError.databaseLocked {
+                if let syncRequestId {
+                    _ = try? await api.reportLocked(credentials: credentials, syncRequestId: syncRequestId)
+                    appendLog(source: sourceLabel, detail: "手机锁屏无法读取健康数据，已通知服务端提醒解锁", status: "等待解锁", ok: false)
+                } else {
+                    appendLog(source: sourceLabel, detail: "手机锁屏期间无法访问健康数据库", status: "等待解锁", ok: false)
                 }
             } catch {
-                stateStore.enqueuePendingBatch(collected.batch)
-                appendLog(source: sourceLabel, detail: "网络暂不可用，已加入离线重试队列", status: "待重试", ok: false)
+                appendLog(source: sourceLabel, detail: error.localizedDescription, status: "同步失败", ok: false)
                 showBanner(error.localizedDescription)
             }
-        } catch HealthKitAccessError.databaseLocked {
-            if let syncRequestId {
-                _ = try? await api.reportLocked(credentials: credentials, syncRequestId: syncRequestId)
-                appendLog(source: sourceLabel, detail: "手机锁屏无法读取健康数据，已通知服务端提醒解锁", status: "等待解锁", ok: false)
-            } else {
-                appendLog(source: sourceLabel, detail: "手机锁屏期间无法访问健康数据库", status: "等待解锁", ok: false)
-            }
-        } catch {
-            appendLog(source: sourceLabel, detail: error.localizedDescription, status: "同步失败", ok: false)
-            showBanner(error.localizedDescription)
-        }
 
-        if recentSucceeded && !reconcile && !stateStore.backfillDone {
-            await drainHistoricalBackfill(
-                credentials: credentials,
-                initialCursorIfFresh: (!hadAnchors && window >= 30) ? start : nil
-            )
+            if recentSucceeded && !reconcile && !stateStore.backfillDone {
+                await drainHistoricalBackfill(
+                    credentials: credentials,
+                    initialCursorIfFresh: (!hadAnchors && window >= 30) ? start : nil
+                )
+            }
         }
 
         backfillStatusDetail = nil
-        endBackgroundProtection()
+        endBackgroundProtection(bgTask)
         isSyncing = false
 
         if !pendingCategoryBackfills.isEmpty {
@@ -397,17 +587,45 @@ final class SyncEngine: ObservableObject {
     func handleRemoteSyncRequest(
         syncRequestId: String,
         initiator: String,
+        requestedCategories: Set<HealthCategory>? = nil,
         notifyIfLocked: Bool = true
     ) async -> RemoteSyncOutcome {
-        guard let credentials, !isSyncing else { return .lockedHandled }
+        guard let credentials else { return .lockedHandled }
+
+        let targetCategories = requestedCategories.map { enabledCategories.intersection($0) } ?? enabledCategories
+        let wantsLocation = (requestedCategories?.contains(.location) ?? enabledCategories.contains(.location))
+            && enabledCategories.contains(.location)
+        let healthCategories = targetCategories.subtracting([.location])
+
+        // 纯位置刷新请求：即使设备锁屏或正在同步健康数据，也可直接通过 CoreLocation 单次定位完成，不触发锁屏提醒
+        if healthCategories.isEmpty {
+            guard wantsLocation else { return .lockedHandled }
+            let ok = await reportCurrentLocation(source: .onDemand, syncRequestId: syncRequestId)
+            if ok {
+                appendLog(
+                    source: "\(initiator) 请求位置",
+                    detail: lastLocationSummary.map { "静默刷新完成：\($0)" } ?? "静默位置刷新完成",
+                    status: "已完成",
+                    ok: true
+                )
+                return .uploaded
+            }
+            return .failed
+        }
+
+        guard !isSyncing else { return .lockedHandled }
         isSyncing = true
         defer { isSyncing = false }
+
+        if wantsLocation {
+            _ = await reportCurrentLocation(source: .onDemand, syncRequestId: syncRequestId)
+        }
 
         let window = dynamicDaysWindow(minimum: 3)
         let start = Calendar.current.date(byAdding: .day, value: -window, to: Date()) ?? Date().addingTimeInterval(-Double(window) * 86400)
         do {
             let collected = try await healthKit.collectBatch(
-                categories: enabledCategories,
+                categories: healthCategories,
                 startDate: start,
                 endDate: Date(),
                 stateStore: stateStore,
@@ -454,16 +672,22 @@ final class SyncEngine: ObservableObject {
         guard let credentials, !isSyncing else { return }
         guard let pending = try? await api.fetchPendingSyncRequests(credentials: credentials) else { return }
         for req in pending {
-            _ = await handleRemoteSyncRequest(syncRequestId: req.id, initiator: req.initiator)
+            let parsed = Set(req.categories.compactMap(HealthCategory.init(rawValue:)))
+            _ = await handleRemoteSyncRequest(
+                syncRequestId: req.id,
+                initiator: req.initiator,
+                requestedCategories: parsed.isEmpty ? nil : parsed,
+                notifyIfLocked: req.notifyIfLocked ?? true
+            )
         }
     }
 
     private func refreshRecentSleepSplit(credentials: PairedCredentials) async {
         guard !isSyncing else { return }
         isSyncing = true
-        startBackgroundProtection(name: "HealthLensSleepSplit")
+        let bgTask = beginBackgroundProtection(name: "HealthLensSleepSplit")
         defer {
-            endBackgroundProtection()
+            endBackgroundProtection(bgTask)
             isSyncing = false
         }
         let end = Date()
@@ -491,10 +715,10 @@ final class SyncEngine: ObservableObject {
     func resumeHistoricalBackfill() async {
         guard let credentials, !stateStore.backfillDone, !isSyncing else { return }
         isSyncing = true
-        startBackgroundProtection(name: "HealthLensBackfill")
+        let bgTask = beginBackgroundProtection(name: "HealthLensBackfill")
         await drainHistoricalBackfill(credentials: credentials, initialCursorIfFresh: nil)
         backfillStatusDetail = nil
-        endBackgroundProtection()
+        endBackgroundProtection(bgTask)
         isSyncing = false
     }
 
@@ -505,9 +729,10 @@ final class SyncEngine: ObservableObject {
         guard !stateStore.backfillDone else { return }
 
         do {
+            let healthCategories = enabledHealthCategories
             if stateStore.backfillCursorDate == nil || stateStore.backfillAnchorStartDate == nil {
                 backfillStatusDetail = "正在扫描 Apple 健康历史范围…"
-                let earliest = try await healthKit.earliestSampleDate(for: enabledCategories)
+                let earliest = try await healthKit.earliestSampleDate(for: healthCategories)
                 let startCursor = initialCursorIfFresh ?? Date()
                 stateStore.backfillEarliestDate = earliest
                 backfillEarliestDate = earliest
@@ -555,7 +780,7 @@ final class SyncEngine: ObservableObject {
                 }()
 
                 let collected = try await healthKit.collectBatch(
-                    categories: enabledCategories,
+                    categories: healthCategories,
                     startDate: chunkStart,
                     endDate: chunkEnd,
                     stateStore: stateStore,
@@ -634,10 +859,10 @@ final class SyncEngine: ObservableObject {
         }
 
         isSyncing = true
-        startBackgroundProtection(name: "HealthLensCategoryBackfill")
+        let bgTask = beginBackgroundProtection(name: "HealthLensCategoryBackfill")
         defer {
             backfillStatusDetail = nil
-            endBackgroundProtection()
+            endBackgroundProtection(bgTask)
             isSyncing = false
         }
 
@@ -705,6 +930,7 @@ final class SyncEngine: ObservableObject {
         if let credentials {
             try? await api.disconnectDevice(credentials: credentials)
         }
+        locationManager.stopAllMonitoring()
         keychain.clear()
         stateStore.resetAll()
         credentials = nil
@@ -719,6 +945,11 @@ final class SyncEngine: ObservableObject {
         syncLogs = []
         categoryLastSync = [:]
         enabledCategories = HealthCategory.defaultSet
+        recordBriefVisits = false
+        locationFences = []
+        lastLocationSummary = nil
+        lastLocationUpdatedAt = nil
+        lastUploadedLocation = nil
         showBanner("已断开设备配对")
     }
 
@@ -743,11 +974,243 @@ final class SyncEngine: ObservableObject {
         todayUploadedCount = nextToday
         stateStore.todayUploadedCount = nextToday
         var map = categoryLastSync
-        for cat in enabledCategories {
+        for cat in enabledHealthCategories {
             map[cat.rawValue] = now
         }
         categoryLastSync = map
         stateStore.categoryLastSync = map
+    }
+
+    private func reportCurrentLocation(
+        source: LocationReportSource,
+        syncRequestId: String?
+    ) async -> Bool {
+        guard onboardingCompleted,
+              credentials != nil,
+              enabledCategories.contains(.location),
+              locationManager.isAuthorized else {
+            return false
+        }
+        do {
+            let location = try await locationManager.requestSingleLocation(timeoutSeconds: 12)
+            return await uploadLocation(
+                location,
+                source: source,
+                visit: nil,
+                syncRequestId: syncRequestId,
+                overridePlaceLabel: nil
+            )
+        } catch {
+            if source == .manual {
+                showBanner(error.localizedDescription)
+            }
+            return false
+        }
+    }
+
+    private func handleBackgroundLocationCapture(_ location: CLLocation, source: LocationReportSource) async {
+        guard onboardingCompleted, enabledCategories.contains(.location) else { return }
+        let bgTask = beginBackgroundProtection(name: "HealthLensLocationUpdate")
+        defer { endBackgroundProtection(bgTask) }
+        _ = await uploadLocation(
+            location,
+            source: source,
+            visit: nil,
+            syncRequestId: nil,
+            overridePlaceLabel: nil
+        )
+    }
+
+    private func handleCapturedVisit(_ visit: CLVisit) async {
+        guard onboardingCompleted, enabledCategories.contains(.location) else { return }
+        let bgTask = beginBackgroundProtection(name: "HealthLensVisitUpdate")
+        defer { endBackgroundProtection(bgTask) }
+
+        let departure: Date? = visit.departureDate == .distantFuture ? nil : visit.departureDate
+        let hasKnownArrival = visit.arrivalDate != .distantPast
+        let recordedAt = departure ?? (hasKnownArrival ? visit.arrivalDate : Date())
+        let clLocation = CLLocation(
+            coordinate: visit.coordinate,
+            altitude: 0,
+            horizontalAccuracy: visit.horizontalAccuracy,
+            verticalAccuracy: -1,
+            timestamp: recordedAt
+        )
+        // arrivalDate == .distantPast 表示开启监听前已停留，仅更新最新位置快照，不写入可能重复/倒置的停留点
+        let visitInterval: (arrival: Date, departure: Date?)? = hasKnownArrival
+            ? (arrival: visit.arrivalDate, departure: departure)
+            : nil
+        _ = await uploadLocation(
+            clLocation,
+            source: .visit,
+            visit: visitInterval,
+            syncRequestId: nil,
+            overridePlaceLabel: nil
+        )
+    }
+
+    private func handleGeofenceTransition(fenceId: String, isEntry: Bool) async {
+        guard onboardingCompleted, enabledCategories.contains(.location) else { return }
+        let bgTask = beginBackgroundProtection(name: "HealthLensGeofenceUpdate")
+        defer { endBackgroundProtection(bgTask) }
+
+        let matchedFence = locationFences.first { $0.id.uuidString == fenceId }
+        if isEntry {
+            let loc: CLLocation
+            if let live = try? await locationManager.requestSingleLocation(timeoutSeconds: 8) {
+                loc = live
+            } else if let matchedFence {
+                loc = CLLocation(latitude: matchedFence.latitude, longitude: matchedFence.longitude)
+            } else {
+                return
+            }
+            _ = await uploadLocation(
+                loc,
+                source: .geofenceEnter,
+                visit: nil,
+                syncRequestId: nil,
+                overridePlaceLabel: matchedFence?.label
+            )
+        } else if let live = try? await locationManager.requestSingleLocation(timeoutSeconds: 8) {
+            _ = await uploadLocation(
+                live,
+                source: .geofenceExit,
+                visit: nil,
+                syncRequestId: nil,
+                overridePlaceLabel: nil,
+                excludingFenceId: matchedFence?.id
+            )
+        }
+    }
+
+    private func uploadLocation(
+        _ location: CLLocation,
+        source: LocationReportSource,
+        visit: (arrival: Date, departure: Date?)?,
+        syncRequestId: String?,
+        overridePlaceLabel: String?,
+        excludingFenceId: UUID? = nil
+    ) async -> Bool {
+        guard let credentials, enabledCategories.contains(.location) else { return false }
+
+        let matchedLabel = overridePlaceLabel ?? LocationFenceMatcher.matchLabel(
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude,
+            fences: locationFences,
+            excludingId: excludingFenceId
+        )
+        let shouldSend = LocationReportDeduplicator.shouldUpload(
+            source: source,
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude,
+            placeLabel: matchedLabel,
+            recordedAt: location.timestamp,
+            lastUploadedLatitude: lastUploadedLocation?.lat,
+            lastUploadedLongitude: lastUploadedLocation?.lon,
+            lastUploadedPlaceLabel: lastUploadedLocation?.label,
+            lastUploadedAt: lastUploadedLocation?.at
+        )
+        guard shouldSend || syncRequestId != nil else { return true }
+
+        let semantics = await locationManager.resolveSemantics(
+            for: location,
+            fences: locationFences,
+            overridePlaceLabel: matchedLabel,
+            excludingFenceId: excludingFenceId
+        )
+        guard enabledCategories.contains(.location) else { return false }
+
+        let accuracy: Double? = location.horizontalAccuracy >= 0 ? location.horizontalAccuracy : nil
+        let snapshot = LocationSnapshotPayload(
+            recordedAt: Int64(location.timestamp.timeIntervalSince1970 * 1000),
+            source: source,
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude,
+            horizontalAccuracyM: accuracy,
+            country: semantics.country,
+            region: semantics.region,
+            city: semantics.city,
+            district: semantics.district,
+            localityDetail: semantics.localityDetail,
+            placeLabel: semantics.placeLabel,
+            locationTimezone: semantics.locationTimezone
+        )
+
+        var visitPayloads: [LocationVisitPayload] = []
+        if let visit, recordBriefVisits {
+            let latKey = Int((location.coordinate.latitude * 1000).rounded())
+            let lonKey = Int((location.coordinate.longitude * 1000).rounded())
+            let visitId = "visit:\(Int64(visit.arrival.timeIntervalSince1970)):\(latKey):\(lonKey)"
+            visitPayloads.append(LocationVisitPayload(
+                id: visitId,
+                arrivalAt: Int64(visit.arrival.timeIntervalSince1970 * 1000),
+                departureAt: visit.departure.map { Int64($0.timeIntervalSince1970 * 1000) },
+                latitude: location.coordinate.latitude,
+                longitude: location.coordinate.longitude,
+                horizontalAccuracyM: accuracy,
+                country: semantics.country,
+                region: semantics.region,
+                city: semantics.city,
+                district: semantics.district,
+                localityDetail: semantics.localityDetail,
+                placeLabel: semantics.placeLabel,
+                locationTimezone: semantics.locationTimezone
+            ))
+        }
+
+        // 若离线关闭停留点后尚未把 clearVisits 送达服务端，随本次位置上报一并携带
+        let carryClearVisits: Bool? = (!recordBriefVisits && stateStore.pendingLocationReport?.clearVisits == true) ? true : nil
+        let report = LocationReportRequest(
+            syncRequestId: syncRequestId,
+            current: snapshot,
+            visits: visitPayloads,
+            clearVisits: carryClearVisits
+        )
+        do {
+            _ = try await api.reportLocation(credentials: credentials, report: report)
+            recordLocationUploadState(snapshot: snapshot)
+            stateStore.pendingLocationReport = nil
+            return true
+        } catch APIClientError.unauthorized {
+            stateStore.pendingLocationReport = nil
+            return false
+        } catch APIClientError.serverError(let status, _) where status >= 400 && status < 500 && status != 429 {
+            return false
+        } catch {
+            stateStore.savePendingLocationReport(report)
+            return false
+        }
+    }
+
+    private func recordLocationUploadState(snapshot: LocationSnapshotPayload) {
+        let now = Date()
+        let summary = snapshot.displaySummary
+        lastUploadedLocation = (snapshot.latitude, snapshot.longitude, snapshot.placeLabel, now)
+        lastLocationSummary = summary
+        lastLocationUpdatedAt = now
+        stateStore.lastLocationSummary = summary
+        stateStore.lastLocationUpdatedAt = now
+        var map = categoryLastSync
+        map[HealthCategory.location.rawValue] = now
+        categoryLastSync = map
+        stateStore.categoryLastSync = map
+    }
+
+    private func flushPendingLocationReport(credentials: PairedCredentials) async {
+        guard let pending = stateStore.pendingLocationReport else { return }
+        do {
+            _ = try await api.reportLocation(credentials: credentials, report: pending)
+            if let current = pending.current {
+                recordLocationUploadState(snapshot: current)
+            }
+            stateStore.pendingLocationReport = nil
+        } catch APIClientError.unauthorized {
+            stateStore.pendingLocationReport = nil
+        } catch APIClientError.serverError(let status, _) where status >= 400 && status < 500 && status != 429 {
+            stateStore.pendingLocationReport = nil
+        } catch {
+            // 保留单槽待下次重试
+        }
     }
 
     private func flushRetryQueue(credentials: PairedCredentials) async {

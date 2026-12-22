@@ -936,6 +936,12 @@ export async function deleteUserCompletely(
 	await env.DB.batch([
 		env.DB.prepare("DELETE FROM export_jobs WHERE user_id = ?").bind(userId),
 		env.DB.prepare("DELETE FROM sync_batches WHERE user_id = ?").bind(userId),
+		env.DB.prepare("DELETE FROM location_visits WHERE user_id = ?").bind(
+			userId,
+		),
+		env.DB.prepare("DELETE FROM location_latest WHERE user_id = ?").bind(
+			userId,
+		),
 		env.DB.prepare("DELETE FROM health_samples WHERE user_id = ?").bind(userId),
 		env.DB.prepare("DELETE FROM workouts WHERE user_id = ?").bind(userId),
 		env.DB.prepare("DELETE FROM sleep_sessions WHERE user_id = ?").bind(userId),

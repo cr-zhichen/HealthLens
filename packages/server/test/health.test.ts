@@ -21,18 +21,25 @@ describe("HealthLens Worker routing", () => {
 		assert.deepEqual(assetRequests, []);
 	});
 
-	it("returns 10 canonical health categories on GET /api/meta", async () => {
+	it("returns 11 canonical categories (10 health + optional location) on GET /api/meta", async () => {
 		const { fetchWorker } = createTestHarness();
 		const response = await fetchWorker("/api/meta");
 		assert.equal(response.status, 200);
 		const body = (await response.json()) as {
-			categories: Array<{ id: string; sensitive: boolean }>;
+			categories: Array<{
+				id: string;
+				sensitive: boolean;
+				defaultEnabled: boolean;
+			}>;
 		};
-		assert.equal(body.categories.length, 10);
+		assert.equal(body.categories.length, 11);
 		assert.equal(
 			body.categories.find((c) => c.id === "cycle")?.sensitive,
 			true,
 		);
+		const loc = body.categories.find((c) => c.id === "location");
+		assert.equal(loc?.sensitive, true);
+		assert.equal(loc?.defaultEnabled, false);
 	});
 
 	it("returns 404 JSON for unknown API routes without falling back to static assets", async () => {

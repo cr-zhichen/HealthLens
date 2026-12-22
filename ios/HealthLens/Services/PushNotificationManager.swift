@@ -133,10 +133,15 @@ final class PushNotificationManager: NSObject, UIApplicationDelegate, UNUserNoti
         }
         let initiator = (hl["initiator"] as? String) ?? "AI 应用"
         let notifyIfLocked = (hl["notifyIfLocked"] as? Bool) ?? true
+        let rawCategories = hl["categories"] as? [String]
+        let requestedCategories: Set<HealthCategory>? = rawCategories.map {
+            Set($0.compactMap(HealthCategory.init(rawValue:)))
+        }
         Task { @MainActor in
             let outcome = await SyncEngine.shared.handleRemoteSyncRequest(
                 syncRequestId: reqId,
                 initiator: initiator,
+                requestedCategories: requestedCategories,
                 notifyIfLocked: notifyIfLocked
             )
             switch outcome {

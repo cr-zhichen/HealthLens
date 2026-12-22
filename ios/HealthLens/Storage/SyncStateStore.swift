@@ -207,6 +207,99 @@ final class SyncStateStore {
         }
     }
 
+    var recordBriefVisits: Bool {
+        get { defaults.bool(forKey: prefix + "loc_record_visits") }
+        set { defaults.set(newValue, forKey: prefix + "loc_record_visits") }
+    }
+
+    var locationFences: [LocationPlaceFence] {
+        get {
+            guard let data = defaults.data(forKey: prefix + "loc_fences"),
+                  let decoded = try? JSONDecoder().decode([LocationPlaceFence].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            let capped = Array(newValue.prefix(20))
+            if let data = try? JSONEncoder().encode(capped) {
+                defaults.set(data, forKey: prefix + "loc_fences")
+            }
+        }
+    }
+
+    var lastLocationSummary: String? {
+        get { defaults.string(forKey: prefix + "loc_last_summary") }
+        set {
+            if let newValue {
+                defaults.set(newValue, forKey: prefix + "loc_last_summary")
+            } else {
+                defaults.removeObject(forKey: prefix + "loc_last_summary")
+            }
+        }
+    }
+
+    var lastLocationUpdatedAt: Date? {
+        get {
+            let ts = defaults.double(forKey: prefix + "loc_last_ts")
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }
+        set {
+            defaults.set(newValue?.timeIntervalSince1970 ?? 0, forKey: prefix + "loc_last_ts")
+        }
+    }
+
+    /// 离线位置待重试单槽：较新的位置会直接覆盖旧快照，避免本地累积历史轨迹。
+    var pendingLocationReport: LocationReportRequest? {
+        get {
+            guard let data = defaults.data(forKey: prefix + "loc_pending_report"),
+                  let decoded = try? JSONDecoder().decode(LocationReportRequest.self, from: data) else {
+                return nil
+            }
+            return decoded
+        }
+        set {
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: prefix + "loc_pending_report")
+            } else {
+                defaults.removeObject(forKey: prefix + "loc_pending_report")
+            }
+        }
+    }
+
+    func savePendingLocationReport(_ incoming: LocationReportRequest) {
+        let existing = pendingLocationReport
+        if incoming.clearVisits == true {
+            pendingLocationReport = LocationReportRequest(
+                syncRequestId: incoming.syncRequestId ?? existing?.syncRequestId,
+                current: incoming.current ?? existing?.current,
+                visits: [],
+                clearVisits: true
+            )
+            return
+        }
+        var mergedVisits: [LocationVisitPayload] = existing?.visits ?? []
+        for visit in incoming.visits {
+            if let idx = mergedVisits.firstIndex(where: { $0.id == visit.id }) {
+                mergedVisits[idx] = visit
+            } else {
+                mergedVisits.append(visit)
+            }
+        }
+        if mergedVisits.count > 10 {
+            mergedVisits.sort { $0.arrivalAt > $1.arrivalAt }
+            mergedVisits = Array(mergedVisits.prefix(10))
+        }
+        let preserveClearVisits: Bool? = (existing?.clearVisits == true && mergedVisits.isEmpty) ? true : nil
+        let next = LocationReportRequest(
+            syncRequestId: incoming.syncRequestId ?? existing?.syncRequestId,
+            current: incoming.current ?? existing?.current,
+            visits: mergedVisits,
+            clearVisits: preserveClearVisits
+        )
+        pendingLocationReport = next
+    }
+
     func resetAll() {
         for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
             defaults.removeObject(forKey: key)

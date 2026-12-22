@@ -21,6 +21,9 @@ function serializeGrant(g: AgentGrantRow) {
 		allowedCategories: parseJsonCategories(g.allowed_categories_json),
 		canRequestSync: g.can_request_sync === 1,
 		canNotifyUser: g.can_notify_user === 1,
+		canReadExactLocation:
+			parseJsonCategories(g.allowed_categories_json).includes("location") &&
+			g.can_read_exact_location === 1,
 		lastUsedAt: g.last_used_at,
 		lastUsedText: g.last_used_at
 			? formatRelativeAge(g.last_used_at)
@@ -65,11 +68,16 @@ export async function handleAgentsRoute(
 				: "自定义客户端";
 		const allowedCategories = sanitizeCategories(body.allowedCategories);
 		if (allowedCategories.length === 0) {
-			return jsonError("请至少选择一项允许读取的健康指标分类", 400);
+			return jsonError("请至少选择一项允许读取的数据分类", 400);
 		}
 		const canRequestSync = body.canRequestSync === true ? 1 : 0;
 		const canNotifyUser =
 			canRequestSync === 1 && body.canNotifyUser === true ? 1 : 0;
+		const canReadExactLocation =
+			allowedCategories.includes("location") &&
+			body.canReadExactLocation === true
+				? 1
+				: 0;
 
 		const rawToken = randomToken("hl_conn_", 24);
 		const tokenHash = await sha256Hex(rawToken);
@@ -79,8 +87,8 @@ export async function handleAgentsRoute(
 		await env.DB.prepare(
 			`INSERT INTO agent_grants (
 				id, user_id, kind, token_hash, display_name, source_domain, redirect_host,
-				allowed_categories_json, can_request_sync, can_notify_user, created_at
-			) VALUES (?, ?, 'key_url', ?, ?, '专属密钥地址', '', ?, ?, ?, ?)`,
+				allowed_categories_json, can_request_sync, can_notify_user, can_read_exact_location, created_at
+			) VALUES (?, ?, 'key_url', ?, ?, '专属密钥地址', '', ?, ?, ?, ?, ?)`,
 		)
 			.bind(
 				id,
@@ -90,6 +98,7 @@ export async function handleAgentsRoute(
 				JSON.stringify(allowedCategories),
 				canRequestSync,
 				canNotifyUser,
+				canReadExactLocation,
 				now,
 			)
 			.run();
@@ -120,7 +129,7 @@ export async function handleAgentsRoute(
 				? sanitizeCategories(body.allowedCategories)
 				: parseJsonCategories(existing.allowed_categories_json);
 		if (allowedCategories.length === 0) {
-			return jsonError("请至少保留一项允许读取的健康指标分类", 400);
+			return jsonError("请至少保留一项允许读取的数据分类", 400);
 		}
 		const canRequestSync =
 			typeof body.canRequestSync === "boolean"
@@ -136,10 +145,18 @@ export async function handleAgentsRoute(
 						? 1
 						: 0
 					: existing.can_notify_user;
+		const hasLocation = allowedCategories.includes("location");
+		const canReadExactLocation = !hasLocation
+			? 0
+			: typeof body.canReadExactLocation === "boolean"
+				? body.canReadExactLocation
+					? 1
+					: 0
+				: existing.can_read_exact_location;
 
 		await env.DB.prepare(
 			`UPDATE agent_grants
-			 SET display_name = ?, allowed_categories_json = ?, can_request_sync = ?, can_notify_user = ?
+			 SET display_name = ?, allowed_categories_json = ?, can_request_sync = ?, can_notify_user = ?, can_read_exact_location = ?
 			 WHERE id = ?`,
 		)
 			.bind(
@@ -147,6 +164,7 @@ export async function handleAgentsRoute(
 				JSON.stringify(allowedCategories),
 				canRequestSync,
 				canNotifyUser,
+				canReadExactLocation,
 				existing.id,
 			)
 			.run();

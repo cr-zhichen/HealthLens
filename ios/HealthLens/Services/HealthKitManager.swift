@@ -39,8 +39,9 @@ final class HealthKitManager {
         for categories: Set<HealthCategory>,
         shareTypes: Set<HKSampleType> = []
     ) async throws {
-        guard isAvailable else { throw HealthKitAccessError.unavailable }
         let readTypes = HealthKitCatalog.readTypes(for: categories)
+        guard !readTypes.isEmpty || !shareTypes.isEmpty else { return }
+        guard isAvailable else { throw HealthKitAccessError.unavailable }
         try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
     }
 

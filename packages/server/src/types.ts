@@ -19,7 +19,8 @@ export type CategoryId =
 	| "nutrition"
 	| "hearing_mobility"
 	| "mindfulness"
-	| "cycle";
+	| "cycle"
+	| "location";
 
 export interface UserRow {
 	id: string;
@@ -72,6 +73,7 @@ export interface AgentGrantRow {
 	allowed_categories_json: string;
 	can_request_sync: number;
 	can_notify_user: number;
+	can_read_exact_location: number;
 	last_used_at: number | null;
 	last_notified_at: number | null;
 	revoked_at: number | null;
@@ -104,4 +106,41 @@ export interface SyncRequestRow {
 	created_at: number;
 	updated_at: number;
 	completed_at: number | null;
+}
+
+export interface LocationLatestRow {
+	user_id: string;
+	device_id: string | null;
+	source: string;
+	recorded_at: number;
+	latitude: number;
+	longitude: number;
+	horizontal_accuracy_m: number | null;
+	country: string | null;
+	region: string | null;
+	city: string | null;
+	district: string | null;
+	locality_detail: string | null;
+	place_label: string | null;
+	location_timezone: string | null;
+	updated_at: number;
+}
+
+export interface LocationVisitRow {
+	id: string;
+	user_id: string;
+	device_id: string | null;
+	arrival_at: number;
+	departure_at: number | null;
+	latitude: number;
+	longitude: number;
+	horizontal_accuracy_m: number | null;
+	country: string | null;
+	region: string | null;
+	city: string | null;
+	district: string | null;
+	locality_detail: string | null;
+	place_label: string | null;
+	location_timezone: string | null;
+	updated_at: number;
 }

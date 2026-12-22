@@ -147,6 +147,7 @@ struct PendingSyncRequestItem: Codable, Identifiable {
     let initiator: String
     let categories: [String]
     let reason: String
+    let notifyIfLocked: Bool?
     let status: String
     let deliveryMode: String
     let createdAt: Int64
