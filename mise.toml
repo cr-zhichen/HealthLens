@@ -68,10 +68,10 @@ run = "python3 ios/scripts/ios_signing.py clean"
 
 [tasks.build-testflight]
 description = "归档并导出 TestFlight 内部测试 IPA（需先准备签名配置）"
-run = """
+run = '''
 set -eu
-VERSION="${1:?缺少版本号}"
-BUILD="${2:?缺少构建号}"
+VERSION="${TESTFLIGHT_VERSION:?缺少 TESTFLIGHT_VERSION}"
+BUILD="${TESTFLIGHT_BUILD:?缺少 TESTFLIGHT_BUILD}"
 SIGN_DIR="$RUNNER_TEMP/healthlens-ios-signing"
 PROFILE=$(python3 -c 'import json, os; print(json.load(open(os.environ["RUNNER_TEMP"] + "/healthlens-ios-signing/state.json"))["profile"])')
 TEAM=$(python3 -c 'import json, os; print(json.load(open(os.environ["RUNNER_TEMP"] + "/healthlens-ios-signing/state.json"))["team"])')
@@ -96,4 +96,4 @@ xcodebuild -exportArchive \
   -exportOptionsPlist "$SIGN_DIR/ExportOptions.plist" \
   -exportPath "$RUNNER_TEMP/ipa"
 ls -lh "$RUNNER_TEMP/ipa"/*.ipa
-"""
+'''

@@ -51,7 +51,7 @@ jobs:
             VERSION="0.1.0"
           fi
           BUILD="${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
-          mise run build-testflight "$VERSION" "$BUILD"
+          TESTFLIGHT_VERSION="$VERSION" TESTFLIGHT_BUILD="$BUILD" mise run build-testflight
       - name: 上传 App Store Connect
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
