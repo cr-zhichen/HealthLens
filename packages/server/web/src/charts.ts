@@ -126,6 +126,7 @@ function chartPalette() {
 		sleepRem: cssVar("--sleep-rem", "#0ea5e9"),
 		sleepCore: cssVar("--sleep-core", "#60a5fa"),
 		sleepAwake: cssVar("--sleep-awake", "#f59e0b"),
+		sleepNap: cssVar("--sleep-nap", "#0d9488"),
 		heart: cssVar("--heart", "#e11d48"),
 		recovery: cssVar("--recovery", "#10b981"),
 	};
@@ -392,10 +393,28 @@ export function mountSleepStagesChart(
 		asleepMin: number;
 		startAt?: number;
 		endAt?: number;
-		naps?: Array<{ asleepMin: number }>;
+		avgHr?: number | null;
+		minHr?: number | null;
+		naps?: Array<{
+			startAt: number;
+			endAt: number;
+			asleepMin: number;
+			avgHr?: number | null;
+			minHr?: number | null;
+		}>;
 	}>,
 ): void {
 	const ordered = [...nights].reverse();
+	const formatHrText = (
+		avgHr?: number | null,
+		minHr?: number | null,
+	): string => {
+		if (avgHr != null && minHr != null) {
+			return `${Math.round(avgHr)} / ${Math.round(minHr)} bpm`;
+		}
+		if (avgHr != null) return `${Math.round(avgHr)} bpm`;
+		return "";
+	};
 	mountChart(el, () => {
 		const p = chartPalette();
 		return {
@@ -418,14 +437,20 @@ export function mountSleepStagesChart(
 						n.startAt && n.endAt
 							? ` · ${formatClock(n.startAt)}→${formatClock(n.endAt)}`
 							: "";
-					const napMin = (n.naps ?? []).reduce((a, b) => a + b.asleepMin, 0);
-					const napLine =
-						napMin > 0
-							? `<div style="margin-top:3px;color:${p.muted}">白天小睡：${formatDurationMin(napMin)}</div>`
-							: "";
+					const primaryHr = formatHrText(n.avgHr, n.minHr);
+					const primaryHrLine = primaryHr
+						? `<div style="color:${p.muted};margin-top:2px">夜间心率：${escapeHtml(primaryHr)}</div>`
+						: "";
+					const napLines = (n.naps ?? [])
+						.map((nap) => {
+							const napHr = formatHrText(nap.avgHr, nap.minHr);
+							const napHrPart = napHr ? ` · 心率 ${escapeHtml(napHr)}` : "";
+							return `<div style="margin-top:3px;color:${p.muted}"><span style="display:inline-block;width:7px;height:7px;border-radius:2px;background:${p.sleepNap};margin-right:5px;vertical-align:middle"></span>小睡 ${formatClock(nap.startAt)}→${formatClock(nap.endAt)}：<strong style="color:${p.text}">${formatDurationMin(nap.asleepMin)}</strong>${napHrPart}</div>`;
+						})
+						.join("");
 					return `<div style="font-weight:600;margin-bottom:4px">${escapeHtml(n.date)}${escapeHtml(windowStr)}</div>
-						<div>总睡眠：<strong>${formatDurationMin(n.asleepMin)}</strong></div>
-						<div style="color:${p.muted};margin-top:2px">深睡 ${formatShortHmMin(n.deepMin)} · REM ${formatShortHmMin(n.remMin)} · 核心 ${formatShortHmMin(n.coreMin)} · 清醒 ${formatShortHmMin(n.awakeMin)}</div>${napLine}`;
+						<div>夜间主睡眠：<strong>${formatDurationMin(n.asleepMin)}</strong></div>
+						<div style="color:${p.muted};margin-top:2px">深睡 ${formatShortHmMin(n.deepMin)} · REM ${formatShortHmMin(n.remMin)} · 核心 ${formatShortHmMin(n.coreMin)} · 清醒 ${formatShortHmMin(n.awakeMin)}</div>${primaryHrLine}${napLines}`;
 				},
 			},
 			xAxis: {
@@ -476,8 +501,18 @@ export function mountSleepStagesChart(
 					type: "bar",
 					stack: "sleep",
 					barMaxWidth: 14,
-					itemStyle: { color: p.sleepAwake, borderRadius: [0, 3, 3, 0] },
+					itemStyle: { color: p.sleepAwake },
 					data: ordered.map((n) => n.awakeMin),
+				},
+				{
+					name: "小睡",
+					type: "bar",
+					stack: "sleep",
+					barMaxWidth: 14,
+					itemStyle: { color: p.sleepNap, borderRadius: [0, 3, 3, 0] },
+					data: ordered.map((n) =>
+						(n.naps ?? []).reduce((acc, nap) => acc + nap.asleepMin, 0),
+					),
 				},
 			],
 		};

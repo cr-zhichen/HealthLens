@@ -172,6 +172,9 @@ interface SleepNapItem {
 	endAt: number;
 	inBedMin: number;
 	asleepMin: number;
+	avgHr?: number | null;
+	minHr?: number | null;
+	avgHrv?: number | null;
 }
 
 interface SleepOverview {
@@ -247,6 +250,8 @@ interface SleepNightItem {
 	coreMin: number;
 	awakeMin: number;
 	asleepMin: number;
+	avgHr?: number | null;
+	minHr?: number | null;
 	naps?: SleepNapItem[];
 }
 
@@ -1327,14 +1332,27 @@ function renderOverviewTab(el: HTMLElement) {
 			sleep.deltaVs30dMin !== null
 				? `较近 30 天均值 ${sleep.deltaVs30dMin >= 0 ? "+" : ""}${sleep.deltaVs30dMin} 分钟 · `
 				: "";
-		const napTotalMin = (sleep.naps ?? []).reduce(
-			(acc, n) => acc + n.asleepMin,
-			0,
-		);
-		const napStr = napTotalMin > 0 ? ` · 另含小睡 ${napTotalMin} 分钟` : "";
+		const naps = sleep.naps ?? [];
+		const napsHtml =
+			naps.length > 0
+				? `<div class="nap-list num">${naps
+						.map((nap) => {
+							const hrStr =
+								nap.avgHr != null && nap.minHr != null
+									? `平均 ${Math.round(nap.avgHr)} / 最低 ${Math.round(nap.minHr)} bpm`
+									: nap.avgHr != null
+										? `平均 ${Math.round(nap.avgHr)} bpm`
+										: "暂无心率";
+							return `<div class="nap-row">
+								<span class="nap-label"><i class="swatch" style="background:var(--sleep-nap)"></i>白天小睡 ${formatClock(nap.startAt)} → ${formatClock(nap.endAt)} · ${formatDurationMin(nap.asleepMin)}</span>
+								<span style="color:var(--muted)">${hrStr}</span>
+							</div>`;
+						})
+						.join("")}</div>`
+				: "";
 		sleepStageHtml = `
 			<div class="metric-big num">${formatDurationMin(sleep.asleepMin)}</div>
-			<div class="metric-delta good num">${deltaStr}${formatClock(sleep.startAt)} 入睡 → ${formatClock(sleep.endAt)} 醒来${napStr}</div>
+			<div class="metric-delta good num">${deltaStr}${formatClock(sleep.startAt)} 入睡 → ${formatClock(sleep.endAt)} 醒来</div>
 			<div class="sleep-bar">
 				<div style="width:${pct(sleep.deepMin)}%;background:var(--sleep-deep)"></div>
 				<div style="width:${pct(sleep.remMin)}%;background:var(--sleep-rem)"></div>
@@ -1351,6 +1369,7 @@ function renderOverviewTab(el: HTMLElement) {
 				<div class="stat-mini"><div class="k">夜间平均 / 最低心率</div><div class="v">${sleep.avgHr ?? "—"} / ${sleep.minHr ?? "—"} bpm</div></div>
 				<div class="stat-mini"><div class="k">夜间 HRV / 手腕温差</div><div class="v">${sleep.avgHrv ?? "—"} ms · ${sleep.wristTempDelta !== null && sleep.wristTempDelta !== undefined ? `${sleep.wristTempDelta >= 0 ? "+" : ""}${sleep.wristTempDelta}°C` : "—"}</div></div>
 			</div>
+			${napsHtml}
 		`;
 	}
 
@@ -1632,15 +1651,48 @@ function renderTrendsTab(el: HTMLElement) {
 		<div class="grid-2">
 			<div class="card">
 				<div class="card-head">
-					<span class="card-title">近 7 晚睡眠阶段</span>
+					<span class="card-title">近 7 晚睡眠与小睡</span>
 					<div class="legend" style="margin:0;gap:10px">
 						<span><i class="swatch" style="background:var(--sleep-deep)"></i>深睡</span>
 						<span><i class="swatch" style="background:var(--sleep-rem)"></i>REM</span>
 						<span><i class="swatch" style="background:var(--sleep-core)"></i>核心</span>
 						<span><i class="swatch" style="background:var(--sleep-awake)"></i>清醒</span>
+						<span><i class="swatch" style="background:var(--sleep-nap)"></i>小睡</span>
 					</div>
 				</div>
-				${nights.length ? '<div id="chart-trends-sleep" class="chart-box" style="height:220px"></div>' : '<div class="empty-box" style="padding:24px">暂无睡眠记录</div>'}
+				${
+					nights.length
+						? `<div id="chart-trends-sleep" class="chart-box" style="height:204px"></div>
+							<div class="sleep-night-list num">
+								${nights
+									.map((n) => {
+										const win =
+											n.startAt && n.endAt
+												? `${formatClock(n.startAt)}→${formatClock(n.endAt)}`
+												: "";
+										const mainHr =
+											n.avgHr != null ? ` · 均 ${Math.round(n.avgHr)} bpm` : "";
+										const napChips = (n.naps ?? [])
+											.map((nap) => {
+												const napHr =
+													nap.avgHr != null
+														? ` · 均 ${Math.round(nap.avgHr)} bpm`
+														: "";
+												return `<span class="sleep-nap-chip"><i class="swatch" style="background:var(--sleep-nap)"></i>小睡 ${formatClock(nap.startAt)}→${formatClock(nap.endAt)} · ${nap.asleepMin}m${napHr}</span>`;
+											})
+											.join("");
+										return `<div class="sleep-night-row">
+											<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+												<span style="font-weight:600;min-width:42px">${escapeHtml(n.date.slice(5))}</span>
+												<span style="color:var(--muted)">主睡 ${win} · <strong style="color:var(--text)">${formatShortHmMin(n.asleepMin)}</strong>${mainHr}</span>
+											</div>
+											${napChips ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${napChips}</div>` : ""}
+										</div>`;
+									})
+									.join("")}
+							</div>`
+						: '<div class="empty-box" style="padding:24px">暂无睡眠记录</div>'
+				}
 			</div>
 
 			<div class="card">

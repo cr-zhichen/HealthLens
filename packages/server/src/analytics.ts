@@ -60,6 +60,9 @@ interface SleepNapSummary {
 	endLocal: string | null;
 	inBedMin: number;
 	asleepMin: number;
+	avgHr: number | null;
+	minHr: number | null;
+	avgHrv: number | null;
 }
 
 interface ResolvedSleepNight {
@@ -115,6 +118,7 @@ function resolveDailySleep(
 	interface CandidateCluster {
 		date: string;
 		isPrimaryHint: boolean;
+		fromRetroactiveSplit: boolean;
 		startAt: number;
 		endAt: number;
 		inBedSec: number;
@@ -202,6 +206,7 @@ function resolveDailySleep(
 				list.push({
 					date: row.date,
 					isPrimaryHint: false,
+					fromRetroactiveSplit: true,
 					startAt,
 					endAt,
 					inBedSec,
@@ -222,6 +227,7 @@ function resolveDailySleep(
 			list.push({
 				date: row.date,
 				isPrimaryHint: row.is_primary !== 0,
+				fromRetroactiveSplit: false,
 				startAt: row.start_at,
 				endAt: row.end_at,
 				inBedSec: row.in_bed_sec,
@@ -274,6 +280,9 @@ function resolveDailySleep(
 				endLocal: formatLocalIso(n.endAt, timezone),
 				inBedMin: Math.round(n.inBedSec / 60),
 				asleepMin: Math.round(n.asleepSec / 60),
+				avgHr: n.fromRetroactiveSplit ? null : n.avgHr,
+				minHr: n.fromRetroactiveSplit ? null : n.minHr,
+				avgHrv: n.fromRetroactiveSplit ? null : n.avgHrv,
 			}));
 
 		resolved.push({
@@ -469,7 +478,7 @@ export async function getHealthOverview(
 				`SELECT * FROM sleep_sessions
 				 WHERE user_id = ? AND deleted_at IS NULL AND date BETWEEN ? AND ?
 				 ORDER BY date DESC, is_primary DESC
-				 LIMIT 60`,
+				 LIMIT 150`,
 			)
 			.bind(user.id, start30d, today)
 			.all<SleepRow>();

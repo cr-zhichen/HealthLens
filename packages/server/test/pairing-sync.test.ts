@@ -207,10 +207,14 @@ describe("Device pairing, HealthKit sync, deletion, and export", () => {
 				asleepMin: number;
 				startLocal: string | null;
 				endLocal: string | null;
+				avgHr?: number | null;
+				minHr?: number | null;
 				naps?: Array<{
 					asleepMin: number;
 					startLocal: string | null;
 					endLocal: string | null;
+					avgHr?: number | null;
+					minHr?: number | null;
 				}>;
 			};
 			workouts: { recentItems: Array<{ startLocal: string | null }> };
@@ -361,6 +365,7 @@ describe("Device pairing, HealthKit sync, deletion, and export", () => {
 						asleepSec: 27060,
 						coreSec: 27060,
 						efficiency: 100,
+						avgHr: 68,
 						stages: [
 							{ stage: "core", startAt: nightStart, endAt: nightEnd },
 							{ stage: "asleep", startAt: napStart, endAt: napEnd },
@@ -382,5 +387,61 @@ describe("Device pairing, HealthKit sync, deletion, and export", () => {
 			ovSplit.sleep.naps?.[0]?.endLocal,
 			"2026-12-22T13:30:00+08:00",
 		);
+		// 旧版单行回溯拆分的小睡不继承整日混算心率
+		assert.equal(ovSplit.sleep.naps?.[0]?.avgHr, null);
+
+		// 9. Split primary + nap rows preserve independent heart rates
+		const splitV2Res = await h.fetchWorker("/api/sync/upload", {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${exchanged.deviceToken}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				batchId: "batch-sleep-split-v2-20261222",
+				categories: ["sleep"],
+				sleepSessions: [
+					{
+						id: "sleep:2026-12-22:primary",
+						date: "2026-12-22",
+						isPrimary: true,
+						startAt: nightStart,
+						endAt: nightEnd,
+						inBedSec: 25260,
+						asleepSec: 25260,
+						coreSec: 25260,
+						efficiency: 100,
+						avgHr: 60,
+						minHr: 52,
+						stages: [{ stage: "core", startAt: nightStart, endAt: nightEnd }],
+					},
+					{
+						id: "sleep:2026-12-22:nap:1",
+						date: "2026-12-22",
+						isPrimary: false,
+						startAt: napStart,
+						endAt: napEnd,
+						inBedSec: 1800,
+						asleepSec: 1800,
+						coreSec: 1800,
+						efficiency: 100,
+						avgHr: 66,
+						minHr: 61,
+						stages: [{ stage: "asleep", startAt: napStart, endAt: napEnd }],
+					},
+				],
+			}),
+		});
+		assert.equal(splitV2Res.status, 200);
+		const ovV2 = (await (
+			await h.fetchWorker("/api/dashboard/overview?date=2026-12-22", {
+				headers: { Cookie: user.cookie },
+			})
+		).json()) as TestOverview;
+		assert.equal(ovV2.sleep.avgHr, 60);
+		assert.equal(ovV2.sleep.minHr, 52);
+		assert.equal(ovV2.sleep.naps?.length, 1);
+		assert.equal(ovV2.sleep.naps?.[0]?.avgHr, 66);
+		assert.equal(ovV2.sleep.naps?.[0]?.minHr, 61);
 	});
 });
