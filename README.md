@@ -17,6 +17,8 @@
 3. 将 **Root directory** 设为 `packages/server`，**Build command** 设为 `pnpm run build`，**Deploy command** 设为 `npx wrangler deploy`，生产分支设为 `main`。
 4. 在 Worker 的环境变量中配置下表所需的密钥。
 
+`packages/server/wrangler.jsonc` 已预置空的 `"previews": {}`，非生产分支的 Cloudflare 预览构建可直接通过且不连接生产存储资源，预览地址仅提供前端静态页面。
+
 ## 快速开始
 
 1. 访问服务端 `/admin`，使用 `ADMIN_KEY` 登录管理台并创建个人用户账号（或按下方配置开启邮箱自助注册，直接在首页注册账号）。
