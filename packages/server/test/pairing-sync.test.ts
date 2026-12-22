@@ -201,9 +201,19 @@ describe("Device pairing, HealthKit sync, deletion, and export", () => {
 			},
 		);
 		interface TestOverview {
+			freshness: { lastSyncLocal: string | null };
 			activity: { steps: number };
-			sleep: { asleepSec: number };
-			workouts: { items: unknown[] };
+			sleep: {
+				asleepMin: number;
+				startLocal: string | null;
+				endLocal: string | null;
+				naps?: Array<{
+					asleepMin: number;
+					startLocal: string | null;
+					endLocal: string | null;
+				}>;
+			};
+			workouts: { recentItems: Array<{ startLocal: string | null }> };
 			bodyAndVitals: {
 				weightKg: { value: number } | null;
 				bloodPressure: { systolic: number; diastolic: number } | null;
@@ -211,8 +221,11 @@ describe("Device pairing, HealthKit sync, deletion, and export", () => {
 		}
 		const ov = (await ovRes.json()) as TestOverview;
 		assert.equal(ov.activity.steps, 8420);
-		assert.equal(ov.sleep.asleepSec, 27720);
-		assert.equal(ov.workouts.items.length, 1);
+		assert.equal(ov.sleep.asleepMin, 462);
+		assert.match(ov.sleep.startLocal ?? "", /\+08:00$/);
+		assert.match(ov.freshness.lastSyncLocal ?? "", /\+08:00$/);
+		assert.equal(ov.workouts.recentItems.length, 1);
+		assert.match(ov.workouts.recentItems[0]?.startLocal ?? "", /\+08:00$/);
 		assert.equal(ov.bodyAndVitals.bloodPressure?.systolic, 116);
 
 		// 4. Deletion sync removes workout tombstone
@@ -235,7 +248,7 @@ describe("Device pairing, HealthKit sync, deletion, and export", () => {
 				headers: { Cookie: user.cookie },
 			})
 		).json()) as TestOverview;
-		assert.equal(ovAfterDel.workouts.items.length, 0);
+		assert.equal(ovAfterDel.workouts.recentItems.length, 0);
 
 		// 5. Export CSV & Full Backup download
 		const expRes = await h.fetchWorker("/api/data/export", {
@@ -323,6 +336,51 @@ describe("Device pairing, HealthKit sync, deletion, and export", () => {
 				(p) => p.date === "2023-06-15" && p.value === 52,
 			),
 			"range=all should include multi-year historical points",
+		);
+
+		// 8. Legacy merged overnight + lunch nap stages automatically split into primary + naps
+		const nightStart = Date.parse("2026-12-22T00:54:00+08:00");
+		const nightEnd = Date.parse("2026-12-22T07:55:00+08:00");
+		const napStart = Date.parse("2026-12-22T13:00:00+08:00");
+		const napEnd = Date.parse("2026-12-22T13:30:00+08:00");
+		const splitRes = await h.fetchWorker("/api/sync/upload", {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${exchanged.deviceToken}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				batchId: "batch-sleep-split-20261222",
+				categories: ["sleep"],
+				sleepSessions: [
+					{
+						date: "2026-12-22",
+						startAt: nightStart,
+						endAt: napEnd,
+						inBedSec: 27060,
+						asleepSec: 27060,
+						coreSec: 27060,
+						efficiency: 100,
+						stages: [
+							{ stage: "core", startAt: nightStart, endAt: nightEnd },
+							{ stage: "asleep", startAt: napStart, endAt: napEnd },
+						],
+					},
+				],
+			}),
+		});
+		assert.equal(splitRes.status, 200);
+		const ovSplit = (await (
+			await h.fetchWorker("/api/dashboard/overview?date=2026-12-22", {
+				headers: { Cookie: user.cookie },
+			})
+		).json()) as TestOverview;
+		assert.equal(ovSplit.sleep.endLocal, "2026-12-22T07:55:00+08:00");
+		assert.equal(ovSplit.sleep.naps?.length, 1);
+		assert.equal(ovSplit.sleep.naps?.[0]?.asleepMin, 30);
+		assert.equal(
+			ovSplit.sleep.naps?.[0]?.endLocal,
+			"2026-12-22T13:30:00+08:00",
 		);
 	});
 });

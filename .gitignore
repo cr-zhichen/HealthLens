@@ -12,3 +12,7 @@ ios/DerivedData/
 *.xcuserdata/
 *.ipa
 *.dSYM.zip
+
+# Python cache
+__pycache__/
+*.pyc

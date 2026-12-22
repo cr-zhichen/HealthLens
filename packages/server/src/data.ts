@@ -72,7 +72,7 @@ export async function handleDataRoute(
 				.bind(userId, startDate)
 				.all(),
 			env.DB.prepare(
-				"SELECT date, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL AND date >= ? ORDER BY date DESC",
+				"SELECT date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL AND date >= ? ORDER BY date DESC, is_primary DESC",
 			)
 				.bind(userId, startDate)
 				.all(),

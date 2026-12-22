@@ -61,7 +61,9 @@ struct SleepStageInterval: Codable, Equatable {
 }
 
 struct SleepSessionPayload: Codable, Equatable {
+    let id: String
     let date: String
+    let isPrimary: Bool
     let startAt: Int64
     let endAt: Int64
     let inBedSec: Int
@@ -184,36 +186,57 @@ struct RawSleepSegment: Equatable {
     let end: Date
 }
 
-/// 将来自多设备（Apple Watch / iPhone）的重叠睡眠分段按夜间窗口归并去重。
+/// 将来自多设备（Apple Watch / iPhone）的重叠睡眠分段按连续簇归并去重，并拆分夜间主睡眠与白天小睡。
 enum SleepStageMerger {
+    /// 相邻睡眠分段间隔达到 2 小时即视为独立睡眠（避免将早起后的午休合并到夜间睡眠）。
+    static let clusterSplitGapSeconds: TimeInterval = 2 * 3600
+
     static func mergeOvernightSessions(
         segments: [RawSleepSegment],
         calendar: Calendar = .current
     ) -> [SleepSessionPayload] {
-        guard !segments.isEmpty else { return [] }
+        let valid = segments.filter { $0.end > $0.start }.sorted { $0.start < $1.start }
+        guard !valid.isEmpty else { return [] }
 
-        // 按醒来日归属：18:00 及以后入睡计入次日早晨醒来日期，18:00 之前计入当天
-        var grouped: [String: [RawSleepSegment]] = [:]
+        // 1. 按 2 小时无睡眠间隔切分独立睡眠簇
+        var clusters: [[RawSleepSegment]] = []
+        var curCluster: [RawSleepSegment] = [valid[0]]
+        var curMaxEnd = valid[0].end
+        for seg in valid.dropFirst() {
+            if seg.start.timeIntervalSince(curMaxEnd) >= clusterSplitGapSeconds {
+                clusters.append(curCluster)
+                curCluster = [seg]
+                curMaxEnd = seg.end
+            } else {
+                curCluster.append(seg)
+                if seg.end > curMaxEnd { curMaxEnd = seg.end }
+            }
+        }
+        clusters.append(curCluster)
+
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
         formatter.dateFormat = "yyyy-MM-dd"
 
-        for seg in segments where seg.end > seg.start {
-            let hour = calendar.component(.hour, from: seg.end)
-            let targetDate: Date
-            if hour >= 18 {
-                targetDate = calendar.date(byAdding: .day, value: 1, to: seg.end) ?? seg.end
-            } else {
-                targetDate = seg.end
-            }
-            let key = formatter.string(from: targetDate)
-            grouped[key, default: []].append(seg)
+        struct RawCluster {
+            let dateKey: String
+            let startAt: Date
+            let endAt: Date
+            let inBedSec: Int
+            let asleepSec: Int
+            let deepSec: Int
+            let remSec: Int
+            let coreSec: Int
+            let awakeSec: Int
+            let efficiency: Double
+            let intervals: [SleepStageInterval]
         }
 
-        return grouped.keys.sorted().compactMap { dateKey -> SleepSessionPayload? in
-            guard let nightSegs = grouped[dateKey], !nightSegs.isEmpty else { return nil }
-            let sorted = nightSegs.sorted { $0.start < $1.start }
+        // 2. 为每个睡眠簇计算去重时长与归属日期
+        var byDate: [String: [RawCluster]] = [:]
+        for cluster in clusters {
+            let sorted = cluster.sorted { $0.start < $1.start }
             let startAt = sorted.map(\.start).min() ?? Date()
             let endAt = sorted.map(\.end).max() ?? startAt
 
@@ -221,11 +244,21 @@ enum SleepStageMerger {
             let remSec = unionDuration(sorted.filter { $0.stage == .rem })
             let coreSec = unionDuration(sorted.filter { $0.stage == .core || $0.stage == .asleepUnspecified })
             let awakeSec = unionDuration(sorted.filter { $0.stage == .awake })
-            let asleepUnion = unionDuration(sorted.filter { $0.stage == .deep || $0.stage == .rem || $0.stage == .core || $0.stage == .asleepUnspecified })
+            let asleepUnion = unionDuration(sorted.filter {
+                $0.stage == .deep || $0.stage == .rem || $0.stage == .core || $0.stage == .asleepUnspecified
+            })
             let inBedUnion = unionDuration(sorted)
             let inBedSec = max(inBedUnion, asleepUnion + awakeSec)
-            guard inBedSec > 0 else { return nil }
+            guard inBedSec > 0 else { continue }
 
+            let endHour = calendar.component(.hour, from: endAt)
+            let targetDate: Date
+            if endHour >= 20 && asleepUnion >= 3 * 3600 {
+                targetDate = calendar.date(byAdding: .day, value: 1, to: endAt) ?? endAt
+            } else {
+                targetDate = endAt
+            }
+            let dateKey = formatter.string(from: targetDate)
             let efficiency = min(100.0, (Double(asleepUnion) / Double(inBedSec)) * 100.0)
             let intervals = sorted.map {
                 SleepStageInterval(
@@ -234,11 +267,10 @@ enum SleepStageMerger {
                     endAt: Int64($0.end.timeIntervalSince1970 * 1000)
                 )
             }
-
-            return SleepSessionPayload(
-                date: dateKey,
-                startAt: Int64(startAt.timeIntervalSince1970 * 1000),
-                endAt: Int64(endAt.timeIntervalSince1970 * 1000),
+            byDate[dateKey, default: []].append(RawCluster(
+                dateKey: dateKey,
+                startAt: startAt,
+                endAt: endAt,
                 inBedSec: inBedSec,
                 asleepSec: asleepUnion,
                 deepSec: deepSec,
@@ -246,15 +278,52 @@ enum SleepStageMerger {
                 coreSec: coreSec,
                 awakeSec: awakeSec,
                 efficiency: (efficiency * 10).rounded() / 10,
-                avgHr: nil,
-                minHr: nil,
-                avgHrv: nil,
-                wristTempDelta: nil,
-                respiratoryRate: nil,
-                breathingDisturbances: nil,
-                stages: intervals
-            )
+                intervals: intervals
+            ))
         }
+
+        // 3. 每日最长睡眠簇标记为主睡眠，其余有效簇（>=10 分钟入睡或 >=15 分钟在床）标记为白天小睡
+        var output: [SleepSessionPayload] = []
+        for dateKey in byDate.keys.sorted() {
+            guard let dayClusters = byDate[dateKey], !dayClusters.isEmpty else { continue }
+            let primaryIndex = dayClusters.indices.max { a, b in
+                let ca = dayClusters[a]
+                let cb = dayClusters[b]
+                if ca.asleepSec != cb.asleepSec { return ca.asleepSec < cb.asleepSec }
+                return ca.inBedSec < cb.inBedSec
+            } ?? 0
+
+            for (idx, c) in dayClusters.enumerated() {
+                let isPrimary = idx == primaryIndex
+                if !isPrimary && c.asleepSec < 600 && c.inBedSec < 900 {
+                    continue
+                }
+                let startSec = Int64(c.startAt.timeIntervalSince1970)
+                let sessionId = isPrimary ? "sleep:\(dateKey):primary" : "sleep:\(dateKey):nap:\(startSec)"
+                output.append(SleepSessionPayload(
+                    id: sessionId,
+                    date: dateKey,
+                    isPrimary: isPrimary,
+                    startAt: Int64(c.startAt.timeIntervalSince1970 * 1000),
+                    endAt: Int64(c.endAt.timeIntervalSince1970 * 1000),
+                    inBedSec: c.inBedSec,
+                    asleepSec: c.asleepSec,
+                    deepSec: c.deepSec,
+                    remSec: c.remSec,
+                    coreSec: c.coreSec,
+                    awakeSec: c.awakeSec,
+                    efficiency: c.efficiency,
+                    avgHr: nil,
+                    minHr: nil,
+                    avgHrv: nil,
+                    wristTempDelta: nil,
+                    respiratoryRate: nil,
+                    breathingDisturbances: nil,
+                    stages: c.intervals
+                ))
+            }
+        }
+        return output.sorted { $0.startAt < $1.startAt }
     }
 
     static func unionDuration(_ segments: [RawSleepSegment]) -> Int {

@@ -126,6 +126,40 @@ export function localDateInTimezone(
 	}
 }
 
+/** 将毫秒时间戳格式化为用户所在时区的带偏移 ISO-8601 本地时间（如 2026-12-22T00:54:00+08:00）。 */
+export function formatLocalIso(
+	epochMs: number | null | undefined,
+	timezone = "Asia/Shanghai",
+): string | null {
+	if (epochMs === null || epochMs === undefined || !Number.isFinite(epochMs)) {
+		return null;
+	}
+	const dt = new Date(epochMs);
+	try {
+		const parts = new Intl.DateTimeFormat("en-CA", {
+			timeZone: timezone,
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit",
+			hour: "2-digit",
+			minute: "2-digit",
+			second: "2-digit",
+			hourCycle: "h23",
+			timeZoneName: "longOffset",
+		}).formatToParts(dt);
+		const get = (type: string) =>
+			parts.find((p) => p.type === type)?.value ?? "";
+		const rawTz = get("timeZoneName");
+		const offset =
+			rawTz === "GMT" || rawTz === "UTC"
+				? "+00:00"
+				: rawTz.replace(/^GMT/, "") || "+00:00";
+		return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}${offset}`;
+	} catch {
+		return dt.toISOString();
+	}
+}
+
 export function shiftDate(ymd: string, deltaDays: number): string {
 	const parts = ymd.split("-").map(Number);
 	const dt = new Date(

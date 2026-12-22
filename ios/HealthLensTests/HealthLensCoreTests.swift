@@ -32,6 +32,7 @@ final class HealthLensCoreTests: XCTestCase {
         let sessions = SleepStageMerger.mergeOvernightSessions(segments: segs, calendar: cal)
         XCTAssertEqual(sessions.count, 1)
         let night = sessions[0]
+        XCTAssertTrue(night.isPrimary)
         XCTAssertEqual(night.date, "2026-12-21")
         XCTAssertEqual(night.coreSec, 5400) // 1.5h deduplicated instead of 2h
         XCTAssertEqual(night.deepSec, 3600)
@@ -40,6 +41,33 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertEqual(night.asleepSec, 12600)
         XCTAssertEqual(night.inBedSec, 13500)
         XCTAssertEqual(night.efficiency, 93.3)
+    }
+
+    func testSleepStageMergerSplitsNightSleepAndDaytimeNap() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let nightStart = cal.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 0, minute: 54))!
+        let nightEnd = cal.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 7, minute: 55))!
+        let napStart = cal.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 13, minute: 0))!
+        let napEnd = cal.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 13, minute: 30))!
+
+        let sessions = SleepStageMerger.mergeOvernightSessions(
+            segments: [
+                RawSleepSegment(stage: .core, start: nightStart, end: nightEnd),
+                RawSleepSegment(stage: .asleepUnspecified, start: napStart, end: napEnd),
+            ],
+            calendar: cal
+        )
+        XCTAssertEqual(sessions.count, 2)
+        let primary = sessions.first(where: \.isPrimary)
+        let nap = sessions.first(where: { !$0.isPrimary })
+        XCTAssertNotNil(primary)
+        XCTAssertNotNil(nap)
+        XCTAssertEqual(primary?.date, "2026-12-21")
+        XCTAssertEqual(primary?.endAt, Int64(nightEnd.timeIntervalSince1970 * 1000))
+        XCTAssertEqual(nap?.date, "2026-12-21")
+        XCTAssertEqual(nap?.asleepSec, 1800)
+        XCTAssertEqual(nap?.endAt, Int64(napEnd.timeIntervalSince1970 * 1000))
     }
 
     func testGzipProducesValidRFC1952Header() throws {

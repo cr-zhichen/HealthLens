@@ -442,7 +442,9 @@ final class HealthKitManager {
             let hrv = await queryWindowStats(identifier: .heartRateVariabilitySDNN, unit: .secondUnit(with: .milli), start: sStart, end: sEnd)
             let wrist = await queryWindowStats(identifier: .appleSleepingWristTemperature, unit: .degreeCelsius(), start: sStart, end: sEnd)
             sessions[i] = SleepSessionPayload(
+                id: s.id,
                 date: s.date,
+                isPrimary: s.isPrimary,
                 startAt: s.startAt,
                 endAt: s.endAt,
                 inBedSec: s.inBedSec,

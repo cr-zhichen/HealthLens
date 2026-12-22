@@ -114,6 +114,11 @@ final class SyncStateStore {
         return min(99, max(0, Int((covered / totalSpan * 100.0).rounded())))
     }
 
+    var sleepSplitV2Migrated: Bool {
+        get { defaults.bool(forKey: prefix + "sleep_split_v2") }
+        set { defaults.set(newValue, forKey: prefix + "sleep_split_v2") }
+    }
+
     func resetBackfill() {
         defaults.removeObject(forKey: prefix + "history_done")
         defaults.removeObject(forKey: prefix + "history_start_ts")

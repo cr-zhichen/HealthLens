@@ -1,4 +1,9 @@
-import { formatRelativeAge, localDateInTimezone, shiftDate } from "./http.ts";
+import {
+	formatLocalIso,
+	formatRelativeAge,
+	localDateInTimezone,
+	shiftDate,
+} from "./http.ts";
 import {
 	CATEGORY_IDS,
 	METRIC_MAP,
@@ -23,6 +28,7 @@ interface DailyRow {
 interface SleepRow {
 	id: string;
 	date: string;
+	is_primary?: number;
 	start_at: number;
 	end_at: number;
 	in_bed_sec: number;
@@ -39,6 +45,257 @@ interface SleepRow {
 	respiratory_rate: number | null;
 	breathing_disturbances: number | null;
 	stages_json: string;
+}
+
+interface RawStage {
+	stage: string;
+	startAt: number;
+	endAt: number;
+}
+
+interface SleepNapSummary {
+	startAt: number;
+	startLocal: string | null;
+	endAt: number;
+	endLocal: string | null;
+	inBedMin: number;
+	asleepMin: number;
+}
+
+interface ResolvedSleepNight {
+	date: string;
+	startAt: number;
+	endAt: number;
+	inBedSec: number;
+	asleepSec: number;
+	deepSec: number;
+	remSec: number;
+	coreSec: number;
+	awakeSec: number;
+	efficiency: number;
+	avgHr: number | null;
+	minHr: number | null;
+	avgHrv: number | null;
+	wristTempDelta: number | null;
+	respiratoryRate: number | null;
+	naps: SleepNapSummary[];
+}
+
+const SLEEP_CLUSTER_GAP_MS = 2 * 3_600_000;
+
+function unionStageSec(stages: RawStage[]): number {
+	if (stages.length === 0) return 0;
+	const sorted = [...stages].sort((a, b) => a.startAt - b.startAt);
+	let totalMs = 0;
+	let curStart = sorted[0]?.startAt ?? 0;
+	let curEnd = sorted[0]?.endAt ?? curStart;
+	for (let i = 1; i < sorted.length; i++) {
+		const seg = sorted[i];
+		if (!seg) continue;
+		if (seg.startAt <= curEnd) {
+			if (seg.endAt > curEnd) curEnd = seg.endAt;
+		} else {
+			totalMs += Math.max(0, curEnd - curStart);
+			curStart = seg.startAt;
+			curEnd = seg.endAt;
+		}
+	}
+	totalMs += Math.max(0, curEnd - curStart);
+	return Math.round(totalMs / 1000);
+}
+
+/**
+ * 按天整理夜间主睡眠与白天小睡；对旧版合并上传的睡眠行，若 stages_json 内部存在 >=2 小时间隔，
+ * 也在服务端自动回溯拆分为主睡眠与午休小睡，避免 endAt 与时长被午休拉长。
+ */
+function resolveDailySleep(
+	rows: SleepRow[],
+	timezone: string,
+): ResolvedSleepNight[] {
+	interface CandidateCluster {
+		date: string;
+		isPrimaryHint: boolean;
+		startAt: number;
+		endAt: number;
+		inBedSec: number;
+		asleepSec: number;
+		deepSec: number;
+		remSec: number;
+		coreSec: number;
+		awakeSec: number;
+		efficiency: number;
+		avgHr: number | null;
+		minHr: number | null;
+		avgHrv: number | null;
+		wristTempDelta: number | null;
+		respiratoryRate: number | null;
+	}
+
+	const byDate = new Map<string, CandidateCluster[]>();
+
+	for (const row of rows) {
+		let parsedStages: RawStage[] = [];
+		try {
+			const raw = JSON.parse(row.stages_json);
+			if (Array.isArray(raw)) {
+				parsedStages = raw.filter(
+					(s): s is RawStage =>
+						typeof s === "object" &&
+						s !== null &&
+						typeof s.stage === "string" &&
+						typeof s.startAt === "number" &&
+						typeof s.endAt === "number" &&
+						s.endAt > s.startAt,
+				);
+			}
+		} catch {
+			parsedStages = [];
+		}
+
+		// 检查是否存在 >=2 小时无睡眠间隔（旧版将夜间睡眠与午休合并的情况）
+		const clusters: RawStage[][] = [];
+		if (parsedStages.length > 1) {
+			const sorted = [...parsedStages].sort((a, b) => a.startAt - b.startAt);
+			let cur: RawStage[] = [sorted[0] as RawStage];
+			let maxEnd = (sorted[0] as RawStage).endAt;
+			for (let i = 1; i < sorted.length; i++) {
+				const seg = sorted[i] as RawStage;
+				if (seg.startAt - maxEnd >= SLEEP_CLUSTER_GAP_MS) {
+					clusters.push(cur);
+					cur = [seg];
+					maxEnd = seg.endAt;
+				} else {
+					cur.push(seg);
+					if (seg.endAt > maxEnd) maxEnd = seg.endAt;
+				}
+			}
+			clusters.push(cur);
+		}
+
+		const list = byDate.get(row.date) ?? [];
+		if (clusters.length > 1) {
+			for (const cluster of clusters) {
+				const startAt = Math.min(...cluster.map((s) => s.startAt));
+				const endAt = Math.max(...cluster.map((s) => s.endAt));
+				const deepSec = unionStageSec(
+					cluster.filter((s) => s.stage === "deep"),
+				);
+				const remSec = unionStageSec(cluster.filter((s) => s.stage === "rem"));
+				const coreSec = unionStageSec(
+					cluster.filter((s) => s.stage === "core" || s.stage === "asleep"),
+				);
+				const awakeSec = unionStageSec(
+					cluster.filter((s) => s.stage === "awake"),
+				);
+				const asleepSec = unionStageSec(
+					cluster.filter(
+						(s) =>
+							s.stage === "deep" ||
+							s.stage === "rem" ||
+							s.stage === "core" ||
+							s.stage === "asleep",
+					),
+				);
+				const inBedSec = Math.max(unionStageSec(cluster), asleepSec + awakeSec);
+				if (inBedSec <= 0) continue;
+				const efficiency = Math.min(100, (asleepSec / inBedSec) * 100);
+				list.push({
+					date: row.date,
+					isPrimaryHint: false,
+					startAt,
+					endAt,
+					inBedSec,
+					asleepSec,
+					deepSec,
+					remSec,
+					coreSec,
+					awakeSec,
+					efficiency: round(efficiency, 1),
+					avgHr: row.avg_hr,
+					minHr: row.min_hr,
+					avgHrv: row.avg_hrv,
+					wristTempDelta: row.wrist_temp_delta,
+					respiratoryRate: row.respiratory_rate,
+				});
+			}
+		} else {
+			list.push({
+				date: row.date,
+				isPrimaryHint: row.is_primary !== 0,
+				startAt: row.start_at,
+				endAt: row.end_at,
+				inBedSec: row.in_bed_sec,
+				asleepSec: row.asleep_sec,
+				deepSec: row.deep_sec,
+				remSec: row.rem_sec,
+				coreSec: row.core_sec,
+				awakeSec: row.awake_sec,
+				efficiency: round(row.efficiency, 1),
+				avgHr: row.avg_hr,
+				minHr: row.min_hr,
+				avgHrv: row.avg_hrv,
+				wristTempDelta: row.wrist_temp_delta,
+				respiratoryRate: row.respiratory_rate,
+			});
+		}
+		byDate.set(row.date, list);
+	}
+
+	const dates = [...byDate.keys()].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+	const resolved: ResolvedSleepNight[] = [];
+	for (const date of dates) {
+		const candidates = byDate.get(date) ?? [];
+		if (candidates.length === 0) continue;
+		let primaryIdx = candidates.findIndex((c) => c.isPrimaryHint);
+		if (primaryIdx < 0) {
+			primaryIdx = 0;
+			for (let i = 1; i < candidates.length; i++) {
+				const cur = candidates[i] as CandidateCluster;
+				const best = candidates[primaryIdx] as CandidateCluster;
+				if (
+					cur.asleepSec > best.asleepSec ||
+					(cur.asleepSec === best.asleepSec && cur.inBedSec > best.inBedSec)
+				) {
+					primaryIdx = i;
+				}
+			}
+		}
+		const primary = candidates[primaryIdx] as CandidateCluster;
+		const naps: SleepNapSummary[] = candidates
+			.filter(
+				(c, idx) =>
+					idx !== primaryIdx && (c.asleepSec >= 600 || c.inBedSec >= 900),
+			)
+			.sort((a, b) => a.startAt - b.startAt)
+			.map((n) => ({
+				startAt: n.startAt,
+				startLocal: formatLocalIso(n.startAt, timezone),
+				endAt: n.endAt,
+				endLocal: formatLocalIso(n.endAt, timezone),
+				inBedMin: Math.round(n.inBedSec / 60),
+				asleepMin: Math.round(n.asleepSec / 60),
+			}));
+
+		resolved.push({
+			date: primary.date,
+			startAt: primary.startAt,
+			endAt: primary.endAt,
+			inBedSec: primary.inBedSec,
+			asleepSec: primary.asleepSec,
+			deepSec: primary.deepSec,
+			remSec: primary.remSec,
+			coreSec: primary.coreSec,
+			awakeSec: primary.awakeSec,
+			efficiency: primary.efficiency,
+			avgHr: primary.avgHr,
+			minHr: primary.minHr,
+			avgHrv: primary.avgHrv,
+			wristTempDelta: primary.wristTempDelta,
+			respiratoryRate: primary.respiratoryRate,
+			naps,
+		});
+	}
+	return resolved;
 }
 
 interface WorkoutRow {
@@ -152,7 +409,8 @@ export async function getFreshnessInfo(
 	const lastSyncAt = primary?.last_sync_at ?? null;
 	const ageMinutes =
 		lastSyncAt !== null ? Math.floor((nowMs - lastSyncAt) / 60_000) : null;
-	const today = localDateInTimezone(nowMs, opts?.timezone ?? "Asia/Shanghai");
+	const tz = opts?.timezone ?? "Asia/Shanghai";
+	const today = localDateInTimezone(nowMs, tz);
 	const allowedSet = opts?.allowedCategories
 		? new Set<string>(opts.allowedCategories)
 		: null;
@@ -160,6 +418,7 @@ export async function getFreshnessInfo(
 		hasDevice: devices.length > 0,
 		primaryDeviceName: primary?.name ?? null,
 		lastSyncAt,
+		lastSyncLocal: formatLocalIso(lastSyncAt, tz),
 		ageMinutes,
 		lastSyncText: formatRelativeAge(lastSyncAt, nowMs),
 		isStale: ageMinutes === null || ageMinutes > 60,
@@ -178,6 +437,7 @@ export async function getFreshnessInfo(
 				backfillDone: d.backfill_done === 1,
 				todayUploadedCount: d.today_date === today ? d.today_uploaded_count : 0,
 				lastSyncAt: d.last_sync_at,
+				lastSyncLocal: formatLocalIso(d.last_sync_at, tz),
 				lastSyncText: formatRelativeAge(d.last_sync_at, nowMs),
 			};
 		}),
@@ -201,44 +461,48 @@ export async function getHealthOverview(
 		allowedCategories,
 	});
 
-	// 1. Sleep & Recovery
+	// 1. Sleep & Recovery (统一以分钟返回，并区分夜间主睡眠与白天小睡)
 	let sleep: Record<string, unknown> | null = null;
 	if (allowed.has("sleep")) {
 		const { results: sleeps } = await db
 			.prepare(
 				`SELECT * FROM sleep_sessions
 				 WHERE user_id = ? AND deleted_at IS NULL AND date BETWEEN ? AND ?
-				 ORDER BY date DESC
-				 LIMIT 30`,
+				 ORDER BY date DESC, is_primary DESC
+				 LIMIT 60`,
 			)
 			.bind(user.id, start30d, today)
 			.all<SleepRow>();
-		const latest = sleeps[0] ?? null;
+		const resolvedSleeps = resolveDailySleep(sleeps, user.timezone);
+		const latest = resolvedSleeps[0] ?? null;
 		if (latest) {
 			const baselineAsleep = computeStats(
-				sleeps.map((s) => s.asleep_sec / 60),
+				resolvedSleeps.map((s) => s.asleepSec / 60),
 			).mean;
 			const deltaMin =
 				baselineAsleep !== null
-					? Math.round(latest.asleep_sec / 60 - baselineAsleep)
+					? Math.round(latest.asleepSec / 60 - baselineAsleep)
 					: null;
 			sleep = {
 				date: latest.date,
-				startAt: latest.start_at,
-				endAt: latest.end_at,
-				inBedSec: latest.in_bed_sec,
-				asleepSec: latest.asleep_sec,
-				deepSec: latest.deep_sec,
-				remSec: latest.rem_sec,
-				coreSec: latest.core_sec,
-				awakeSec: latest.awake_sec,
+				startAt: latest.startAt,
+				startLocal: formatLocalIso(latest.startAt, user.timezone),
+				endAt: latest.endAt,
+				endLocal: formatLocalIso(latest.endAt, user.timezone),
+				inBedMin: Math.round(latest.inBedSec / 60),
+				asleepMin: Math.round(latest.asleepSec / 60),
+				deepMin: Math.round(latest.deepSec / 60),
+				remMin: Math.round(latest.remSec / 60),
+				coreMin: Math.round(latest.coreSec / 60),
+				awakeMin: Math.round(latest.awakeSec / 60),
 				efficiency: round(latest.efficiency, 1),
-				avgHr: latest.avg_hr,
-				minHr: latest.min_hr,
-				avgHrv: latest.avg_hrv,
-				wristTempDelta: latest.wrist_temp_delta,
-				respiratoryRate: latest.respiratory_rate,
+				avgHr: latest.avgHr,
+				minHr: latest.minHr,
+				avgHrv: latest.avgHrv,
+				wristTempDelta: latest.wristTempDelta,
+				respiratoryRate: latest.respiratoryRate,
 				deltaVs30dMin: deltaMin,
+				...(latest.naps.length > 0 ? { naps: latest.naps } : {}),
 			};
 		}
 	}
@@ -287,6 +551,25 @@ export async function getHealthOverview(
 		const hrvSeries7d = hrvList
 			.filter((r) => r.date >= start7d)
 			.map((r) => ({ date: r.date, value: primaryValue(r) }));
+
+		const rhrList = allowed.has("heart")
+			? (byMetric.get("resting_heart_rate") ?? [])
+			: [];
+		const rhrVals30 = rhrList
+			.map(primaryValue)
+			.filter((v): v is number => v !== null);
+		const rhrBaseline = computeStats(rhrVals30);
+		const restingHrSeries7d = rhrList
+			.filter((r) => r.date >= start7d)
+			.map((r) => ({ date: r.date, value: primaryValue(r) }));
+
+		const hrList = allowed.has("heart")
+			? (byMetric.get("heart_rate") ?? [])
+			: [];
+		const heartRateSeries7d = hrList
+			.filter((r) => r.date >= start7d)
+			.map((r) => ({ date: r.date, value: primaryValue(r) }));
+
 		heart = {
 			latestHrv: allowed.has("heart") ? latestMetric("hrv_sdnn") : null,
 			latestRestingHr: allowed.has("heart")
@@ -305,6 +588,16 @@ export async function getHealthOverview(
 						}
 					: null,
 			hrvSeries7d,
+			restingHrBaseline30d:
+				rhrBaseline.p25 !== null && rhrBaseline.p75 !== null
+					? {
+							low: rhrBaseline.p25,
+							high: rhrBaseline.p75,
+							mean: rhrBaseline.mean,
+						}
+					: null,
+			restingHrSeries7d,
+			heartRateSeries7d,
 		};
 	}
 
@@ -393,7 +686,8 @@ export async function getHealthOverview(
 	let workouts: {
 		weekCount: number;
 		weekMinutes: number;
-		items: Array<Record<string, unknown>>;
+		recentWindowDays: number;
+		recentItems: Array<Record<string, unknown>>;
 	} | null = null;
 	if (allowed.has("workouts")) {
 		const { results: wRows } = await db
@@ -411,7 +705,10 @@ export async function getHealthOverview(
 			weekMinutes: Math.round(
 				weekRows.reduce((acc, w) => acc + w.duration_sec / 60, 0),
 			),
-			items: wRows.slice(0, 10).map(formatWorkout),
+			recentWindowDays: 30,
+			recentItems: wRows
+				.slice(0, 10)
+				.map((w) => formatWorkout(w, user.timezone)),
 		};
 	}
 
@@ -427,7 +724,7 @@ export async function getHealthOverview(
 	};
 }
 
-function formatWorkout(w: WorkoutRow) {
+function formatWorkout(w: WorkoutRow, timezone = "Asia/Shanghai") {
 	let hrZones: number[] = [0, 0, 0, 0, 0];
 	try {
 		const parsed = JSON.parse(w.hr_zones_json);
@@ -442,7 +739,9 @@ function formatWorkout(w: WorkoutRow) {
 		activityType: w.activity_type,
 		activityLabel: w.activity_label,
 		startAt: w.start_at,
+		startLocal: formatLocalIso(w.start_at, timezone),
 		endAt: w.end_at,
+		endLocal: formatLocalIso(w.end_at, timezone),
 		localDate: w.local_date,
 		durationSec: Math.round(w.duration_sec),
 		durationMin: Math.round(w.duration_sec / 60),
@@ -534,6 +833,7 @@ export async function queryMetricSeries(
 				}>();
 			const points = results.map((r) => ({
 				hourStart: r.hour_start,
+				hourLocal: formatLocalIso(r.hour_start, user.timezone),
 				localDate: r.local_date,
 				value:
 					meta?.mode === "sum"
@@ -637,25 +937,26 @@ export async function analyzeSleep(
 		.prepare(
 			`SELECT * FROM sleep_sessions
 			 WHERE user_id = ? AND deleted_at IS NULL AND date BETWEEN ? AND ?
-			 ORDER BY date DESC`,
+			 ORDER BY date DESC, is_primary DESC`,
 		)
 		.bind(user.id, start, end)
 		.all<SleepRow>();
 
-	const asleepHours = results.map((s) => round(s.asleep_sec / 3600, 2));
-	const efficiencies = results.map((s) => s.efficiency);
-	const totalAsleep = results.reduce((acc, s) => acc + s.asleep_sec, 0);
+	const resolved = resolveDailySleep(results, user.timezone);
+	const asleepHours = resolved.map((s) => round(s.asleepSec / 3600, 2));
+	const efficiencies = resolved.map((s) => s.efficiency);
+	const totalAsleep = resolved.reduce((acc, s) => acc + s.asleepSec, 0);
 	const deepRatio =
 		totalAsleep > 0
 			? round(
-					(results.reduce((acc, s) => acc + s.deep_sec, 0) / totalAsleep) * 100,
+					(resolved.reduce((acc, s) => acc + s.deepSec, 0) / totalAsleep) * 100,
 					1,
 				)
 			: null;
 	const remRatio =
 		totalAsleep > 0
 			? round(
-					(results.reduce((acc, s) => acc + s.rem_sec, 0) / totalAsleep) * 100,
+					(resolved.reduce((acc, s) => acc + s.remSec, 0) / totalAsleep) * 100,
 					1,
 				)
 			: null;
@@ -663,34 +964,37 @@ export async function analyzeSleep(
 	return {
 		startDate: start,
 		endDate: end,
-		nightsCount: results.length,
+		nightsCount: resolved.length,
 		summary: {
 			avgAsleepHours: computeStats(asleepHours).mean,
 			avgEfficiencyPct: computeStats(efficiencies).mean,
 			deepRatioPct: deepRatio,
 			remRatioPct: remRatio,
 			avgOvernightHr: computeStats(
-				results.map((s) => s.avg_hr).filter((v): v is number => v !== null),
+				resolved.map((s) => s.avgHr).filter((v): v is number => v !== null),
 			).mean,
 			avgOvernightHrv: computeStats(
-				results.map((s) => s.avg_hrv).filter((v): v is number => v !== null),
+				resolved.map((s) => s.avgHrv).filter((v): v is number => v !== null),
 			).mean,
 		},
-		nights: results.map((s) => ({
+		nights: resolved.map((s) => ({
 			date: s.date,
-			startAt: s.start_at,
-			endAt: s.end_at,
-			inBedMin: Math.round(s.in_bed_sec / 60),
-			asleepMin: Math.round(s.asleep_sec / 60),
-			deepMin: Math.round(s.deep_sec / 60),
-			remMin: Math.round(s.rem_sec / 60),
-			coreMin: Math.round(s.core_sec / 60),
-			awakeMin: Math.round(s.awake_sec / 60),
+			startAt: s.startAt,
+			startLocal: formatLocalIso(s.startAt, user.timezone),
+			endAt: s.endAt,
+			endLocal: formatLocalIso(s.endAt, user.timezone),
+			inBedMin: Math.round(s.inBedSec / 60),
+			asleepMin: Math.round(s.asleepSec / 60),
+			deepMin: Math.round(s.deepSec / 60),
+			remMin: Math.round(s.remSec / 60),
+			coreMin: Math.round(s.coreSec / 60),
+			awakeMin: Math.round(s.awakeSec / 60),
 			efficiency: round(s.efficiency, 1),
-			avgHr: s.avg_hr,
-			minHr: s.min_hr,
-			avgHrv: s.avg_hrv,
-			wristTempDelta: s.wrist_temp_delta,
+			avgHr: s.avgHr,
+			minHr: s.minHr,
+			avgHrv: s.avgHrv,
+			wristTempDelta: s.wristTempDelta,
+			...(s.naps.length > 0 ? { naps: s.naps } : {}),
 		})),
 	};
 }
@@ -769,7 +1073,7 @@ export async function analyzeWorkouts(
 					mean_hr: number | null;
 				}>();
 
-	const formatted = results.map(formatWorkout);
+	const formatted = results.map((w) => formatWorkout(w, user.timezone));
 
 	return {
 		startDate: start,
@@ -974,7 +1278,9 @@ export async function queryHealthRecords(
 			category: r.category,
 			type: r.type,
 			startAt: r.start_at,
+			startLocal: formatLocalIso(r.start_at, user.timezone),
 			endAt: r.end_at,
+			endLocal: formatLocalIso(r.end_at, user.timezone),
 			localDate: r.local_date,
 			value: r.value_num,
 			secondaryValue: r.value_num2,

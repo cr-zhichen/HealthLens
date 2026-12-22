@@ -204,6 +204,29 @@ describe("OAuth 2.1, Remote MCP isolation, analytics math, and AI active sync", 
 		assert.equal(compareData.comparisons[0].previousMean, 55);
 		assert.equal(compareData.comparisons[0].deltaAbs, 10);
 
+		// 5b. MCP get_health_overview strips null fields and attaches readable local timestamps
+		const mcpOvRes = await h.fetchWorker("/mcp", {
+			method: "POST",
+			headers: mcpHeaders,
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 11,
+				method: "tools/call",
+				params: { name: "get_health_overview", arguments: {} },
+			}),
+		});
+		assert.equal(mcpOvRes.status, 200);
+		const mcpOvRpc = await parseMcpSseOrJson(mcpOvRes);
+		const mcpOvText = mcpOvRpc.result.content[0]?.text ?? "{}";
+		const mcpOvData = JSON.parse(mcpOvText) as {
+			freshness: { lastSyncLocal?: string };
+			heart?: Record<string, unknown>;
+			sleep?: unknown;
+		};
+		assert.match(mcpOvData.freshness.lastSyncLocal ?? "", /\+08:00$/);
+		assert.equal("sleep" in mcpOvData, false);
+		assert.equal("latestRestingHr" in (mcpOvData.heart ?? {}), false);
+
 		// 6. Querying unauthorized sensitive category (cycle) is explicitly blocked
 		const deniedRes = await h.fetchWorker("/mcp", {
 			method: "POST",

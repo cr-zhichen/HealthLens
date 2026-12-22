@@ -238,6 +238,52 @@ export const MIGRATIONS: readonly Migration[] = [
 			)`,
 		],
 	},
+	{
+		version: 2,
+		statements: [
+			`CREATE TABLE IF NOT EXISTS sleep_sessions_v2 (
+				id TEXT NOT NULL,
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				date TEXT NOT NULL,
+				is_primary INTEGER NOT NULL DEFAULT 1,
+				start_at INTEGER NOT NULL,
+				end_at INTEGER NOT NULL,
+				in_bed_sec INTEGER NOT NULL,
+				asleep_sec INTEGER NOT NULL,
+				deep_sec INTEGER NOT NULL DEFAULT 0,
+				rem_sec INTEGER NOT NULL DEFAULT 0,
+				core_sec INTEGER NOT NULL DEFAULT 0,
+				awake_sec INTEGER NOT NULL DEFAULT 0,
+				efficiency REAL NOT NULL,
+				avg_hr REAL,
+				min_hr REAL,
+				avg_hrv REAL,
+				wrist_temp_delta REAL,
+				respiratory_rate REAL,
+				breathing_disturbances REAL,
+				stages_json TEXT NOT NULL DEFAULT '[]',
+				source_device_id TEXT,
+				deleted_at INTEGER,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (user_id, id)
+			)`,
+			`INSERT OR IGNORE INTO sleep_sessions_v2 (
+				id, user_id, date, is_primary, start_at, end_at, in_bed_sec, asleep_sec,
+				deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv,
+				wrist_temp_delta, respiratory_rate, breathing_disturbances, stages_json,
+				source_device_id, deleted_at, updated_at
+			)
+			SELECT
+				id, user_id, date, 1, start_at, end_at, in_bed_sec, asleep_sec,
+				deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv,
+				wrist_temp_delta, respiratory_rate, breathing_disturbances, stages_json,
+				source_device_id, deleted_at, updated_at
+			FROM sleep_sessions`,
+			`DROP TABLE sleep_sessions`,
+			`ALTER TABLE sleep_sessions_v2 RENAME TO sleep_sessions`,
+			`CREATE INDEX IF NOT EXISTS idx_sleep_sessions_user_date ON sleep_sessions (user_id, date DESC, is_primary DESC)`,
+		],
+	},
 ];
 
 const initialized = new WeakMap<D1Database, Promise<void>>();
@@ -264,15 +310,15 @@ export function ensureSchema(db: D1Database): Promise<void> {
 
 		for (const migration of MIGRATIONS) {
 			if (migration.version <= currentVersion) continue;
-			const stmts = migration.statements.map((sql) => db.prepare(sql));
-			stmts.push(
-				db
-					.prepare(
-						"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-					)
-					.bind(migration.version, Date.now()),
-			);
-			await db.batch(stmts);
+			for (const sql of migration.statements) {
+				await db.prepare(sql).run();
+			}
+			await db
+				.prepare(
+					"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+				)
+				.bind(migration.version, Date.now())
+				.run();
 		}
 	})().catch((err) => {
 		initialized.delete(db);

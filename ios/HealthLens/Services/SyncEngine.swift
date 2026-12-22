@@ -134,6 +134,10 @@ final class SyncEngine: ObservableObject {
         guard onboardingCompleted, let credentials else { return }
         await flushRetryQueue(credentials: credentials)
         await checkPendingRemoteRequests()
+        // 一次性将近 90 天睡眠记录按「夜间主睡眠 / 白天小睡」重新拆分上传，修正旧版混入白天心率的记录
+        if !stateStore.sleepSplitV2Migrated && enabledCategories.contains(.sleep) && !isSyncing {
+            await refreshRecentSleepSplit(credentials: credentials)
+        }
         // 超过 15 分钟未同步，或尚有未完成的历史数据时自动执行前台同步与续传
         let staleSec = lastSyncDate.map { Date().timeIntervalSince($0) } ?? .infinity
         if (staleSec >= 15 * 60 || !backfillDone) && !isSyncing {
@@ -154,7 +158,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -194,6 +198,7 @@ final class SyncEngine: ObservableObject {
         onboardingCompleted = true
         selectedTab = .sync
         await pushDeviceMetadata()
+        stateStore.sleepSplitV2Migrated = true
         await syncNow(sourceLabel: "首次全量同步", daysWindow: 30)
         scheduleBackgroundTasks()
     }
@@ -253,7 +258,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
@@ -450,6 +455,36 @@ final class SyncEngine: ObservableObject {
         guard let pending = try? await api.fetchPendingSyncRequests(credentials: credentials) else { return }
         for req in pending {
             _ = await handleRemoteSyncRequest(syncRequestId: req.id, initiator: req.initiator)
+        }
+    }
+
+    private func refreshRecentSleepSplit(credentials: PairedCredentials) async {
+        guard !isSyncing else { return }
+        isSyncing = true
+        startBackgroundProtection(name: "HealthLensSleepSplit")
+        defer {
+            endBackgroundProtection()
+            isSyncing = false
+        }
+        let end = Date()
+        let start = Calendar.current.date(byAdding: .day, value: -90, to: end) ?? end.addingTimeInterval(-90 * 86_400)
+        do {
+            let collected = try await healthKit.collectBatch(
+                categories: [.sleep],
+                startDate: start,
+                endDate: end,
+                stateStore: stateStore,
+                useAnchors: false,
+                syncRequestId: nil,
+                includeRecentHourly: false
+            )
+            if collected.batch.totalItemCount > 0 {
+                let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
+                recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
+            }
+            stateStore.sleepSplitV2Migrated = true
+        } catch {
+            // 下次打开 App 时自动重试
         }
     }
 

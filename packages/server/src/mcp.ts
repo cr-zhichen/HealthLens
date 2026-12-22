@@ -14,6 +14,7 @@ import {
 	queryHealthRecords,
 	queryMetricSeries,
 } from "./analytics.ts";
+import { formatLocalIso } from "./http.ts";
 import { requestActiveSync } from "./sync.ts";
 import {
 	CATEGORY_IDS,
@@ -30,9 +31,27 @@ const MCP_INSTRUCTIONS = `健康透镜（HealthLens）是用户的自托管个�
 3. 查询指标时间序列用 query_metric_series；深度分析睡眠用 analyze_sleep；分析运动训练用 analyze_workouts；对比周期变化与 90 天个人基线用 compare_trends_and_baseline；查看血压/血糖/体成分/症状/正念等离散记录用 query_health_records。
 4. 严格尊重用户的指标授权边界：未授权的分类不要反复请求。`;
 
+/** 递归移除对象中值为 null / undefined 的空字段，减少大模型读取无数据字段的 Token 消耗。 */
+function pruneNulls(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map(pruneNulls);
+	}
+	if (value && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value)) {
+			if (v === null || v === undefined) continue;
+			out[k] = pruneNulls(v);
+		}
+		return out;
+	}
+	return value;
+}
+
 function jsonTextResult(data: unknown): CallToolResult {
 	return {
-		content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+		content: [
+			{ type: "text", text: JSON.stringify(pruneNulls(data), null, 2) },
+		],
 	};
 }
 
@@ -374,7 +393,9 @@ function buildMcpServer(
 							uploadedCount: row.uploaded_count,
 							note: row.note,
 							createdAt: row.created_at,
+							createdLocal: formatLocalIso(row.created_at, user.timezone),
 							completedAt: row.completed_at,
+							completedLocal: formatLocalIso(row.completed_at, user.timezone),
 						}
 					: { id: sync_request_id, status: "not_found" };
 			}

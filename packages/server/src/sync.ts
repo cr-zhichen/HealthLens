@@ -61,6 +61,7 @@ const HourlyMetricInput = z.object({
 const SleepSessionInput = z.object({
 	id: z.string().min(1).max(128).optional(),
 	date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+	isPrimary: z.boolean().optional(),
 	startAt: z.number().int(),
 	endAt: z.number().int(),
 	inBedSec: z.number().int().min(0),
@@ -359,17 +360,30 @@ export async function handleSyncUpload(
 		);
 	}
 
-	// Upsert sleep_sessions + 同步写入 sleep_duration 到 metric_daily 供统一趋势查询
+	// Upsert sleep_sessions（先按日期清理旧记录以支持同日主睡眠+小睡拆分覆盖），仅主睡眠写入 sleep_duration
+	const sleepDatesToReplace = new Set(payload.sleepSessions.map((s) => s.date));
+	for (const date of sleepDatesToReplace) {
+		stmts.push(
+			env.DB.prepare(
+				"DELETE FROM sleep_sessions WHERE user_id = ? AND date = ?",
+			).bind(user.id, date),
+		);
+	}
 	for (const s of payload.sleepSessions) {
-		const sessionId = `${user.id}:sleep:${s.date}`;
+		const isPrimary = s.isPrimary !== false;
+		const sessionId = s.id
+			? `${user.id}:${s.id}`
+			: `${user.id}:sleep:${s.date}:${s.startAt}`;
 		stmts.push(
 			env.DB.prepare(
 				`INSERT INTO sleep_sessions (
-					id, user_id, date, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec,
+					id, user_id, date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec,
 					efficiency, avg_hr, min_hr, avg_hrv, wrist_temp_delta, respiratory_rate, breathing_disturbances,
 					stages_json, source_device_id, deleted_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-				ON CONFLICT(user_id, date) DO UPDATE SET
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+				ON CONFLICT(user_id, id) DO UPDATE SET
+					date = excluded.date,
+					is_primary = excluded.is_primary,
 					start_at = excluded.start_at,
 					end_at = excluded.end_at,
 					in_bed_sec = excluded.in_bed_sec,
@@ -393,6 +407,7 @@ export async function handleSyncUpload(
 				sessionId,
 				user.id,
 				s.date,
+				isPrimary ? 1 : 0,
 				s.startAt,
 				s.endAt,
 				s.inBedSec,
@@ -414,30 +429,32 @@ export async function handleSyncUpload(
 			),
 		);
 
-		const sleepHours = Math.round((s.asleepSec / 3600) * 100) / 100;
-		stmts.push(
-			env.DB.prepare(
-				`INSERT INTO metric_daily (
-					user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, updated_at
-				) VALUES (?, ?, 'sleep_duration', 'sleep', '小时', ?, ?, ?, ?, ?, 1, ?)
-				ON CONFLICT(user_id, date, metric) DO UPDATE SET
-					sum_value = excluded.sum_value,
-					avg_value = excluded.avg_value,
-					min_value = excluded.min_value,
-					max_value = excluded.max_value,
-					latest_value = excluded.latest_value,
-					updated_at = excluded.updated_at`,
-			).bind(
-				user.id,
-				s.date,
-				sleepHours,
-				sleepHours,
-				sleepHours,
-				sleepHours,
-				sleepHours,
-				now,
-			),
-		);
+		if (isPrimary) {
+			const sleepHours = Math.round((s.asleepSec / 3600) * 100) / 100;
+			stmts.push(
+				env.DB.prepare(
+					`INSERT INTO metric_daily (
+						user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, updated_at
+					) VALUES (?, ?, 'sleep_duration', 'sleep', '小时', ?, ?, ?, ?, ?, 1, ?)
+					ON CONFLICT(user_id, date, metric) DO UPDATE SET
+						sum_value = excluded.sum_value,
+						avg_value = excluded.avg_value,
+						min_value = excluded.min_value,
+						max_value = excluded.max_value,
+						latest_value = excluded.latest_value,
+						updated_at = excluded.updated_at`,
+				).bind(
+					user.id,
+					s.date,
+					sleepHours,
+					sleepHours,
+					sleepHours,
+					sleepHours,
+					sleepHours,
+					now,
+				),
+			);
+		}
 	}
 
 	// Upsert workouts

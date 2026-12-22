@@ -27,8 +27,6 @@ export function mountAdminApp(
 			onConfirm: () => Promise<void>,
 		) => void;
 		copyText: (text: string, msg: string) => void;
-		themeButtonHtml: () => string;
-		bindThemeToggle: () => void;
 	},
 ) {
 	let adminKey = sessionStorage.getItem(ADMIN_KEY_STORAGE) ?? "";
@@ -77,12 +75,11 @@ export function mountAdminApp(
 			root.innerHTML = `
 				<div class="auth-wrap">
 					<div class="card" style="padding:26px">
-						<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
+						<div style="display:flex;align-items:center;margin-bottom:18px">
 							<div class="brand">
 								<span class="brand-logo"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
 								<span>健康透镜 管理后台</span>
 							</div>
-							${helpers.themeButtonHtml()}
 						</div>
 						<h1 style="margin:0 0 4px;font-size:20px">验证管理员密钥</h1>
 						<p style="margin:0 0 18px;font-size:13px;color:var(--muted)">管理后台仅用于创建和管理账号，无法查看任何用户的健康数据。</p>
@@ -97,7 +94,6 @@ export function mountAdminApp(
 					</div>
 				</div>
 			`;
-			helpers.bindThemeToggle();
 			const form = document.getElementById("admin-login-form");
 			form?.addEventListener("submit", async (e) => {
 				e.preventDefault();
@@ -125,7 +121,6 @@ export function mountAdminApp(
 						<span class="badge">默认关闭公开注册</span>
 					</div>
 					<div style="display:flex;align-items:center;gap:12px">
-						${helpers.themeButtonHtml()}
 						<a class="link-btn" href="/" style="text-decoration:none">返回用户台</a>
 						<button class="link-btn" id="admin-logout">退出管理</button>
 					</div>
@@ -168,7 +163,6 @@ export function mountAdminApp(
 			</div>
 		`;
 
-		helpers.bindThemeToggle();
 		document.getElementById("admin-logout")?.addEventListener("click", () => {
 			adminKey = "";
 			sessionStorage.removeItem(ADMIN_KEY_STORAGE);

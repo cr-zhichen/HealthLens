@@ -1,22 +1,27 @@
 import { mountAdminApp } from "./admin.ts";
 import { apiFetch, type CategoryMeta, type UserInfo } from "./api.ts";
 import {
-	buildLineChart,
+	disposeChartsIn,
 	escapeHtml,
 	formatBytes,
 	formatClock,
 	formatDateTimeShort,
-	formatDurationSec,
+	formatDurationMin,
 	formatPace,
-	formatShortHm,
+	formatShortHmMin,
+	mountHrZonesChart,
+	mountSleepStagesChart,
+	mountStepsBarChart,
+	mountTrendLineChart,
 } from "./charts.ts";
 
 type WebTab = "overview" | "trends" | "devices" | "agents" | "data";
 
 const TREND_METRICS = [
+	{ key: "resting_heart_rate", name: "静息心率", color: "var(--heart)" },
+	{ key: "heart_rate", name: "平均心率", color: "var(--heart)" },
 	{ key: "hrv_sdnn", name: "心率变异性 HRV", color: "var(--recovery)" },
 	{ key: "sleep_duration", name: "睡眠时长", color: "var(--sleep-deep)" },
-	{ key: "resting_heart_rate", name: "静息心率", color: "var(--heart)" },
 	{ key: "steps", name: "每日步数", color: "var(--text)" },
 	{ key: "body_mass", name: "体重", color: "var(--sleep-rem)" },
 ] as const;
@@ -45,31 +50,6 @@ const appRoot = document.getElementById("app") as HTMLElement;
 const modalRoot = document.getElementById("modal-root") as HTMLElement;
 const toastRoot = document.getElementById("toast-root") as HTMLElement;
 
-let theme: "light" | "dark" =
-	(localStorage.getItem("hl_theme") as "light" | "dark" | null) ??
-	(window.matchMedia("(prefers-color-scheme: dark)").matches
-		? "dark"
-		: "light");
-
-function applyTheme() {
-	document.documentElement.setAttribute("data-theme", theme);
-}
-function toggleTheme() {
-	theme = theme === "dark" ? "light" : "dark";
-	localStorage.setItem("hl_theme", theme);
-	applyTheme();
-	const btn = document.getElementById("theme-toggle-btn");
-	if (btn) btn.textContent = theme === "dark" ? "切换浅色" : "切换深色";
-}
-function themeButtonHtml() {
-	return `<button class="btn small" id="theme-toggle-btn" type="button">${theme === "dark" ? "切换浅色" : "切换深色"}</button>`;
-}
-function bindThemeToggle() {
-	document
-		.getElementById("theme-toggle-btn")
-		?.addEventListener("click", toggleTheme);
-}
-
 function toast(msg: string) {
 	const el = document.createElement("div");
 	el.className = "toast";
@@ -84,6 +64,7 @@ function toast(msg: string) {
 
 let pairPollTimer: number | undefined;
 function closeModal() {
+	disposeChartsIn(modalRoot);
 	modalRoot.hidden = true;
 	modalRoot.innerHTML = "";
 	if (pairPollTimer) {
@@ -140,10 +121,13 @@ const brandSvg = `<svg width="16" height="16" viewBox="0 0 100 100" fill="none" 
 let categories: CategoryMeta[] = [];
 let currentUser: UserInfo | null = null;
 let currentTab: WebTab = "overview";
-let trendMetric = "hrv_sdnn";
+let trendMetric = "resting_heart_rate";
 let trendRange = "30d";
 let mcpPlatform = "claude";
 let syncBannerNote = "";
+let shellMounted = false;
+let navSeq = 0;
+let prefetchedTabs = false;
 
 interface BaselineRange {
 	low: number;
@@ -168,12 +152,20 @@ interface WorkoutItem {
 	hrZones?: number[];
 }
 
+interface SleepNapItem {
+	startAt: number;
+	endAt: number;
+	inBedMin: number;
+	asleepMin: number;
+}
+
 interface SleepOverview {
-	asleepSec: number;
-	deepSec: number;
-	remSec: number;
-	coreSec: number;
-	awakeSec: number;
+	inBedMin: number;
+	asleepMin: number;
+	deepMin: number;
+	remMin: number;
+	coreMin: number;
+	awakeMin: number;
 	efficiency: number;
 	startAt: number;
 	endAt: number;
@@ -182,6 +174,7 @@ interface SleepOverview {
 	minHr?: number | null;
 	avgHrv?: number | null;
 	wristTempDelta?: number | null;
+	naps?: SleepNapItem[];
 }
 
 interface OverviewPayload {
@@ -195,8 +188,12 @@ interface OverviewPayload {
 		hrvBaseline30d?: BaselineRange | null;
 		latestHrv?: MetricReading | null;
 		latestRestingHr?: MetricReading | null;
+		latestHeartRate?: MetricReading | null;
 		latestSpo2?: MetricReading | null;
 		hrvSeries7d?: Array<{ date: string; value: number | null }>;
+		restingHrBaseline30d?: BaselineRange | null;
+		restingHrSeries7d?: Array<{ date: string; value: number | null }>;
+		heartRateSeries7d?: Array<{ date: string; value: number | null }>;
 	};
 	activity?: {
 		steps?: number;
@@ -221,17 +218,21 @@ interface OverviewPayload {
 	workouts?: {
 		weekCount: number;
 		weekMinutes: number;
-		items: WorkoutItem[];
+		recentWindowDays?: number;
+		recentItems: WorkoutItem[];
 	};
 }
 
 interface SleepNightItem {
 	date: string;
+	startAt?: number;
+	endAt?: number;
 	deepMin: number;
 	remMin: number;
 	coreMin: number;
 	awakeMin: number;
 	asleepMin: number;
+	naps?: SleepNapItem[];
 }
 
 interface TrendsPayload {
@@ -294,12 +295,17 @@ interface DataStatsPayload {
 	compressedBytes: number;
 }
 
-// 缓存当前 Tab 的服务端数据
+// 缓存各 Tab 的服务端数据（stale-while-revalidate，实现 0ms 瞬时切换）
 let overviewData: OverviewPayload | null = null;
 let trendsData: TrendsPayload | null = null;
+const trendsCache = new Map<string, TrendsPayload>();
 let devicesData: DevicesPayload | null = null;
 let agentsData: AgentsPayload | null = null;
 let dataStats: DataStatsPayload | null = null;
+
+function trendsCacheKey(metric: string, range: string): string {
+	return `${metric}::${range}`;
+}
 
 function safeNextFromQuery(): string | null {
 	const next = new URLSearchParams(window.location.search).get("next");
@@ -315,7 +321,6 @@ function safeNextFromQuery(): string | null {
 }
 
 async function boot() {
-	applyTheme();
 	if (window.location.pathname.startsWith("/admin")) {
 		mountAdminApp(appRoot, {
 			toast,
@@ -323,8 +328,6 @@ async function boot() {
 			closeModal,
 			openConfirmModal,
 			copyText,
-			themeButtonHtml,
-			bindThemeToggle,
 		});
 		return;
 	}
@@ -346,17 +349,19 @@ async function boot() {
 	}
 
 	await loadAndRenderTab();
+	void prefetchOtherTabs();
 }
 
 function renderLoginPage(errorMsg = "") {
+	disposeChartsIn(appRoot);
+	shellMounted = false;
 	const forcePasswordMode = Boolean(currentUser?.mustChangePassword);
 	appRoot.innerHTML = forcePasswordMode
 		? `
 		<div class="auth-wrap">
 			<div class="card" style="padding:26px">
-				<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
+				<div style="display:flex;align-items:center;margin-bottom:18px">
 					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
-					${themeButtonHtml()}
 				</div>
 				<h1 style="margin:0 0 4px;font-size:20px">设置新密码</h1>
 				<p style="margin:0 0 18px;font-size:13px;color:var(--muted)">首次登录请先修改管理员分配的初始密码。</p>
@@ -382,9 +387,8 @@ function renderLoginPage(errorMsg = "") {
 		: `
 		<div class="auth-wrap">
 			<div class="card" style="padding:26px">
-				<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
+				<div style="display:flex;align-items:center;margin-bottom:18px">
 					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
-					${themeButtonHtml()}
 				</div>
 				<h1 style="margin:0 0 4px;font-size:20px">登录</h1>
 				<p style="margin:0 0 20px;font-size:13px;color:var(--muted)">登录你的健康透镜个人健康数据中心。</p>
@@ -406,8 +410,6 @@ function renderLoginPage(errorMsg = "") {
 			</div>
 		</div>
 	`;
-
-	bindThemeToggle();
 
 	document
 		.getElementById("login-form")
@@ -435,6 +437,7 @@ function renderLoginPage(errorMsg = "") {
 				}
 				window.history.replaceState({}, "", "/");
 				await loadAndRenderTab();
+				void prefetchOtherTabs();
 			} catch (err) {
 				renderLoginPage(err instanceof Error ? err.message : "登录失败");
 			}
@@ -467,85 +470,194 @@ function renderLoginPage(errorMsg = "") {
 			}
 			window.history.replaceState({}, "", "/");
 			await loadAndRenderTab();
+			void prefetchOtherTabs();
 		} catch (err) {
 			renderLoginPage(err instanceof Error ? err.message : "修改密码失败");
 		}
 	});
 }
 
-async function loadAndRenderTab() {
-	try {
-		if (currentTab === "overview") {
-			overviewData = await apiFetch("/api/dashboard/overview");
-		} else if (currentTab === "trends") {
-			trendsData = await apiFetch(
-				`/api/dashboard/trends?metric=${encodeURIComponent(trendMetric)}&range=${encodeURIComponent(trendRange)}`,
-			);
-		} else if (currentTab === "devices") {
-			devicesData = await apiFetch("/api/devices");
-		} else if (currentTab === "agents") {
-			agentsData = await apiFetch("/api/agents");
-		} else if (currentTab === "data") {
-			dataStats = await apiFetch("/api/data/stats");
+function hasCacheForTab(tab: WebTab): boolean {
+	if (tab === "overview") return overviewData !== null;
+	if (tab === "trends") {
+		const cached = trendsCache.get(trendsCacheKey(trendMetric, trendRange));
+		if (cached) {
+			trendsData = cached;
+			return true;
 		}
-	} catch (err) {
-		toast(err instanceof Error ? err.message : "加载数据失败");
+		return false;
 	}
-	renderShell();
+	if (tab === "devices") return devicesData !== null;
+	if (tab === "agents") return agentsData !== null;
+	return dataStats !== null;
 }
 
-function renderShell() {
-	const tabs: Array<[WebTab, string]> = [
-		["overview", "概览"],
-		["trends", "趋势与记录"],
-		["devices", "设备与同步"],
-		["agents", "AI 应用"],
-		["data", "数据管理"],
-	];
-	appRoot.innerHTML = `
-		<div class="web-shell">
-			<header class="web-header">
-				<div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
-					<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
-					<nav class="web-nav" aria-label="用户控制台导航">
-						${tabs
-							.map(
-								([id, label]) =>
-									`<button data-tab="${id}" class="${currentTab === id ? "active" : ""}">${label}</button>`,
-							)
-							.join("")}
-					</nav>
-				</div>
-				<div style="display:flex;align-items:center;gap:12px;font-size:13px;color:var(--muted)">
-					${themeButtonHtml()}
-					<span>${escapeHtml(currentUser?.username ?? "")}</span>
-					<button class="link-btn" id="btn-logout">退出登录</button>
-				</div>
-			</header>
-			<main id="tab-body"></main>
-		</div>
-	`;
+function getTabCacheSnapshot(tab: WebTab): string {
+	if (tab === "overview") return JSON.stringify(overviewData);
+	if (tab === "trends") return JSON.stringify(trendsData);
+	if (tab === "devices") return JSON.stringify(devicesData);
+	if (tab === "agents") return JSON.stringify(agentsData);
+	return JSON.stringify(dataStats);
+}
 
-	bindThemeToggle();
-	for (const btn of appRoot.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
-		btn.addEventListener("click", async () => {
-			currentTab = btn.dataset.tab as WebTab;
-			syncBannerNote = "";
-			await loadAndRenderTab();
-		});
+async function fetchTabData(
+	tab: WebTab,
+	metric = trendMetric,
+	range = trendRange,
+): Promise<void> {
+	if (tab === "overview") {
+		const data = await apiFetch<OverviewPayload>("/api/dashboard/overview");
+		overviewData = data;
+		// 根据真实数据自动选择默认趋势指标，避免用户无 HRV 时进入趋势页一片空白
+		if (!prefetchedTabs) {
+			if (data.heart?.latestHrv) trendMetric = "hrv_sdnn";
+			else if (data.heart?.latestRestingHr) trendMetric = "resting_heart_rate";
+			else if (data.heart?.latestHeartRate) trendMetric = "heart_rate";
+			else trendMetric = "steps";
+		}
+	} else if (tab === "trends") {
+		const data = await apiFetch<TrendsPayload>(
+			`/api/dashboard/trends?metric=${encodeURIComponent(metric)}&range=${encodeURIComponent(range)}`,
+		);
+		trendsCache.set(trendsCacheKey(metric, range), data);
+		if (metric === trendMetric && range === trendRange) {
+			trendsData = data;
+		}
+	} else if (tab === "devices") {
+		devicesData = await apiFetch<DevicesPayload>("/api/devices");
+	} else if (tab === "agents") {
+		agentsData = await apiFetch<AgentsPayload>("/api/agents");
+	} else if (tab === "data") {
+		dataStats = await apiFetch<DataStatsPayload>("/api/data/stats");
 	}
-	document.getElementById("btn-logout")?.addEventListener("click", async () => {
-		await apiFetch("/api/auth/logout", { method: "POST" });
-		currentUser = null;
-		renderLoginPage();
-	});
+}
 
-	const body = document.getElementById("tab-body") as HTMLElement;
+async function prefetchOtherTabs(): Promise<void> {
+	if (prefetchedTabs || !currentUser) return;
+	prefetchedTabs = true;
+	const metric = trendMetric;
+	const range = trendRange;
+	await Promise.allSettled([
+		fetchTabData("trends", metric, range),
+		fetchTabData("devices"),
+		fetchTabData("agents"),
+		fetchTabData("data"),
+	]);
+}
+
+function ensureShell(): HTMLElement {
+	if (!shellMounted) {
+		const tabs: Array<[WebTab, string]> = [
+			["overview", "概览"],
+			["trends", "趋势与记录"],
+			["devices", "设备与同步"],
+			["agents", "AI 应用"],
+			["data", "数据管理"],
+		];
+		appRoot.innerHTML = `
+			<div class="web-shell">
+				<header class="web-header">
+					<div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
+						<div class="brand"><span class="brand-logo">${brandSvg}</span><span>健康透镜</span></div>
+						<nav class="web-nav" aria-label="用户控制台导航">
+							${tabs
+								.map(
+									([id, label]) =>
+										`<button type="button" data-tab="${id}" class="${currentTab === id ? "active" : ""}">${label}</button>`,
+								)
+								.join("")}
+						</nav>
+					</div>
+					<div style="display:flex;align-items:center;gap:12px;font-size:13px;color:var(--muted)">
+						<span>${escapeHtml(currentUser?.username ?? "")}</span>
+						<button class="link-btn" id="btn-logout" type="button">退出登录</button>
+					</div>
+				</header>
+				<main id="tab-body"></main>
+			</div>
+		`;
+		for (const btn of appRoot.querySelectorAll<HTMLButtonElement>(
+			"[data-tab]",
+		)) {
+			btn.addEventListener("click", () => {
+				const next = btn.dataset.tab as WebTab;
+				if (next === currentTab) return;
+				currentTab = next;
+				syncBannerNote = "";
+				void loadAndRenderTab();
+			});
+		}
+		document
+			.getElementById("btn-logout")
+			?.addEventListener("click", async () => {
+				await apiFetch("/api/auth/logout", { method: "POST" });
+				currentUser = null;
+				overviewData = null;
+				trendsData = null;
+				trendsCache.clear();
+				devicesData = null;
+				agentsData = null;
+				dataStats = null;
+				prefetchedTabs = false;
+				renderLoginPage();
+			});
+		shellMounted = true;
+	}
+
+	for (const btn of appRoot.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
+		btn.classList.toggle("active", btn.dataset.tab === currentTab);
+	}
+	return document.getElementById("tab-body") as HTMLElement;
+}
+
+function renderActiveTabBody(body: HTMLElement): void {
+	disposeChartsIn(body);
 	if (currentTab === "overview") renderOverviewTab(body);
 	else if (currentTab === "trends") renderTrendsTab(body);
 	else if (currentTab === "devices") renderDevicesTab(body);
 	else if (currentTab === "agents") renderAgentsTab(body);
 	else renderDataTab(body);
+}
+
+async function loadAndRenderTab(): Promise<void> {
+	const targetTab = currentTab;
+	const targetMetric = trendMetric;
+	const targetRange = trendRange;
+	const seq = ++navSeq;
+	const body = ensureShell();
+
+	// 命中缓存时 0ms 瞬时渲染，后台静默刷新；未命中时也立即切换高亮与占位，不再阻塞点击反馈
+	const hadCache = hasCacheForTab(targetTab);
+	const beforeSnapshot = hadCache ? getTabCacheSnapshot(targetTab) : "";
+	if (hadCache) {
+		renderActiveTabBody(body);
+	} else {
+		disposeChartsIn(body);
+		body.innerHTML =
+			'<div class="empty-box" style="margin-top:24px">正在加载…</div>';
+	}
+
+	try {
+		await fetchTabData(targetTab, targetMetric, targetRange);
+	} catch (err) {
+		if (seq === navSeq) {
+			toast(err instanceof Error ? err.message : "加载数据失败");
+		}
+		return;
+	}
+
+	if (
+		seq !== navSeq ||
+		currentTab !== targetTab ||
+		(targetTab === "trends" &&
+			(trendMetric !== targetMetric || trendRange !== targetRange))
+	) {
+		return;
+	}
+	const afterSnapshot = getTabCacheSnapshot(targetTab);
+	if (!hadCache || afterSnapshot !== beforeSnapshot) {
+		renderActiveTabBody(body);
+	}
 }
 
 function renderOverviewTab(el: HTMLElement) {
@@ -559,7 +671,11 @@ function renderOverviewTab(el: HTMLElement) {
 	const heart = d.heart ?? {};
 	const activity = d.activity ?? {};
 	const bodyVitals = d.bodyAndVitals ?? {};
-	const workouts = d.workouts ?? { weekCount: 0, weekMinutes: 0, items: [] };
+	const workouts = d.workouts ?? {
+		weekCount: 0,
+		weekMinutes: 0,
+		recentItems: [],
+	};
 
 	const stripText = syncBannerNote
 		? syncBannerNote
@@ -567,50 +683,110 @@ function renderOverviewTab(el: HTMLElement) {
 			? `${freshness.primaryDeviceName} · 上次同步：${freshness.lastSyncText}`
 			: "尚未配对 iPhone 设备，请前往「设备与同步」扫码添加。";
 
-	const hrvSeries: Array<{ date: string; value: number | null }> =
-		heart.hrvSeries7d ?? [];
-	const hrvVals = hrvSeries
-		.map((p) => p.value)
-		.filter((v): v is number => v !== null);
-	const hrvLabels = hrvSeries
-		.filter((p) => p.value !== null)
-		.map((p) => p.date.slice(5));
+	const hrvSeries = (heart.hrvSeries7d ?? []).filter(
+		(p): p is { date: string; value: number } => p.value !== null,
+	);
+	const rhrSeries = (heart.restingHrSeries7d ?? []).filter(
+		(p): p is { date: string; value: number } => p.value !== null,
+	);
+	const hrSeries = (heart.heartRateSeries7d ?? []).filter(
+		(p): p is { date: string; value: number } => p.value !== null,
+	);
+
+	// 优先展示 HRV，无 HRV 时自动回退到近 7 天静息心率或平均心率趋势
+	const heartChart =
+		hrvSeries.length > 0
+			? {
+					points: hrvSeries,
+					name: "HRV",
+					unit: "ms",
+					color: "var(--recovery)",
+					baseline: heart.hrvBaseline30d ?? null,
+					badge: heart.hrvBaseline30d
+						? `近 30 天 HRV 基线 ${heart.hrvBaseline30d.low}–${heart.hrvBaseline30d.high} ms`
+						: "HRV 基线积累中",
+				}
+			: rhrSeries.length > 0
+				? {
+						points: rhrSeries,
+						name: "静息心率",
+						unit: "bpm",
+						color: "var(--heart)",
+						baseline: heart.restingHrBaseline30d ?? null,
+						badge: heart.restingHrBaseline30d
+							? `近 30 天静息心率 ${heart.restingHrBaseline30d.low}–${heart.restingHrBaseline30d.high} bpm`
+							: "近 7 天静息心率",
+					}
+				: {
+						points: hrSeries,
+						name: "平均心率",
+						unit: "bpm",
+						color: "var(--heart)",
+						baseline: null,
+						badge: hrSeries.length > 0 ? "近 7 天平均心率" : "基线积累中",
+					};
 
 	const steps7: Array<{ date: string; steps: number }> =
 		activity.series7d ?? [];
-	const maxSteps = Math.max(8000, ...steps7.map((s) => s.steps));
 
 	let sleepStageHtml = '<div class="empty-box">暂无睡眠记录</div>';
 	if (sleep) {
 		const total = Math.max(
 			1,
-			sleep.deepSec + sleep.remSec + sleep.coreSec + sleep.awakeSec,
+			sleep.deepMin + sleep.remMin + sleep.coreMin + sleep.awakeMin,
 		);
 		const pct = (n: number) => Math.round((n / total) * 100);
 		const deltaStr =
 			sleep.deltaVs30dMin !== null
 				? `较近 30 天均值 ${sleep.deltaVs30dMin >= 0 ? "+" : ""}${sleep.deltaVs30dMin} 分钟 · `
 				: "";
+		const napTotalMin = (sleep.naps ?? []).reduce(
+			(acc, n) => acc + n.asleepMin,
+			0,
+		);
+		const napStr = napTotalMin > 0 ? ` · 另含小睡 ${napTotalMin} 分钟` : "";
 		sleepStageHtml = `
-			<div class="metric-big num">${formatDurationSec(sleep.asleepSec)}</div>
-			<div class="metric-delta good num">${deltaStr}${formatClock(sleep.startAt)} 入睡 → ${formatClock(sleep.endAt)} 醒来</div>
+			<div class="metric-big num">${formatDurationMin(sleep.asleepMin)}</div>
+			<div class="metric-delta good num">${deltaStr}${formatClock(sleep.startAt)} 入睡 → ${formatClock(sleep.endAt)} 醒来${napStr}</div>
 			<div class="sleep-bar">
-				<div style="width:${pct(sleep.deepSec)}%;background:var(--sleep-deep)"></div>
-				<div style="width:${pct(sleep.remSec)}%;background:var(--sleep-rem)"></div>
-				<div style="width:${pct(sleep.coreSec)}%;background:var(--sleep-core)"></div>
-				<div style="width:${pct(sleep.awakeSec)}%;background:var(--sleep-awake)"></div>
+				<div style="width:${pct(sleep.deepMin)}%;background:var(--sleep-deep)"></div>
+				<div style="width:${pct(sleep.remMin)}%;background:var(--sleep-rem)"></div>
+				<div style="width:${pct(sleep.coreMin)}%;background:var(--sleep-core)"></div>
+				<div style="width:${pct(sleep.awakeMin)}%;background:var(--sleep-awake)"></div>
 			</div>
 			<div class="legend num">
-				<span><i class="swatch" style="background:var(--sleep-deep)"></i>深睡 ${formatShortHm(sleep.deepSec)}</span>
-				<span><i class="swatch" style="background:var(--sleep-rem)"></i>REM ${formatShortHm(sleep.remSec)}</span>
-				<span><i class="swatch" style="background:var(--sleep-core)"></i>核心 ${formatShortHm(sleep.coreSec)}</span>
-				<span><i class="swatch" style="background:var(--sleep-awake)"></i>清醒 ${formatShortHm(sleep.awakeSec)}</span>
+				<span><i class="swatch" style="background:var(--sleep-deep)"></i>深睡 ${formatShortHmMin(sleep.deepMin)}</span>
+				<span><i class="swatch" style="background:var(--sleep-rem)"></i>REM ${formatShortHmMin(sleep.remMin)}</span>
+				<span><i class="swatch" style="background:var(--sleep-core)"></i>核心 ${formatShortHmMin(sleep.coreMin)}</span>
+				<span><i class="swatch" style="background:var(--sleep-awake)"></i>清醒 ${formatShortHmMin(sleep.awakeMin)}</span>
 			</div>
 			<div class="stat-mini-grid num">
 				<div class="stat-mini"><div class="k">夜间平均 / 最低心率</div><div class="v">${sleep.avgHr ?? "—"} / ${sleep.minHr ?? "—"} bpm</div></div>
 				<div class="stat-mini"><div class="k">夜间 HRV / 手腕温差</div><div class="v">${sleep.avgHrv ?? "—"} ms · ${sleep.wristTempDelta !== null && sleep.wristTempDelta !== undefined ? `${sleep.wristTempDelta >= 0 ? "+" : ""}${sleep.wristTempDelta}°C` : "—"}</div></div>
 			</div>
 		`;
+	}
+
+	const heartPrimaryHtml =
+		heart.latestHrv?.value !== undefined && heart.latestHrv?.value !== null
+			? `${Math.round(heart.latestHrv.value)} <span style="font-size:14px;font-weight:500;color:var(--muted)">ms HRV</span>`
+			: heart.latestRestingHr?.value !== undefined &&
+					heart.latestRestingHr?.value !== null
+				? `${Math.round(heart.latestRestingHr.value)} <span style="font-size:14px;font-weight:500;color:var(--muted)">bpm 静息心率</span>`
+				: `${heart.latestHeartRate?.value ? Math.round(heart.latestHeartRate.value) : "—"} <span style="font-size:14px;font-weight:500;color:var(--muted)">bpm 心率</span>`;
+
+	const heartSecondaryParts: string[] = [];
+	if (heart.latestHrv?.value != null) {
+		heartSecondaryParts.push(
+			`静息心率 ${heart.latestRestingHr?.value ? Math.round(heart.latestRestingHr.value) : "—"} bpm`,
+		);
+	} else if (heart.latestHeartRate?.value != null) {
+		heartSecondaryParts.push(
+			`日均心率 ${Math.round(heart.latestHeartRate.value)} bpm`,
+		);
+	}
+	if (heart.latestSpo2?.value != null) {
+		heartSecondaryParts.push(`血氧 ${Math.round(heart.latestSpo2.value)}%`);
 	}
 
 	el.innerHTML = `
@@ -640,18 +816,14 @@ function renderOverviewTab(el: HTMLElement) {
 			<div class="card">
 				<div class="card-head">
 					<span class="card-title">心脏与自主神经</span>
-					${
-						heart.hrvBaseline30d
-							? `<span class="badge">近 30 天基线 ${heart.hrvBaseline30d.low}–${heart.hrvBaseline30d.high} ms</span>`
-							: '<span class="badge">基线积累中</span>'
-					}
+					<span class="badge">${escapeHtml(heartChart.badge)}</span>
 				</div>
 				<div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap">
-					<div class="metric-big num">${heart.latestHrv?.value !== undefined && heart.latestHrv?.value !== null ? Math.round(heart.latestHrv.value) : "—"} <span style="font-size:14px;font-weight:500;color:var(--muted)">ms HRV</span></div>
-					<div class="metric-delta good num">静息心率 ${heart.latestRestingHr?.value ? Math.round(heart.latestRestingHr.value) : "—"} bpm · 血氧 ${heart.latestSpo2?.value ? Math.round(heart.latestSpo2.value) : "—"}%</div>
+					<div class="metric-big num">${heartPrimaryHtml}</div>
+					${heartSecondaryParts.length ? `<div class="metric-delta good num">${escapeHtml(heartSecondaryParts.join(" · "))}</div>` : ""}
 				</div>
 				<div style="margin-top:8px">
-					${buildLineChart(hrvVals, hrvLabels, heart.hrvBaseline30d?.low ?? null, heart.hrvBaseline30d?.high ?? null, "var(--recovery)", 142)}
+					${heartChart.points.length ? '<div id="chart-overview-heart" class="chart-box" style="height:152px"></div>' : '<div class="empty-box" style="padding:28px 12px">暂无趋势数据</div>'}
 				</div>
 			</div>
 
@@ -662,16 +834,8 @@ function renderOverviewTab(el: HTMLElement) {
 				</div>
 				<div class="metric-big num">${Number(activity.steps ?? 0).toLocaleString()} <span style="font-size:14px;font-weight:500;color:var(--muted)">步</span></div>
 				<div class="metric-delta num">活动消耗 ${activity.activeEnergyKcal ? Math.round(activity.activeEnergyKcal) : 0} 千卡 · 锻炼 ${activity.exerciseMinutes ? Math.round(activity.exerciseMinutes) : 0} 分钟 · 站立 ${activity.standMinutes ? Math.round(activity.standMinutes) : 0} 分钟</div>
-				<div style="display:grid;grid-template-columns:repeat(7,1fr);align-items:end;gap:8px;height:86px;margin-top:16px">
-					${steps7
-						.map(
-							(s, i) => `
-						<div style="display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end">
-							<div style="width:100%;max-width:28px;height:${Math.max(4, Math.round((s.steps / maxSteps) * 66))}px;border-radius:4px;background:${i === steps7.length - 1 ? "var(--accent)" : "var(--border-strong)"}" title="${s.date}: ${s.steps} 步"></div>
-							<span style="font-size:10.5px;color:var(--muted)">${s.date.slice(8)}</span>
-						</div>`,
-						)
-						.join("")}
+				<div style="margin-top:10px">
+					${steps7.length ? '<div id="chart-overview-steps" class="chart-box" style="height:112px"></div>' : '<div class="empty-box" style="padding:22px 12px">暂无步数记录</div>'}
 				</div>
 			</div>
 
@@ -709,29 +873,45 @@ function renderOverviewTab(el: HTMLElement) {
 					<span class="card-title">近期运动记录</span>
 					<span style="font-size:12px;color:var(--muted)">近 7 天累计 ${workouts.weekCount} 次 · ${workouts.weekMinutes} 分钟</span>
 				</div>
-				${renderWorkoutsTable(workouts.items ?? [])}
+				${renderWorkoutsTable(workouts.recentItems ?? [])}
 			</div>
 		</div>
 	`;
+
+	const heartEl = document.getElementById("chart-overview-heart");
+	if (heartEl && heartChart.points.length > 0) {
+		mountTrendLineChart(heartEl, {
+			dates: heartChart.points.map((p) => p.date),
+			labels: heartChart.points.map((p) => p.date.slice(5)),
+			values: heartChart.points.map((p) => p.value),
+			unit: heartChart.unit,
+			seriesName: heartChart.name,
+			color: heartChart.color,
+			baseLow: heartChart.baseline?.low ?? null,
+			baseHigh: heartChart.baseline?.high ?? null,
+			compact: true,
+		});
+	}
+
+	const stepsEl = document.getElementById("chart-overview-steps");
+	if (stepsEl && steps7.length > 0) {
+		mountStepsBarChart(stepsEl, steps7);
+	}
 
 	document
 		.getElementById("btn-sync-now")
 		?.addEventListener("click", async () => {
 			await triggerWebSync();
 		});
-	document
-		.getElementById("btn-go-devices")
-		?.addEventListener("click", async () => {
-			currentTab = "devices";
-			await loadAndRenderTab();
-		});
-	document
-		.getElementById("btn-view-trends")
-		?.addEventListener("click", async () => {
-			currentTab = "trends";
-			await loadAndRenderTab();
-		});
-	bindWorkoutRows(el, workouts.items ?? []);
+	document.getElementById("btn-go-devices")?.addEventListener("click", () => {
+		currentTab = "devices";
+		void loadAndRenderTab();
+	});
+	document.getElementById("btn-view-trends")?.addEventListener("click", () => {
+		currentTab = "trends";
+		void loadAndRenderTab();
+	});
+	bindWorkoutRows(el, workouts.recentItems ?? []);
 }
 
 function renderWorkoutsTable(items: WorkoutItem[], compact = false) {
@@ -771,20 +951,6 @@ function bindWorkoutRows(container: HTMLElement, items: WorkoutItem[]) {
 		row.addEventListener("click", () => {
 			const w = map.get(row.dataset.workoutId ?? "");
 			if (!w) return;
-			const zoneColors = [
-				"#94a3b8",
-				"#3b82f6",
-				"#10b981",
-				"#f59e0b",
-				"#e11d48",
-			];
-			const zoneNames = [
-				"区间 1 热身",
-				"区间 2 燃脂",
-				"区间 3 有氧",
-				"区间 4 乳酸阈",
-				"区间 5 极限",
-			];
 			const zones: number[] = Array.isArray(w.hrZones)
 				? w.hrZones
 				: [0, 0, 0, 0, 0];
@@ -803,19 +969,12 @@ function bindWorkoutRows(container: HTMLElement, items: WorkoutItem[]) {
 				</div>
 				<div style="margin-top:16px">
 					<div class="label">心率区间分布</div>
-					${zones
-						.map(
-							(pct, i) => `
-						<div style="display:grid;grid-template-columns:92px 1fr 38px;align-items:center;gap:10px;margin-top:7px;font-size:12.5px" class="num">
-							<span style="color:var(--muted)">${zoneNames[i]}</span>
-							<div style="height:8px;border-radius:999px;background:var(--surface-2);overflow:hidden"><div style="width:${pct}%;height:100%;background:${zoneColors[i]}"></div></div>
-							<span style="text-align:right">${pct}%</span>
-						</div>`,
-						)
-						.join("")}
+					<div id="chart-modal-hrzones" class="chart-box" style="height:142px;margin-top:6px"></div>
 				</div>
 				<div class="modal-actions"><button class="btn primary" id="close-workout-modal">关闭详情</button></div>
 			`);
+			const zoneEl = document.getElementById("chart-modal-hrzones");
+			if (zoneEl) mountHrZonesChart(zoneEl, zones);
 			document
 				.getElementById("close-workout-modal")
 				?.addEventListener("click", closeModal);
@@ -828,18 +987,16 @@ function renderTrendsTab(el: HTMLElement) {
 	const meta =
 		TREND_METRICS.find((m) => m.key === trendMetric) ?? TREND_METRICS[0];
 	const series = d?.series;
-	const points: Array<{ date: string; value: number | null }> =
-		series?.points ?? [];
-	const vals = points
-		.map((p) => p.value)
-		.filter((v): v is number => v !== null);
-	const labels = points
-		.filter((p) => p.value !== null)
-		.map((p) =>
-			trendRange === "1y" || trendRange === "all"
-				? p.date.slice(0, 7)
-				: p.date.slice(5),
-		);
+	const validPoints = (series?.points ?? []).filter(
+		(p): p is { date: string; value: number } => p.value !== null,
+	);
+	const dates = validPoints.map((p) => p.date);
+	const vals = validPoints.map((p) => p.value);
+	const labels = validPoints.map((p) =>
+		trendRange === "1y" || trendRange === "all"
+			? p.date.slice(0, 7)
+			: p.date.slice(5),
+	);
 	const stats = series?.stats ?? {};
 	const baseline = series?.baseline30d;
 	const unit = series?.unit ?? "";
@@ -852,7 +1009,7 @@ function renderTrendsTab(el: HTMLElement) {
 			<div style="display:flex;gap:6px;flex-wrap:wrap">
 				${TREND_METRICS.map(
 					(m) =>
-						`<button class="pill ${trendMetric === m.key ? "active" : ""}" data-metric="${m.key}">${m.name}</button>`,
+						`<button type="button" class="pill ${trendMetric === m.key ? "active" : ""}" data-metric="${m.key}">${m.name}</button>`,
 				).join("")}
 			</div>
 			<div class="seg">
@@ -865,7 +1022,7 @@ function renderTrendsTab(el: HTMLElement) {
 				]
 					.map(
 						([k, lb]) =>
-							`<button class="${trendRange === k ? "active" : ""}" data-range="${k}">${lb}</button>`,
+							`<button type="button" class="${trendRange === k ? "active" : ""}" data-range="${k}">${lb}</button>`,
 					)
 					.join("")}
 			</div>
@@ -876,7 +1033,7 @@ function renderTrendsTab(el: HTMLElement) {
 				<div class="card-title">${meta.name}</div>
 				<span class="badge">阴影区为个人近 30 天基线范围</span>
 			</div>
-			${buildLineChart(vals, labels, baseline?.low ?? null, baseline?.high ?? null, meta.color, 200)}
+			${vals.length ? '<div id="chart-trends-main" class="chart-box" style="height:240px"></div>' : '<div class="empty-box" style="padding:36px 12px">当前区间暂无趋势数据</div>'}
 			<div class="grid-4 num">
 				<div class="stat-mini"><div class="k">区间均值</div><div class="v">${stats.mean ?? "—"} ${unitHtml}</div></div>
 				<div class="stat-mini"><div class="k">最低 – 最高</div><div class="v">${stats.min ?? "—"} – ${stats.max ?? "—"}</div></div>
@@ -887,31 +1044,16 @@ function renderTrendsTab(el: HTMLElement) {
 
 		<div class="grid-2">
 			<div class="card">
-				<div class="card-head"><span class="card-title">近 7 晚睡眠阶段</span><span style="font-size:12px;color:var(--muted)">总睡眠时长</span></div>
-				${
-					nights.length
-						? nights
-								.map((n) => {
-									const total = Math.max(
-										1,
-										n.deepMin + n.remMin + n.coreMin + n.awakeMin,
-									);
-									const p = (v: number) => Math.round((v / total) * 100);
-									return `
-						<div style="display:grid;grid-template-columns:52px 1fr 56px;align-items:center;gap:10px;margin-top:9px;font-size:12.5px" class="num">
-							<span style="color:var(--muted)">${n.date.slice(5)}</span>
-							<div style="height:10px;border-radius:999px;overflow:hidden;display:flex;gap:1.5px">
-								<div style="width:${p(n.deepMin)}%;background:var(--sleep-deep)"></div>
-								<div style="width:${p(n.remMin)}%;background:var(--sleep-rem)"></div>
-								<div style="width:${p(n.coreMin)}%;background:var(--sleep-core)"></div>
-								<div style="width:${p(n.awakeMin)}%;background:var(--sleep-awake)"></div>
-							</div>
-							<span style="text-align:right;font-weight:500">${formatShortHm(n.asleepMin * 60)}</span>
-						</div>`;
-								})
-								.join("")
-						: '<div class="empty-box" style="padding:24px">暂无睡眠记录</div>'
-				}
+				<div class="card-head">
+					<span class="card-title">近 7 晚睡眠阶段</span>
+					<div class="legend" style="margin:0;gap:10px">
+						<span><i class="swatch" style="background:var(--sleep-deep)"></i>深睡</span>
+						<span><i class="swatch" style="background:var(--sleep-rem)"></i>REM</span>
+						<span><i class="swatch" style="background:var(--sleep-core)"></i>核心</span>
+						<span><i class="swatch" style="background:var(--sleep-awake)"></i>清醒</span>
+					</div>
+				</div>
+				${nights.length ? '<div id="chart-trends-sleep" class="chart-box" style="height:220px"></div>' : '<div class="empty-box" style="padding:24px">暂无睡眠记录</div>'}
 			</div>
 
 			<div class="card">
@@ -921,16 +1063,45 @@ function renderTrendsTab(el: HTMLElement) {
 		</div>
 	`;
 
+	const mainChartEl = document.getElementById("chart-trends-main");
+	if (mainChartEl && vals.length > 0) {
+		mountTrendLineChart(mainChartEl, {
+			dates,
+			labels,
+			values: vals,
+			unit,
+			seriesName: meta.name,
+			color: meta.color,
+			baseLow: baseline?.low ?? null,
+			baseHigh: baseline?.high ?? null,
+		});
+	}
+
+	const sleepChartEl = document.getElementById("chart-trends-sleep");
+	if (sleepChartEl && nights.length > 0) {
+		mountSleepStagesChart(sleepChartEl, nights);
+	}
+
 	for (const btn of el.querySelectorAll<HTMLButtonElement>("[data-metric]")) {
-		btn.addEventListener("click", async () => {
-			trendMetric = btn.dataset.metric ?? "hrv_sdnn";
-			await loadAndRenderTab();
+		btn.addEventListener("click", () => {
+			const nextMetric = btn.dataset.metric ?? "resting_heart_rate";
+			if (nextMetric === trendMetric) return;
+			trendMetric = nextMetric;
+			for (const b of el.querySelectorAll<HTMLButtonElement>("[data-metric]")) {
+				b.classList.toggle("active", b.dataset.metric === trendMetric);
+			}
+			void loadAndRenderTab();
 		});
 	}
 	for (const btn of el.querySelectorAll<HTMLButtonElement>("[data-range]")) {
-		btn.addEventListener("click", async () => {
-			trendRange = btn.dataset.range ?? "30d";
-			await loadAndRenderTab();
+		btn.addEventListener("click", () => {
+			const nextRange = btn.dataset.range ?? "30d";
+			if (nextRange === trendRange) return;
+			trendRange = nextRange;
+			for (const b of el.querySelectorAll<HTMLButtonElement>("[data-range]")) {
+				b.classList.toggle("active", b.dataset.range === trendRange);
+			}
+			void loadAndRenderTab();
 		});
 	}
 	bindWorkoutRows(el, workouts);
