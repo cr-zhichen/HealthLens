@@ -356,6 +356,25 @@ export const MIGRATIONS: readonly Migration[] = [
 			`CREATE INDEX IF NOT EXISTS idx_location_visits_user_arrival ON location_visits (user_id, arrival_at DESC)`,
 		],
 	},
+	{
+		version: 5,
+		statements: [
+			`ALTER TABLE users ADD COLUMN data_epoch INTEGER NOT NULL DEFAULT 1`,
+			`ALTER TABLE agent_grants ADD COLUMN location_precision TEXT NOT NULL DEFAULT 'area'`,
+			`UPDATE agent_grants SET location_precision = CASE WHEN can_read_exact_location = 1 THEN 'exact' ELSE 'area' END`,
+			`ALTER TABLE agent_grants DROP COLUMN can_read_exact_location`,
+			`ALTER TABLE location_latest ADD COLUMN street TEXT`,
+			`ALTER TABLE location_latest ADD COLUMN landmark TEXT`,
+			`ALTER TABLE location_latest ADD COLUMN nearby_places_json TEXT NOT NULL DEFAULT '[]'`,
+			`UPDATE location_latest SET landmark = locality_detail WHERE locality_detail IS NOT NULL`,
+			`ALTER TABLE location_latest DROP COLUMN locality_detail`,
+			`ALTER TABLE location_visits ADD COLUMN street TEXT`,
+			`ALTER TABLE location_visits ADD COLUMN landmark TEXT`,
+			`ALTER TABLE location_visits ADD COLUMN nearby_places_json TEXT NOT NULL DEFAULT '[]'`,
+			`UPDATE location_visits SET landmark = locality_detail WHERE locality_detail IS NOT NULL`,
+			`ALTER TABLE location_visits DROP COLUMN locality_detail`,
+		],
+	},
 ];
 
 const initialized = new WeakMap<D1Database, Promise<void>>();

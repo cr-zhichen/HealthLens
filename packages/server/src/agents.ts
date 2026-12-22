@@ -7,23 +7,26 @@ import {
 	notFound,
 	readJson,
 } from "./http.ts";
+import { sanitizeLocationPrecision } from "./location.ts";
 import { revokeOAuthGrantForConnector } from "./oauth.ts";
 import { parseJsonCategories, sanitizeCategories } from "./taxonomy.ts";
 import type { AgentGrantRow, AppEnv } from "./types.ts";
 
 function serializeGrant(g: AgentGrantRow) {
+	const allowedCategories = parseJsonCategories(g.allowed_categories_json);
 	return {
 		id: g.id,
 		kind: g.kind,
 		displayName: g.display_name,
 		sourceDomain: g.source_domain,
 		redirectHost: g.redirect_host,
-		allowedCategories: parseJsonCategories(g.allowed_categories_json),
+		allowedCategories,
 		canRequestSync: g.can_request_sync === 1,
 		canNotifyUser: g.can_notify_user === 1,
-		canReadExactLocation:
-			parseJsonCategories(g.allowed_categories_json).includes("location") &&
-			g.can_read_exact_location === 1,
+		locationPrecision: sanitizeLocationPrecision(
+			g.location_precision,
+			allowedCategories.includes("location"),
+		),
 		lastUsedAt: g.last_used_at,
 		lastUsedText: g.last_used_at
 			? formatRelativeAge(g.last_used_at)
@@ -73,11 +76,10 @@ export async function handleAgentsRoute(
 		const canRequestSync = body.canRequestSync === true ? 1 : 0;
 		const canNotifyUser =
 			canRequestSync === 1 && body.canNotifyUser === true ? 1 : 0;
-		const canReadExactLocation =
-			allowedCategories.includes("location") &&
-			body.canReadExactLocation === true
-				? 1
-				: 0;
+		const locationPrecision = sanitizeLocationPrecision(
+			body.locationPrecision,
+			allowedCategories.includes("location"),
+		);
 
 		const rawToken = randomToken("hl_conn_", 24);
 		const tokenHash = await sha256Hex(rawToken);
@@ -87,7 +89,7 @@ export async function handleAgentsRoute(
 		await env.DB.prepare(
 			`INSERT INTO agent_grants (
 				id, user_id, kind, token_hash, display_name, source_domain, redirect_host,
-				allowed_categories_json, can_request_sync, can_notify_user, can_read_exact_location, created_at
+				allowed_categories_json, can_request_sync, can_notify_user, location_precision, created_at
 			) VALUES (?, ?, 'key_url', ?, ?, '专属密钥地址', '', ?, ?, ?, ?, ?)`,
 		)
 			.bind(
@@ -98,7 +100,7 @@ export async function handleAgentsRoute(
 				JSON.stringify(allowedCategories),
 				canRequestSync,
 				canNotifyUser,
-				canReadExactLocation,
+				locationPrecision,
 				now,
 			)
 			.run();
@@ -146,17 +148,15 @@ export async function handleAgentsRoute(
 						: 0
 					: existing.can_notify_user;
 		const hasLocation = allowedCategories.includes("location");
-		const canReadExactLocation = !hasLocation
-			? 0
-			: typeof body.canReadExactLocation === "boolean"
-				? body.canReadExactLocation
-					? 1
-					: 0
-				: existing.can_read_exact_location;
+		const locationPrecision = !hasLocation
+			? "area"
+			: body.locationPrecision !== undefined
+				? sanitizeLocationPrecision(body.locationPrecision, true)
+				: sanitizeLocationPrecision(existing.location_precision, true);
 
 		await env.DB.prepare(
 			`UPDATE agent_grants
-			 SET display_name = ?, allowed_categories_json = ?, can_request_sync = ?, can_notify_user = ?, can_read_exact_location = ?
+			 SET display_name = ?, allowed_categories_json = ?, can_request_sync = ?, can_notify_user = ?, location_precision = ?
 			 WHERE id = ?`,
 		)
 			.bind(
@@ -164,7 +164,7 @@ export async function handleAgentsRoute(
 				JSON.stringify(allowedCategories),
 				canRequestSync,
 				canNotifyUser,
-				canReadExactLocation,
+				locationPrecision,
 				existing.id,
 			)
 			.run();

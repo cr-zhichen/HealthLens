@@ -55,6 +55,7 @@ final class SyncEngine: ObservableObject {
     private var queuedSyncRequest: (id: String?, sourceLabel: String)?
     private var pendingCategoryBackfills: Set<HealthCategory> = []
     private var lastUploadedLocation: (lat: Double, lon: Double, label: String?, at: Date)?
+    private var observerDebounceTask: Task<Void, Never>?
 
     var enabledHealthCategories: Set<HealthCategory> {
         enabledCategories.subtracting([.location])
@@ -164,10 +165,46 @@ final class SyncEngine: ObservableObject {
         return min(maximum, max(minimum, elapsedDays))
     }
 
+    /// 合并 Apple Watch 连续触发的多路 HKObserverQuery 后台回调（2 秒防抖），
+    /// 并挂起等待防抖任务完成后再返回，确保 HealthKit completionHandler 不提前释放导致后台被系统挂起。
+    private func scheduleObserverSync() async {
+        observerDebounceTask?.cancel()
+        let task = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.syncNow(sourceLabel: "后台自动同步")
+        }
+        observerDebounceTask = task
+        await task.value
+    }
+
+    /// 检测服务端数据清理纪元变化：若用户在网页控制台清空过数据，立即清空本地指纹与锚点以便自动补齐。
+    @discardableResult
+    private func applyServerDataEpoch(_ remoteEpoch: Int?) -> Bool {
+        guard let remoteEpoch, remoteEpoch > 0 else { return false }
+        let localEpoch = stateStore.serverDataEpoch
+        if localEpoch > 0 && remoteEpoch != localEpoch {
+            stateStore.clearAnchors()
+            stateStore.resetBackfill()
+            stateStore.serverDataEpoch = remoteEpoch
+            backfillDone = false
+            backfillProgress = 0
+            return true
+        }
+        if localEpoch == 0 {
+            stateStore.serverDataEpoch = remoteEpoch
+        }
+        return false
+    }
+
     func restoreBackgroundServicesOnLaunch() {
         guard onboardingCompleted, credentials != nil else { return }
         healthKit.setupBackgroundDelivery(for: enabledHealthCategories) { [weak self] in
-            await self?.syncNow(sourceLabel: "后台自动同步")
+            await self?.scheduleObserverSync()
         }
         locationManager.configureMonitoring(
             enabled: enabledCategories.contains(.location),
@@ -207,7 +244,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.4"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.5"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -232,7 +269,7 @@ final class SyncEngine: ObservableObject {
         if !enabledHealthCategories.isEmpty || !shareTypes.isEmpty {
             try await healthKit.requestReadAuthorization(for: enabledHealthCategories, shareTypes: shareTypes)
             healthKit.setupBackgroundDelivery(for: enabledHealthCategories) { [weak self] in
-                await self?.syncNow(sourceLabel: "后台自动同步")
+                await self?.scheduleObserverSync()
             }
         }
         await pushDeviceMetadata()
@@ -296,7 +333,7 @@ final class SyncEngine: ObservableObject {
             }
         } else {
             healthKit.setupBackgroundDelivery(for: enabledHealthCategories) { [weak self] in
-                await self?.syncNow(sourceLabel: "后台自动同步")
+                await self?.scheduleObserverSync()
             }
             Task { await pushDeviceMetadata() }
         }
@@ -403,7 +440,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.4",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.5",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
@@ -432,6 +469,22 @@ final class SyncEngine: ObservableObject {
         daysWindow: Int? = nil,
         reconcile: Bool = false
     ) async {
+        await performSync(
+            syncRequestId: syncRequestId,
+            sourceLabel: sourceLabel,
+            daysWindow: daysWindow,
+            reconcile: reconcile,
+            allowEpochRecovery: true
+        )
+    }
+
+    private func performSync(
+        syncRequestId: String?,
+        sourceLabel: String,
+        daysWindow: Int?,
+        reconcile: Bool,
+        allowEpochRecovery: Bool
+    ) async {
         guard let credentials else { return }
         if isSyncing {
             if syncRequestId != nil {
@@ -447,11 +500,11 @@ final class SyncEngine: ObservableObject {
         let healthCategories = enabledHealthCategories
         await flushRetryQueue(credentials: credentials)
         var locationUpdated = false
+        let isManualTrigger = sourceLabel.contains("手动")
+            || sourceLabel.contains("下拉")
+            || sourceLabel.contains("首次")
         if enabledCategories.contains(.location) {
             await flushPendingLocationReport(credentials: credentials)
-            let isManualTrigger = sourceLabel.contains("手动")
-                || sourceLabel.contains("下拉")
-                || sourceLabel.contains("首次")
             let locStaleSec = lastLocationUpdatedAt.map { Date().timeIntervalSince($0) } ?? .infinity
             if locationManager.isAuthorized && (isManualTrigger || locStaleSec >= 30 * 60) {
                 locationUpdated = await reportCurrentLocation(
@@ -461,6 +514,7 @@ final class SyncEngine: ObservableObject {
             }
         }
 
+        var needsEpochRecovery = false
         if healthCategories.isEmpty {
             stateStore.backfillDone = true
             backfillDone = true
@@ -498,20 +552,36 @@ final class SyncEngine: ObservableObject {
                     syncRequestId: syncRequestId,
                     reconcileDates: reconcileDates,
                     backfillProgress: backfillProgress,
-                    backfillDone: backfillDone
+                    backfillDone: backfillDone,
+                    filterUnchangedAggregates: !reconcile
                 )
                 do {
                     let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
-                    for (key, anchor) in collected.pendingAnchors {
-                        stateStore.saveAnchor(anchor, for: key)
-                    }
-                    recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
-                    recentSucceeded = true
-                    let count = res.uploadedCount ?? collected.batch.totalItemCount
-                    let delText = (res.deletedCount ?? 0) > 0 ? "，删除 \(res.deletedCount ?? 0) 条" : ""
-                    appendLog(source: sourceLabel, detail: "同步 \(count) 条记录\(delText)", status: "已完成", ok: true)
-                    if stateStore.backfillDone || reconcile {
-                        showBanner("已同步 \(count) 条健康记录")
+                    let epochChanged = applyServerDataEpoch(res.dataEpoch)
+                    if epochChanged && allowEpochRecovery {
+                        // 服务端曾清空数据：已清空本地指纹与锚点，立即重新执行一次完整近期同步补齐
+                        needsEpochRecovery = true
+                    } else {
+                        for (key, anchor) in collected.pendingAnchors {
+                            stateStore.saveAnchor(anchor, for: key)
+                        }
+                        stateStore.mergeAggregateFingerprints(collected.pendingFingerprints)
+                        recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
+                        recentSucceeded = true
+                        let count = res.uploadedCount ?? collected.batch.totalItemCount
+                        let delCount = res.deletedCount ?? 0
+                        if count == 0 && delCount == 0 {
+                            appendLog(source: sourceLabel, detail: "已是最新，无新增变化", status: "已完成", ok: true)
+                            if (stateStore.backfillDone || reconcile) && isManualTrigger {
+                                showBanner("已是最新，无新增变化")
+                            }
+                        } else {
+                            let delText = delCount > 0 ? "，删除 \(delCount) 条" : ""
+                            appendLog(source: sourceLabel, detail: "同步 \(count) 条记录\(delText)", status: "已完成", ok: true)
+                            if stateStore.backfillDone || reconcile {
+                                showBanner(count > 0 ? "已同步 \(count) 条健康记录" : "已同步删除 \(delCount) 条记录")
+                            }
+                        }
                     }
                 } catch let apiErr as APIClientError {
                     switch apiErr {
@@ -522,13 +592,23 @@ final class SyncEngine: ObservableObject {
                         appendLog(source: sourceLabel, detail: apiErr.localizedDescription, status: "同步失败", ok: false)
                         showBanner(apiErr.localizedDescription)
                     default:
-                        stateStore.enqueuePendingBatch(collected.batch)
-                        appendLog(source: sourceLabel, detail: "网络暂不可用，已加入离线重试队列", status: "待重试", ok: false)
+                        let hasPayload = collected.batch.totalItemCount > 0 || !collected.batch.deletedIds.isEmpty
+                        if hasPayload {
+                            stateStore.enqueuePendingBatch(collected.batch)
+                            appendLog(source: sourceLabel, detail: "网络暂不可用，已加入离线重试队列", status: "待重试", ok: false)
+                        } else {
+                            appendLog(source: sourceLabel, detail: "网络暂不可用，暂未能刷新同步状态", status: "同步失败", ok: false)
+                        }
                         showBanner(apiErr.localizedDescription)
                     }
                 } catch {
-                    stateStore.enqueuePendingBatch(collected.batch)
-                    appendLog(source: sourceLabel, detail: "网络暂不可用，已加入离线重试队列", status: "待重试", ok: false)
+                    let hasPayload = collected.batch.totalItemCount > 0 || !collected.batch.deletedIds.isEmpty
+                    if hasPayload {
+                        stateStore.enqueuePendingBatch(collected.batch)
+                        appendLog(source: sourceLabel, detail: "网络暂不可用，已加入离线重试队列", status: "待重试", ok: false)
+                    } else {
+                        appendLog(source: sourceLabel, detail: "网络暂不可用，暂未能刷新同步状态", status: "同步失败", ok: false)
+                    }
                     showBanner(error.localizedDescription)
                 }
             } catch HealthKitAccessError.databaseLocked {
@@ -554,6 +634,17 @@ final class SyncEngine: ObservableObject {
         backfillStatusDetail = nil
         endBackgroundProtection(bgTask)
         isSyncing = false
+
+        if needsEpochRecovery {
+            await performSync(
+                syncRequestId: syncRequestId,
+                sourceLabel: sourceLabel,
+                daysWindow: max(window, 30),
+                reconcile: false,
+                allowEpochRecovery: false
+            )
+            return
+        }
 
         if !pendingCategoryBackfills.isEmpty {
             let queuedCategories = pendingCategoryBackfills
@@ -615,14 +706,45 @@ final class SyncEngine: ObservableObject {
                 endDate: Date(),
                 stateStore: stateStore,
                 useAnchors: true,
-                syncRequestId: syncRequestId
+                syncRequestId: syncRequestId,
+                filterUnchangedAggregates: true
             )
             let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
-            for (k, anchor) in collected.pendingAnchors {
-                stateStore.saveAnchor(anchor, for: k)
+            let epochChanged = applyServerDataEpoch(res.dataEpoch)
+            let finalRes: SyncUploadResponse
+            let finalFallbackCount: Int
+            if epochChanged {
+                // 服务端曾清空数据：已清空本地缓存，当次静默唤醒立即全量补传近 30 天以便 AI 读取最新数据
+                let recoveryStart = Calendar.current.date(byAdding: .day, value: -30, to: Date())
+                    ?? Date().addingTimeInterval(-30 * 86_400)
+                let recoveryCollected = try await healthKit.collectBatch(
+                    categories: healthCategories,
+                    startDate: recoveryStart,
+                    endDate: Date(),
+                    stateStore: stateStore,
+                    useAnchors: false,
+                    syncRequestId: syncRequestId,
+                    filterUnchangedAggregates: false
+                )
+                let recoveryRes = try await api.uploadBatch(credentials: credentials, batch: recoveryCollected.batch)
+                for (k, anchor) in recoveryCollected.pendingAnchors {
+                    stateStore.saveAnchor(anchor, for: k)
+                }
+                stateStore.mergeAggregateFingerprints(recoveryCollected.pendingFingerprints)
+                finalRes = recoveryRes
+                finalFallbackCount = recoveryCollected.batch.totalItemCount
+            } else {
+                for (k, anchor) in collected.pendingAnchors {
+                    stateStore.saveAnchor(anchor, for: k)
+                }
+                stateStore.mergeAggregateFingerprints(collected.pendingFingerprints)
+                finalRes = res
+                finalFallbackCount = collected.batch.totalItemCount
             }
-            recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
-            appendLog(source: "\(initiator) 请求同步", detail: "静默唤醒完成，新增 \(res.uploadedCount ?? 0) 条记录", status: "已完成", ok: true)
+            recordSuccessfulUpload(res: finalRes, fallbackCount: finalFallbackCount)
+            let uploadedCount = finalRes.uploadedCount ?? 0
+            let detail = uploadedCount == 0 ? "静默唤醒完成，数据已是最新" : "静默唤醒完成，新增 \(uploadedCount) 条记录"
+            appendLog(source: "\(initiator) 请求同步", detail: detail, status: "已完成", ok: true)
             return .uploaded
         } catch HealthKitAccessError.databaseLocked {
             guard notifyIfLocked else {
@@ -655,8 +777,9 @@ final class SyncEngine: ObservableObject {
 
     func checkPendingRemoteRequests() async {
         guard let credentials, !isSyncing else { return }
-        guard let pending = try? await api.fetchPendingSyncRequests(credentials: credentials) else { return }
-        for req in pending {
+        guard let pendingRes = try? await api.fetchPendingSyncRequests(credentials: credentials) else { return }
+        _ = applyServerDataEpoch(pendingRes.dataEpoch)
+        for req in pendingRes.requests {
             let parsed = Set(req.categories.compactMap(HealthCategory.init(rawValue:)))
             _ = await handleRemoteSyncRequest(
                 syncRequestId: req.id,
@@ -1106,6 +1229,7 @@ final class SyncEngine: ObservableObject {
         guard enabledCategories.contains(.location) else { return false }
 
         let accuracy: Double? = location.horizontalAccuracy >= 0 ? location.horizontalAccuracy : nil
+        let nearbyList: [NearbyPlacePayload]? = semantics.nearbyPlaces.isEmpty ? nil : semantics.nearbyPlaces
         let snapshot = LocationSnapshotPayload(
             recordedAt: Int64(location.timestamp.timeIntervalSince1970 * 1000),
             source: source,
@@ -1116,7 +1240,9 @@ final class SyncEngine: ObservableObject {
             region: semantics.region,
             city: semantics.city,
             district: semantics.district,
-            localityDetail: semantics.localityDetail,
+            street: semantics.street,
+            landmark: semantics.landmark,
+            nearbyPlaces: nearbyList,
             placeLabel: semantics.placeLabel,
             locationTimezone: semantics.locationTimezone
         )
@@ -1137,7 +1263,9 @@ final class SyncEngine: ObservableObject {
                 region: semantics.region,
                 city: semantics.city,
                 district: semantics.district,
-                localityDetail: semantics.localityDetail,
+                street: semantics.street,
+                landmark: semantics.landmark,
+                nearbyPlaces: nearbyList,
                 placeLabel: semantics.placeLabel,
                 locationTimezone: semantics.locationTimezone
             ))

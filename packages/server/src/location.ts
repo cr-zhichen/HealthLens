@@ -6,13 +6,33 @@ import { parseJsonCategories } from "./taxonomy.ts";
 import type {
 	AppEnv,
 	LocationLatestRow,
+	LocationPrecision,
 	LocationVisitRow,
+	NearbyPlaceItem,
 	UserRow,
 } from "./types.ts";
 
 export const LOCATION_STALE_MINUTES = 60;
 const MAX_RECENT_VISITS = 10;
+const MAX_NEARBY_PLACES = 5;
 const VISIT_RETENTION_MS = 7 * 86_400_000;
+
+export function sanitizeLocationPrecision(
+	raw: unknown,
+	hasLocation: boolean,
+): LocationPrecision {
+	if (!hasLocation) return "area";
+	if (raw === "landmark" || raw === "exact" || raw === "area") {
+		return raw;
+	}
+	return "area";
+}
+
+const NearbyPlaceSchema = z.object({
+	name: z.string().min(1).max(64),
+	category: z.string().max(32).nullable().optional(),
+	distanceM: z.number().min(0).max(2000),
+});
 
 const LocationSourceSchema = z.enum([
 	"significant_change",
@@ -31,7 +51,9 @@ const LocationSemanticFields = {
 	region: z.string().max(64).nullable().optional(),
 	city: z.string().max(64).nullable().optional(),
 	district: z.string().max(64).nullable().optional(),
-	localityDetail: z.string().max(128).nullable().optional(),
+	street: z.string().max(128).nullable().optional(),
+	landmark: z.string().max(128).nullable().optional(),
+	nearbyPlaces: z.array(NearbyPlaceSchema).max(MAX_NEARBY_PLACES).optional(),
 	placeLabel: z.string().max(64).nullable().optional(),
 	locationTimezone: z.string().max(64).nullable().optional(),
 };
@@ -70,6 +92,56 @@ function roundAccuracy(value: number | null | undefined): number | null {
 function cleanText(value: string | null | undefined): string | null {
 	const trimmed = value?.trim();
 	return trimmed ? trimmed : null;
+}
+
+function normalizeNearbyPlaces(
+	items: ReadonlyArray<NearbyPlaceItem> | undefined,
+): NearbyPlaceItem[] {
+	if (!items || items.length === 0) return [];
+	const dedup = new Map<string, NearbyPlaceItem>();
+	for (const item of items) {
+		const name = cleanText(item.name);
+		if (!name) continue;
+		// 距离按 10 米取整，既保留周边距离语义，又避免通过多个地标距离三角定位反推精确坐标
+		const distanceM = Math.max(
+			0,
+			Math.min(2000, Math.round(item.distanceM / 10) * 10),
+		);
+		const category = cleanText(item.category);
+		const key = name.toLowerCase();
+		const prev = dedup.get(key);
+		if (!prev || distanceM < prev.distanceM) {
+			dedup.set(key, {
+				name: name.slice(0, 64),
+				...(category ? { category: category.slice(0, 32) } : {}),
+				distanceM,
+			});
+		}
+	}
+	return [...dedup.values()]
+		.sort((a, b) => a.distanceM - b.distanceM)
+		.slice(0, MAX_NEARBY_PLACES);
+}
+
+function parseStoredNearbyPlaces(
+	raw: string | null | undefined,
+): NearbyPlaceItem[] {
+	if (!raw || raw === "[]") return [];
+	try {
+		const parsed = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return [];
+		return normalizeNearbyPlaces(
+			parsed.filter(
+				(x): x is NearbyPlaceItem =>
+					Boolean(x) &&
+					typeof x === "object" &&
+					typeof x.name === "string" &&
+					typeof x.distanceM === "number",
+			),
+		);
+	} catch {
+		return [];
+	}
 }
 
 /**
@@ -129,12 +201,13 @@ export async function handleLocationReport(
 
 		if (shouldOverwrite) {
 			const c = payload.current;
+			const nearbyJson = JSON.stringify(normalizeNearbyPlaces(c.nearbyPlaces));
 			stmts.push(
 				env.DB.prepare(
 					`INSERT INTO location_latest (
 						user_id, device_id, source, recorded_at, latitude, longitude, horizontal_accuracy_m,
-						country, region, city, district, locality_detail, place_label, location_timezone, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+						country, region, city, district, street, landmark, nearby_places_json, place_label, location_timezone, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(user_id) DO UPDATE SET
 						device_id = excluded.device_id,
 						source = excluded.source,
@@ -146,7 +219,9 @@ export async function handleLocationReport(
 						region = excluded.region,
 						city = excluded.city,
 						district = excluded.district,
-						locality_detail = excluded.locality_detail,
+						street = excluded.street,
+						landmark = excluded.landmark,
+						nearby_places_json = excluded.nearby_places_json,
 						place_label = excluded.place_label,
 						location_timezone = excluded.location_timezone,
 						updated_at = excluded.updated_at`,
@@ -162,7 +237,9 @@ export async function handleLocationReport(
 					cleanText(c.region),
 					cleanText(c.city),
 					cleanText(c.district),
-					cleanText(c.localityDetail),
+					cleanText(c.street),
+					cleanText(c.landmark),
+					nearbyJson,
 					cleanText(c.placeLabel),
 					cleanText(c.locationTimezone),
 					nowMs,
@@ -179,12 +256,13 @@ export async function handleLocationReport(
 		);
 	} else if (payload.visits.length > 0) {
 		for (const v of payload.visits) {
+			const nearbyJson = JSON.stringify(normalizeNearbyPlaces(v.nearbyPlaces));
 			stmts.push(
 				env.DB.prepare(
 					`INSERT INTO location_visits (
 						id, user_id, device_id, arrival_at, departure_at, latitude, longitude, horizontal_accuracy_m,
-						country, region, city, district, locality_detail, place_label, location_timezone, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+						country, region, city, district, street, landmark, nearby_places_json, place_label, location_timezone, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(user_id, id) DO UPDATE SET
 						device_id = excluded.device_id,
 						arrival_at = excluded.arrival_at,
@@ -196,7 +274,9 @@ export async function handleLocationReport(
 						region = COALESCE(excluded.region, location_visits.region),
 						city = COALESCE(excluded.city, location_visits.city),
 						district = COALESCE(excluded.district, location_visits.district),
-						locality_detail = COALESCE(excluded.locality_detail, location_visits.locality_detail),
+						street = COALESCE(excluded.street, location_visits.street),
+						landmark = COALESCE(excluded.landmark, location_visits.landmark),
+						nearby_places_json = CASE WHEN excluded.nearby_places_json != '[]' THEN excluded.nearby_places_json ELSE location_visits.nearby_places_json END,
 						place_label = COALESCE(excluded.place_label, location_visits.place_label),
 						location_timezone = COALESCE(excluded.location_timezone, location_visits.location_timezone),
 						updated_at = excluded.updated_at`,
@@ -213,7 +293,9 @@ export async function handleLocationReport(
 					cleanText(v.region),
 					cleanText(v.city),
 					cleanText(v.district),
-					cleanText(v.localityDetail),
+					cleanText(v.street),
+					cleanText(v.landmark),
+					nearbyJson,
 					cleanText(v.placeLabel),
 					cleanText(v.locationTimezone),
 					nowMs,
@@ -298,7 +380,9 @@ export interface LocationSnapshotView {
 	placeLabel: string | null;
 	locationTimezone: string | null;
 	source: string;
-	localityDetail?: string | null;
+	street?: string | null;
+	landmark?: string | null;
+	nearbyPlaces?: NearbyPlaceItem[];
 	latitude?: number;
 	longitude?: number;
 	horizontalAccuracyM?: number | null;
@@ -317,7 +401,9 @@ export interface LocationVisitView {
 	district: string | null;
 	placeLabel: string | null;
 	locationTimezone: string | null;
-	localityDetail?: string | null;
+	street?: string | null;
+	landmark?: string | null;
+	nearbyPlaces?: NearbyPlaceItem[];
 	latitude?: number;
 	longitude?: number;
 	horizontalAccuracyM?: number | null;
@@ -325,7 +411,7 @@ export interface LocationVisitView {
 
 export interface LocationContext {
 	hasLocation: boolean;
-	precision: "semantic" | "exact";
+	precision: LocationPrecision;
 	freshness: LocationFreshness;
 	current: LocationSnapshotView | null;
 	recentVisits?: LocationVisitView[];
@@ -333,18 +419,23 @@ export interface LocationContext {
 
 /**
  * 读取用户当前位置与近期简要停留点上下文。
- * includeExact 默认为 false（fail-closed）：未显式放行时绝不构造经纬度、精度或街道/POI 明细字段。
+ * precision 默认为 "area"（fail-closed）：
+ * - area：仅返回国家/省市/区县与自定义地点标签；
+ * - landmark：额外返回街道、当前地标与周边 250m 内最多 5 个附近地标，绝不返回裸经纬度；
+ * - exact：在 landmark 基础上再返回精确经纬度与水平精度。
  */
 export async function getLocationContext(
 	db: D1Database,
 	user: UserRow,
 	opts: {
-		includeExact?: boolean;
+		precision?: LocationPrecision;
 		includeVisits?: boolean;
 		nowMs?: number;
 	} = {},
 ): Promise<LocationContext> {
-	const includeExact = opts.includeExact === true;
+	const precision: LocationPrecision = opts.precision ?? "area";
+	const includeLandmark = precision === "landmark" || precision === "exact";
+	const includeExact = precision === "exact";
 	const includeVisits = opts.includeVisits !== false;
 	const now = opts.nowMs ?? Date.now();
 
@@ -375,7 +466,7 @@ export async function getLocationContext(
 	if (!latestRow && visitRows.length === 0) {
 		return {
 			hasLocation: false,
-			precision: includeExact ? "exact" : "semantic",
+			precision,
 			freshness: {
 				recordedAt: null,
 				recordedLocal: null,
@@ -397,6 +488,10 @@ export async function getLocationContext(
 			? Math.max(0, Math.floor((now - recordedAt) / 60_000))
 			: null;
 
+	const currentNearby =
+		includeLandmark && latestRow
+			? parseStoredNearbyPlaces(latestRow.nearby_places_json)
+			: [];
 	const current: LocationSnapshotView | null = latestRow
 		? {
 				country: latestRow.country,
@@ -406,9 +501,17 @@ export async function getLocationContext(
 				placeLabel: latestRow.place_label,
 				locationTimezone: latestRow.location_timezone,
 				source: latestRow.source,
+				...(includeLandmark
+					? {
+							street: latestRow.street,
+							landmark: latestRow.landmark,
+							...(currentNearby.length > 0
+								? { nearbyPlaces: currentNearby }
+								: {}),
+						}
+					: {}),
 				...(includeExact
 					? {
-							localityDetail: latestRow.locality_detail,
 							latitude: latestRow.latitude,
 							longitude: latestRow.longitude,
 							horizontalAccuracyM: latestRow.horizontal_accuracy_m,
@@ -417,35 +520,46 @@ export async function getLocationContext(
 			}
 		: null;
 
-	const recentVisits: LocationVisitView[] = visitRows.map((v) => ({
-		arrivalAt: v.arrival_at,
-		arrivalLocal: formatLocalIso(v.arrival_at, user.timezone),
-		departureAt: v.departure_at,
-		departureLocal: formatLocalIso(v.departure_at, user.timezone),
-		durationMin: Math.max(
-			0,
-			Math.round(((v.departure_at ?? now) - v.arrival_at) / 60_000),
-		),
-		isOngoing: v.departure_at === null,
-		country: v.country,
-		region: v.region,
-		city: v.city,
-		district: v.district,
-		placeLabel: v.place_label,
-		locationTimezone: v.location_timezone,
-		...(includeExact
-			? {
-					localityDetail: v.locality_detail,
-					latitude: v.latitude,
-					longitude: v.longitude,
-					horizontalAccuracyM: v.horizontal_accuracy_m,
-				}
-			: {}),
-	}));
+	const recentVisits: LocationVisitView[] = visitRows.map((v) => {
+		const visitNearby = includeLandmark
+			? parseStoredNearbyPlaces(v.nearby_places_json)
+			: [];
+		return {
+			arrivalAt: v.arrival_at,
+			arrivalLocal: formatLocalIso(v.arrival_at, user.timezone),
+			departureAt: v.departure_at,
+			departureLocal: formatLocalIso(v.departure_at, user.timezone),
+			durationMin: Math.max(
+				0,
+				Math.round(((v.departure_at ?? now) - v.arrival_at) / 60_000),
+			),
+			isOngoing: v.departure_at === null,
+			country: v.country,
+			region: v.region,
+			city: v.city,
+			district: v.district,
+			placeLabel: v.place_label,
+			locationTimezone: v.location_timezone,
+			...(includeLandmark
+				? {
+						street: v.street,
+						landmark: v.landmark,
+						...(visitNearby.length > 0 ? { nearbyPlaces: visitNearby } : {}),
+					}
+				: {}),
+			...(includeExact
+				? {
+						latitude: v.latitude,
+						longitude: v.longitude,
+						horizontalAccuracyM: v.horizontal_accuracy_m,
+					}
+				: {}),
+		};
+	});
 
 	return {
 		hasLocation: latestRow !== null || recentVisits.length > 0,
-		precision: includeExact ? "exact" : "semantic",
+		precision,
 		freshness: {
 			recordedAt,
 			recordedLocal: formatLocalIso(recordedAt, user.timezone),

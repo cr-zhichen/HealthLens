@@ -15,20 +15,26 @@ import {
 	queryMetricSeries,
 } from "./analytics.ts";
 import { formatLocalIso } from "./http.ts";
-import { getLocationContext } from "./location.ts";
+import { getLocationContext, sanitizeLocationPrecision } from "./location.ts";
 import { requestActiveSync } from "./sync.ts";
 import {
 	CATEGORY_IDS,
 	categoryNameOf,
 	parseJsonCategories,
 } from "./taxonomy.ts";
-import type { AgentGrantRow, AppEnv, CategoryId, UserRow } from "./types.ts";
+import type {
+	AgentGrantRow,
+	AppEnv,
+	CategoryId,
+	LocationPrecision,
+	UserRow,
+} from "./types.ts";
 
 const MCP_INSTRUCTIONS = `健康透镜（HealthLens）是用户的自托管个人健康数据中心，所有统计计算均在服务端完成，仅返回当前授权范围内的健康指标与可选位置上下文。
 
 使用建议：
 1. 优先调用 get_health_overview 了解用户近期整体状态（睡眠、心率/HRV、活动、体征、运动、位置上下文及数据新鲜度）。
-2. 如需单独查看当前所在城市、行政区、自定义地点标签或近期停留点，调用 get_location_context（需授权 location 分类；未授权精确坐标时仅返回语义位置）。
+2. 如需单独查看当前所在城市、行政区、自定义地点标签、街道地标或近期停留点，调用 get_location_context（需授权 location 分类；按授权精度返回 area / landmark / exact，未授精确坐标时不返回经纬度）。
 3. 如果返回的 freshness.isStale 为 true 且需要最新数据，可调用 request_data_sync 请求手机刷新（仅刷新位置可传 categories: ["location"]，锁屏也可后台获取），随后通过 get_sync_status 查询同步是否完成。
 4. 查询指标时间序列用 query_metric_series；深度分析睡眠用 analyze_sleep；分析运动训练用 analyze_workouts；对比周期变化与 90 天个人基线用 compare_trends_and_baseline；查看血压/血糖/体成分/症状/正念等离散记录用 query_health_records。
 5. 严格尊重用户的指标授权边界：未授权的分类不要反复请求。`;
@@ -87,8 +93,10 @@ function buildMcpServer(
 
 	const allowedCategories = parseJsonCategories(grant.allowed_categories_json);
 	const allowedSet = new Set<CategoryId>(allowedCategories);
-	const canReadExactLocation =
-		allowedSet.has("location") && grant.can_read_exact_location === 1;
+	const locationPrecision: LocationPrecision = sanitizeLocationPrecision(
+		grant.location_precision,
+		allowedSet.has("location"),
+	);
 
 	async function touchUsage(): Promise<void> {
 		await env.DB.prepare(
@@ -121,7 +129,7 @@ function buildMcpServer(
 				allowedCategories,
 				date,
 				Date.now(),
-				{ canReadExactLocation },
+				{ locationPrecision },
 			);
 			return jsonTextResult({
 				authorizedCategories: allowedCategories,
@@ -360,7 +368,7 @@ function buildMcpServer(
 		{
 			title: "获取当前位置与停留上下文",
 			description:
-				"获取用户最新一次位置（城市、行政区、自定义地点标签、带时区本地时间与新鲜度）及可选的近期简要停留点，用于结合天气、出行与日常活动上下文。未授予精确坐标权限时绝不返回裸经纬度。",
+				"获取用户最新一次位置（带时区本地时间、新鲜度、国家/省市/区县与自定义地点标签；按授权精度可选包含街道、所在地标及周边 250m 内最近 5 个附近地标，或完整经纬度）及可选的近期简要停留点。未授予精确坐标权限时绝不返回裸经纬度。",
 			inputSchema: z.object({
 				include_visits: z
 					.boolean()
@@ -377,7 +385,7 @@ function buildMcpServer(
 				);
 			}
 			const ctx = await getLocationContext(env.DB, user, {
-				includeExact: canReadExactLocation,
+				precision: locationPrecision,
 				includeVisits: include_visits ?? true,
 			});
 			return jsonTextResult(ctx);
@@ -437,7 +445,7 @@ function buildMcpServer(
 			const locationFreshness = allowedSet.has("location")
 				? (
 						await getLocationContext(env.DB, user, {
-							includeExact: false,
+							precision: "area",
 							includeVisits: false,
 						})
 					).freshness
@@ -449,7 +457,7 @@ function buildMcpServer(
 					allowedCategories,
 					canRequestSync: grant.can_request_sync === 1,
 					canNotifyUser: grant.can_notify_user === 1,
-					canReadExactLocation,
+					locationPrecision,
 				},
 				syncRequest: requestStatus,
 			});

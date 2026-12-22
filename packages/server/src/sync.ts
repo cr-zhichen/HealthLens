@@ -139,6 +139,33 @@ const SyncUploadSchema = z.object({
 	backfillDone: z.boolean().optional(),
 });
 
+function sameNum(
+	a: number | null | undefined,
+	b: number | null | undefined,
+	eps = 1e-6,
+): boolean {
+	const na = a ?? null;
+	const nb = b ?? null;
+	if (na === null && nb === null) return true;
+	if (na === null || nb === null) return false;
+	return Math.abs(na - nb) <= eps;
+}
+
+function sameText(
+	a: string | null | undefined,
+	b: string | null | undefined,
+): boolean {
+	return (a ?? null) === (b ?? null);
+}
+
+function chunkArray<T>(items: readonly T[], size = 80): T[][] {
+	const out: T[][] = [];
+	for (let i = 0; i < items.length; i += size) {
+		out.push(items.slice(i, i + size));
+	}
+	return out;
+}
+
 async function runChunked(
 	db: D1Database,
 	statements: D1PreparedStatement[],
@@ -184,20 +211,10 @@ export async function handleSyncUpload(
 			ok: true,
 			deduplicated: true,
 			uploadedCount: existingBatch.record_count,
+			unchangedCount: 0,
+			dataEpoch: user.data_epoch,
 		});
 	}
-
-	// 将原始批次压缩归档到 R2，用于完整备份与无损留存
-	const monthDir = localDateInTimezone(now, user.timezone).slice(0, 7);
-	const rawKey = `raw/${user.id}/${monthDir}/${payload.batchId}.json.gz`;
-	const rawBytes = new TextEncoder().encode(JSON.stringify(payload));
-	const compressed = await gzipBytes(rawBytes);
-	await env.STORAGE.put(rawKey, compressed, {
-		httpMetadata: {
-			contentType: "application/json",
-			contentEncoding: "gzip",
-		},
-	});
 
 	// 如有高频运动详情（心率序列/户外路线），写入 R2
 	const detailKeys = new Map<string, string>();
@@ -219,12 +236,20 @@ export async function handleSyncUpload(
 
 	const stmts: D1PreparedStatement[] = [];
 	const categories = sanitizeCategories(payload.categories);
+	let unchangedCount = 0;
+	let reconcileDeletedCount = 0;
 
-	// 核对模式：清理被核对日期里不在本次上传列表中的旧日汇总、睡眠、运动与离散样本
+	// 核对模式：清理被核对日期里不在本次完整上传列表中的旧日汇总、睡眠、运动与离散样本
 	if (payload.reconcileDates.length > 0 && categories.length > 0) {
 		const dailyIncluded = new Set(
 			payload.dailyMetrics.map((m) => `${m.date}::${m.metric}`),
 		);
+		// sleep_duration 由服务端根据主睡眠派生写入，核对时须保留有效主睡眠日的该项汇总
+		for (const s of payload.sleepSessions) {
+			if (s.isPrimary !== false) {
+				dailyIncluded.add(`${s.date}::sleep_duration`);
+			}
+		}
 		const sleepDatesIncluded = new Set(
 			payload.sleepSessions.map((s) => s.date),
 		);
@@ -234,11 +259,19 @@ export async function handleSyncUpload(
 		for (const date of payload.reconcileDates) {
 			for (const cat of categories) {
 				if (cat === "sleep" && !sleepDatesIncluded.has(date)) {
-					stmts.push(
-						env.DB.prepare(
-							"UPDATE sleep_sessions SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND date = ? AND deleted_at IS NULL",
-						).bind(now, now, user.id, date),
-					);
+					const existingSleep = await env.DB.prepare(
+						"SELECT COUNT(*) AS cnt FROM sleep_sessions WHERE user_id = ? AND date = ? AND deleted_at IS NULL",
+					)
+						.bind(user.id, date)
+						.first<{ cnt: number }>();
+					if ((existingSleep?.cnt ?? 0) > 0) {
+						reconcileDeletedCount += existingSleep?.cnt ?? 0;
+						stmts.push(
+							env.DB.prepare(
+								"UPDATE sleep_sessions SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND date = ? AND deleted_at IS NULL",
+							).bind(now, now, user.id, date),
+						);
+					}
 				}
 				if (cat === "workouts") {
 					const existingWorkouts = await env.DB.prepare(
@@ -248,6 +281,7 @@ export async function handleSyncUpload(
 						.all<{ id: string }>();
 					for (const row of existingWorkouts.results) {
 						if (!workoutIdsIncluded.has(row.id)) {
+							reconcileDeletedCount++;
 							stmts.push(
 								env.DB.prepare(
 									"UPDATE workouts SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ?",
@@ -263,6 +297,7 @@ export async function handleSyncUpload(
 					.all<{ id: string }>();
 				for (const row of existingSamples.results) {
 					if (!sampleIdsIncluded.has(row.id)) {
+						reconcileDeletedCount++;
 						stmts.push(
 							env.DB.prepare(
 								"UPDATE health_samples SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ?",
@@ -277,6 +312,7 @@ export async function handleSyncUpload(
 					.all<{ metric: string }>();
 				for (const row of existingMetrics.results) {
 					if (!dailyIncluded.has(`${date}::${row.metric}`)) {
+						reconcileDeletedCount++;
 						stmts.push(
 							env.DB.prepare(
 								"DELETE FROM metric_daily WHERE user_id = ? AND date = ? AND metric = ?",
@@ -288,300 +324,768 @@ export async function handleSyncUpload(
 		}
 	}
 
-	// Upsert metric_daily
+	// 1. Diff & Upsert metric_daily（先读后写，跳过无变化行以节省 D1 写入与统计失真）
+	const dedupDaily = new Map<
+		string,
+		{ item: z.infer<typeof DailyMetricInput>; cat: CategoryId }
+	>();
 	for (const m of payload.dailyMetrics) {
 		const cat =
 			(m.category && isCategoryId(m.category) ? m.category : null) ??
 			metricCategoryOf(m.metric);
 		if (!cat) continue;
-		stmts.push(
-			env.DB.prepare(
-				`INSERT INTO metric_daily (
-					user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(user_id, date, metric) DO UPDATE SET
-					unit = excluded.unit,
-					sum_value = excluded.sum_value,
-					avg_value = excluded.avg_value,
-					min_value = excluded.min_value,
-					max_value = excluded.max_value,
-					latest_value = excluded.latest_value,
-					sample_count = excluded.sample_count,
-					updated_at = excluded.updated_at`,
-			).bind(
-				user.id,
-				m.date,
-				m.metric,
-				cat,
-				m.unit,
-				m.sum ?? null,
-				m.avg ?? null,
-				m.min ?? null,
-				m.max ?? null,
-				m.latest ?? m.avg ?? m.sum ?? null,
-				m.sampleCount,
-				now,
-			),
-		);
+		dedupDaily.set(`${m.date}::${m.metric}`, { item: m, cat });
 	}
-
-	// Upsert metric_hourly
-	for (const h of payload.hourlyMetrics) {
-		const cat =
-			(h.category && isCategoryId(h.category) ? h.category : null) ??
-			metricCategoryOf(h.metric);
-		if (!cat) continue;
-		stmts.push(
-			env.DB.prepare(
-				`INSERT INTO metric_hourly (
-					user_id, hour_start, local_date, metric, category, unit, sum_value, avg_value, min_value, max_value, sample_count, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT(user_id, hour_start, metric) DO UPDATE SET
-					unit = excluded.unit,
-					sum_value = excluded.sum_value,
-					avg_value = excluded.avg_value,
-					min_value = excluded.min_value,
-					max_value = excluded.max_value,
-					sample_count = excluded.sample_count,
-					updated_at = excluded.updated_at`,
-			).bind(
-				user.id,
-				h.hourStart,
-				h.localDate,
-				h.metric,
-				cat,
-				h.unit,
-				h.sum ?? null,
-				h.avg ?? null,
-				h.min ?? null,
-				h.max ?? null,
-				h.sampleCount,
-				now,
-			),
+	const changedDaily: Array<z.infer<typeof DailyMetricInput>> = [];
+	if (dedupDaily.size > 0) {
+		const dates = [...dedupDaily.values()].map((e) => e.item.date).sort();
+		const existingDailyRows = await env.DB.prepare(
+			`SELECT date, metric, unit, sum_value, avg_value, min_value, max_value, latest_value
+			 FROM metric_daily
+			 WHERE user_id = ? AND date >= ? AND date <= ?`,
+		)
+			.bind(user.id, dates[0], dates[dates.length - 1])
+			.all<{
+				date: string;
+				metric: string;
+				unit: string;
+				sum_value: number | null;
+				avg_value: number | null;
+				min_value: number | null;
+				max_value: number | null;
+				latest_value: number | null;
+			}>();
+		const existingDailyMap = new Map(
+			existingDailyRows.results.map((r) => [`${r.date}::${r.metric}`, r]),
 		);
-	}
-
-	// Upsert sleep_sessions（先按日期清理旧记录以支持同日主睡眠+小睡拆分覆盖），仅主睡眠写入 sleep_duration
-	const sleepDatesToReplace = new Set(payload.sleepSessions.map((s) => s.date));
-	for (const date of sleepDatesToReplace) {
-		stmts.push(
-			env.DB.prepare(
-				"DELETE FROM sleep_sessions WHERE user_id = ? AND date = ?",
-			).bind(user.id, date),
-		);
-	}
-	for (const s of payload.sleepSessions) {
-		const isPrimary = s.isPrimary !== false;
-		const sessionId = s.id
-			? `${user.id}:${s.id}`
-			: `${user.id}:sleep:${s.date}:${s.startAt}`;
-		stmts.push(
-			env.DB.prepare(
-				`INSERT INTO sleep_sessions (
-					id, user_id, date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec,
-					efficiency, avg_hr, min_hr, avg_hrv, wrist_temp_delta, respiratory_rate, breathing_disturbances,
-					stages_json, source_device_id, deleted_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-				ON CONFLICT(user_id, id) DO UPDATE SET
-					date = excluded.date,
-					is_primary = excluded.is_primary,
-					start_at = excluded.start_at,
-					end_at = excluded.end_at,
-					in_bed_sec = excluded.in_bed_sec,
-					asleep_sec = excluded.asleep_sec,
-					deep_sec = excluded.deep_sec,
-					rem_sec = excluded.rem_sec,
-					core_sec = excluded.core_sec,
-					awake_sec = excluded.awake_sec,
-					efficiency = excluded.efficiency,
-					avg_hr = excluded.avg_hr,
-					min_hr = excluded.min_hr,
-					avg_hrv = excluded.avg_hrv,
-					wrist_temp_delta = excluded.wrist_temp_delta,
-					respiratory_rate = excluded.respiratory_rate,
-					breathing_disturbances = excluded.breathing_disturbances,
-					stages_json = excluded.stages_json,
-					source_device_id = excluded.source_device_id,
-					deleted_at = NULL,
-					updated_at = excluded.updated_at`,
-			).bind(
-				sessionId,
-				user.id,
-				s.date,
-				isPrimary ? 1 : 0,
-				s.startAt,
-				s.endAt,
-				s.inBedSec,
-				s.asleepSec,
-				s.deepSec,
-				s.remSec,
-				s.coreSec,
-				s.awakeSec,
-				s.efficiency,
-				s.avgHr ?? null,
-				s.minHr ?? null,
-				s.avgHrv ?? null,
-				s.wristTempDelta ?? null,
-				s.respiratoryRate ?? null,
-				s.breathingDisturbances ?? null,
-				JSON.stringify(s.stages),
-				device.id,
-				now,
-			),
-		);
-
-		if (isPrimary) {
-			const sleepHours = Math.round((s.asleepSec / 3600) * 100) / 100;
+		for (const [key, { item: m, cat }] of dedupDaily) {
+			const resolvedLatest = m.latest ?? m.avg ?? m.sum ?? null;
+			const prev = existingDailyMap.get(key);
+			if (
+				prev &&
+				prev.unit === m.unit &&
+				sameNum(prev.sum_value, m.sum) &&
+				sameNum(prev.avg_value, m.avg) &&
+				sameNum(prev.min_value, m.min) &&
+				sameNum(prev.max_value, m.max) &&
+				sameNum(prev.latest_value, resolvedLatest)
+			) {
+				unchangedCount++;
+				continue;
+			}
+			changedDaily.push(m);
 			stmts.push(
 				env.DB.prepare(
 					`INSERT INTO metric_daily (
 						user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, updated_at
-					) VALUES (?, ?, 'sleep_duration', 'sleep', '小时', ?, ?, ?, ?, ?, 1, ?)
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(user_id, date, metric) DO UPDATE SET
+						unit = excluded.unit,
 						sum_value = excluded.sum_value,
 						avg_value = excluded.avg_value,
 						min_value = excluded.min_value,
 						max_value = excluded.max_value,
 						latest_value = excluded.latest_value,
+						sample_count = excluded.sample_count,
 						updated_at = excluded.updated_at`,
 				).bind(
 					user.id,
-					s.date,
-					sleepHours,
-					sleepHours,
-					sleepHours,
-					sleepHours,
-					sleepHours,
+					m.date,
+					m.metric,
+					cat,
+					m.unit,
+					m.sum ?? null,
+					m.avg ?? null,
+					m.min ?? null,
+					m.max ?? null,
+					resolvedLatest,
+					m.sampleCount,
 					now,
 				),
 			);
 		}
 	}
 
-	// Upsert workouts
-	for (const w of payload.workouts) {
-		const label =
-			w.activityLabel?.trim() ||
-			ACTIVITY_LABELS[w.activityType] ||
-			w.activityType;
-		const detailKey = detailKeys.get(w.id) ?? null;
-		stmts.push(
-			env.DB.prepare(
-				`INSERT INTO workouts (
-					id, user_id, activity_type, activity_label, start_at, end_at, local_date, duration_sec,
-					active_energy_kcal, total_distance_m, elevation_ascended_m, avg_hr, max_hr,
-					avg_pace_sec_per_km, avg_power_w, hr_zones_json, metadata_json, detail_r2_key,
-					source_device_id, deleted_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-				ON CONFLICT(user_id, id) DO UPDATE SET
-					activity_type = excluded.activity_type,
-					activity_label = excluded.activity_label,
-					start_at = excluded.start_at,
-					end_at = excluded.end_at,
-					local_date = excluded.local_date,
-					duration_sec = excluded.duration_sec,
-					active_energy_kcal = excluded.active_energy_kcal,
-					total_distance_m = excluded.total_distance_m,
-					elevation_ascended_m = excluded.elevation_ascended_m,
-					avg_hr = excluded.avg_hr,
-					max_hr = excluded.max_hr,
-					avg_pace_sec_per_km = excluded.avg_pace_sec_per_km,
-					avg_power_w = excluded.avg_power_w,
-					hr_zones_json = excluded.hr_zones_json,
-					metadata_json = excluded.metadata_json,
-					detail_r2_key = COALESCE(excluded.detail_r2_key, workouts.detail_r2_key),
-					deleted_at = NULL,
-					updated_at = excluded.updated_at`,
-			).bind(
-				w.id,
-				user.id,
-				w.activityType,
-				label,
-				w.startAt,
-				w.endAt,
-				w.localDate,
-				w.durationSec,
-				w.activeEnergyKcal ?? null,
-				w.totalDistanceM ?? null,
-				w.elevationAscendedM ?? null,
-				w.avgHr ?? null,
-				w.maxHr ?? null,
-				w.avgPaceSecPerKm ?? null,
-				w.avgPowerW ?? null,
-				JSON.stringify(w.hrZones),
-				JSON.stringify(w.metadata),
-				detailKey,
-				device.id,
-				now,
-			),
+	// 2. Diff & Upsert metric_hourly
+	const dedupHourly = new Map<
+		string,
+		{ item: z.infer<typeof HourlyMetricInput>; cat: CategoryId }
+	>();
+	for (const h of payload.hourlyMetrics) {
+		const cat =
+			(h.category && isCategoryId(h.category) ? h.category : null) ??
+			metricCategoryOf(h.metric);
+		if (!cat) continue;
+		dedupHourly.set(`${h.hourStart}::${h.metric}`, { item: h, cat });
+	}
+	const changedHourly: Array<z.infer<typeof HourlyMetricInput>> = [];
+	if (dedupHourly.size > 0) {
+		let minHour = Number.POSITIVE_INFINITY;
+		let maxHour = Number.NEGATIVE_INFINITY;
+		for (const { item } of dedupHourly.values()) {
+			if (item.hourStart < minHour) minHour = item.hourStart;
+			if (item.hourStart > maxHour) maxHour = item.hourStart;
+		}
+		const existingHourlyRows = await env.DB.prepare(
+			`SELECT hour_start, metric, unit, sum_value, avg_value, min_value, max_value
+			 FROM metric_hourly
+			 WHERE user_id = ? AND hour_start >= ? AND hour_start <= ?`,
+		)
+			.bind(user.id, minHour, maxHour)
+			.all<{
+				hour_start: number;
+				metric: string;
+				unit: string;
+				sum_value: number | null;
+				avg_value: number | null;
+				min_value: number | null;
+				max_value: number | null;
+			}>();
+		const existingHourlyMap = new Map(
+			existingHourlyRows.results.map((r) => [
+				`${r.hour_start}::${r.metric}`,
+				r,
+			]),
 		);
+		for (const [key, { item: h, cat }] of dedupHourly) {
+			const prev = existingHourlyMap.get(key);
+			if (
+				prev &&
+				prev.unit === h.unit &&
+				sameNum(prev.sum_value, h.sum) &&
+				sameNum(prev.avg_value, h.avg) &&
+				sameNum(prev.min_value, h.min) &&
+				sameNum(prev.max_value, h.max)
+			) {
+				unchangedCount++;
+				continue;
+			}
+			changedHourly.push(h);
+			stmts.push(
+				env.DB.prepare(
+					`INSERT INTO metric_hourly (
+						user_id, hour_start, local_date, metric, category, unit, sum_value, avg_value, min_value, max_value, sample_count, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(user_id, hour_start, metric) DO UPDATE SET
+						unit = excluded.unit,
+						sum_value = excluded.sum_value,
+						avg_value = excluded.avg_value,
+						min_value = excluded.min_value,
+						max_value = excluded.max_value,
+						sample_count = excluded.sample_count,
+						updated_at = excluded.updated_at`,
+				).bind(
+					user.id,
+					h.hourStart,
+					h.localDate,
+					h.metric,
+					cat,
+					h.unit,
+					h.sum ?? null,
+					h.avg ?? null,
+					h.min ?? null,
+					h.max ?? null,
+					h.sampleCount,
+					now,
+				),
+			);
+		}
 	}
 
-	// Upsert health_samples
+	// 3. Diff & Upsert sleep_sessions（按归属日期整天原子比对，支持主睡眠+小睡拆分且跳过无变化天）
+	const sleepByDate = new Map<
+		string,
+		Array<z.infer<typeof SleepSessionInput>>
+	>();
+	for (const s of payload.sleepSessions) {
+		const list = sleepByDate.get(s.date) ?? [];
+		list.push(s);
+		sleepByDate.set(s.date, list);
+	}
+	const changedSleeps: Array<z.infer<typeof SleepSessionInput>> = [];
+	if (sleepByDate.size > 0) {
+		const sleepDates = [...sleepByDate.keys()].sort();
+		const [existingSleepRows, existingSleepDurRows] = await Promise.all([
+			env.DB.prepare(
+				`SELECT id, date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec,
+				        efficiency, avg_hr, min_hr, avg_hrv, wrist_temp_delta, respiratory_rate, breathing_disturbances, stages_json
+				 FROM sleep_sessions
+				 WHERE user_id = ? AND date >= ? AND date <= ? AND deleted_at IS NULL`,
+			)
+				.bind(user.id, sleepDates[0], sleepDates[sleepDates.length - 1])
+				.all<{
+					id: string;
+					date: string;
+					is_primary: number;
+					start_at: number;
+					end_at: number;
+					in_bed_sec: number;
+					asleep_sec: number;
+					deep_sec: number;
+					rem_sec: number;
+					core_sec: number;
+					awake_sec: number;
+					efficiency: number;
+					avg_hr: number | null;
+					min_hr: number | null;
+					avg_hrv: number | null;
+					wrist_temp_delta: number | null;
+					respiratory_rate: number | null;
+					breathing_disturbances: number | null;
+					stages_json: string;
+				}>(),
+			env.DB.prepare(
+				`SELECT date, sum_value FROM metric_daily
+				 WHERE user_id = ? AND metric = 'sleep_duration' AND date >= ? AND date <= ?`,
+			)
+				.bind(user.id, sleepDates[0], sleepDates[sleepDates.length - 1])
+				.all<{ date: string; sum_value: number | null }>(),
+		]);
+		const existingSleepByDate = new Map<
+			string,
+			typeof existingSleepRows.results
+		>();
+		for (const row of existingSleepRows.results) {
+			const list = existingSleepByDate.get(row.date) ?? [];
+			list.push(row);
+			existingSleepByDate.set(row.date, list);
+		}
+		const existingSleepDurMap = new Map(
+			existingSleepDurRows.results.map((r) => [r.date, r.sum_value]),
+		);
+
+		for (const [date, daySessions] of sleepByDate) {
+			const normalizedIncoming = daySessions
+				.map((s) => ({
+					raw: s,
+					id: s.id
+						? `${user.id}:${s.id}`
+						: `${user.id}:sleep:${s.date}:${s.startAt}`,
+					isPrimary: s.isPrimary !== false ? 1 : 0,
+					stagesJson: JSON.stringify(s.stages),
+				}))
+				.sort((a, b) => a.id.localeCompare(b.id));
+			const prevDay = (existingSleepByDate.get(date) ?? [])
+				.slice()
+				.sort((a, b) => a.id.localeCompare(b.id));
+
+			let dayUnchanged = prevDay.length === normalizedIncoming.length;
+			if (dayUnchanged) {
+				for (let i = 0; i < normalizedIncoming.length; i++) {
+					const inc = normalizedIncoming[i];
+					const prev = prevDay[i];
+					if (
+						!inc ||
+						!prev ||
+						prev.id !== inc.id ||
+						prev.is_primary !== inc.isPrimary ||
+						prev.start_at !== inc.raw.startAt ||
+						prev.end_at !== inc.raw.endAt ||
+						prev.in_bed_sec !== inc.raw.inBedSec ||
+						prev.asleep_sec !== inc.raw.asleepSec ||
+						prev.deep_sec !== inc.raw.deepSec ||
+						prev.rem_sec !== inc.raw.remSec ||
+						prev.core_sec !== inc.raw.coreSec ||
+						prev.awake_sec !== inc.raw.awakeSec ||
+						!sameNum(prev.efficiency, inc.raw.efficiency) ||
+						!sameNum(prev.avg_hr, inc.raw.avgHr) ||
+						!sameNum(prev.min_hr, inc.raw.minHr) ||
+						!sameNum(prev.avg_hrv, inc.raw.avgHrv) ||
+						!sameNum(prev.wrist_temp_delta, inc.raw.wristTempDelta) ||
+						!sameNum(prev.respiratory_rate, inc.raw.respiratoryRate) ||
+						!sameNum(
+							prev.breathing_disturbances,
+							inc.raw.breathingDisturbances,
+						) ||
+						prev.stages_json !== inc.stagesJson
+					) {
+						dayUnchanged = false;
+						break;
+					}
+					if (inc.isPrimary === 1) {
+						const expectedHours =
+							Math.round((inc.raw.asleepSec / 3600) * 100) / 100;
+						if (!sameNum(existingSleepDurMap.get(date), expectedHours)) {
+							dayUnchanged = false;
+							break;
+						}
+					}
+				}
+			}
+
+			if (dayUnchanged) {
+				unchangedCount += daySessions.length;
+				continue;
+			}
+
+			changedSleeps.push(...daySessions);
+			stmts.push(
+				env.DB.prepare(
+					"DELETE FROM sleep_sessions WHERE user_id = ? AND date = ?",
+				).bind(user.id, date),
+			);
+			for (const inc of normalizedIncoming) {
+				const s = inc.raw;
+				stmts.push(
+					env.DB.prepare(
+						`INSERT INTO sleep_sessions (
+							id, user_id, date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec,
+							efficiency, avg_hr, min_hr, avg_hrv, wrist_temp_delta, respiratory_rate, breathing_disturbances,
+							stages_json, source_device_id, deleted_at, updated_at
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+						ON CONFLICT(user_id, id) DO UPDATE SET
+							date = excluded.date,
+							is_primary = excluded.is_primary,
+							start_at = excluded.start_at,
+							end_at = excluded.end_at,
+							in_bed_sec = excluded.in_bed_sec,
+							asleep_sec = excluded.asleep_sec,
+							deep_sec = excluded.deep_sec,
+							rem_sec = excluded.rem_sec,
+							core_sec = excluded.core_sec,
+							awake_sec = excluded.awake_sec,
+							efficiency = excluded.efficiency,
+							avg_hr = excluded.avg_hr,
+							min_hr = excluded.min_hr,
+							avg_hrv = excluded.avg_hrv,
+							wrist_temp_delta = excluded.wrist_temp_delta,
+							respiratory_rate = excluded.respiratory_rate,
+							breathing_disturbances = excluded.breathing_disturbances,
+							stages_json = excluded.stages_json,
+							source_device_id = excluded.source_device_id,
+							deleted_at = NULL,
+							updated_at = excluded.updated_at`,
+					).bind(
+						inc.id,
+						user.id,
+						s.date,
+						inc.isPrimary,
+						s.startAt,
+						s.endAt,
+						s.inBedSec,
+						s.asleepSec,
+						s.deepSec,
+						s.remSec,
+						s.coreSec,
+						s.awakeSec,
+						s.efficiency,
+						s.avgHr ?? null,
+						s.minHr ?? null,
+						s.avgHrv ?? null,
+						s.wristTempDelta ?? null,
+						s.respiratoryRate ?? null,
+						s.breathingDisturbances ?? null,
+						inc.stagesJson,
+						device.id,
+						now,
+					),
+				);
+
+				if (inc.isPrimary === 1) {
+					const sleepHours = Math.round((s.asleepSec / 3600) * 100) / 100;
+					stmts.push(
+						env.DB.prepare(
+							`INSERT INTO metric_daily (
+								user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, updated_at
+							) VALUES (?, ?, 'sleep_duration', 'sleep', '小时', ?, ?, ?, ?, ?, 1, ?)
+							ON CONFLICT(user_id, date, metric) DO UPDATE SET
+								sum_value = excluded.sum_value,
+								avg_value = excluded.avg_value,
+								min_value = excluded.min_value,
+								max_value = excluded.max_value,
+								latest_value = excluded.latest_value,
+								updated_at = excluded.updated_at`,
+						).bind(
+							user.id,
+							s.date,
+							sleepHours,
+							sleepHours,
+							sleepHours,
+							sleepHours,
+							sleepHours,
+							now,
+						),
+					);
+				}
+			}
+		}
+	}
+
+	// 4. Diff & Upsert workouts
+	const dedupWorkouts = new Map<string, z.infer<typeof WorkoutInput>>();
+	for (const w of payload.workouts) {
+		dedupWorkouts.set(w.id, w);
+	}
+	const changedWorkouts: Array<z.infer<typeof WorkoutInput>> = [];
+	if (dedupWorkouts.size > 0) {
+		const existingWorkoutMap = new Map<
+			string,
+			{
+				id: string;
+				activity_type: string;
+				activity_label: string;
+				start_at: number;
+				end_at: number;
+				local_date: string;
+				duration_sec: number;
+				active_energy_kcal: number | null;
+				total_distance_m: number | null;
+				elevation_ascended_m: number | null;
+				avg_hr: number | null;
+				max_hr: number | null;
+				avg_pace_sec_per_km: number | null;
+				avg_power_w: number | null;
+				hr_zones_json: string;
+				metadata_json: string;
+				deleted_at: number | null;
+			}
+		>();
+		for (const ids of chunkArray([...dedupWorkouts.keys()])) {
+			const placeholders = ids.map(() => "?").join(",");
+			const rows = await env.DB.prepare(
+				`SELECT id, activity_type, activity_label, start_at, end_at, local_date, duration_sec,
+				        active_energy_kcal, total_distance_m, elevation_ascended_m, avg_hr, max_hr,
+				        avg_pace_sec_per_km, avg_power_w, hr_zones_json, metadata_json, deleted_at
+				 FROM workouts
+				 WHERE user_id = ? AND id IN (${placeholders})`,
+			)
+				.bind(user.id, ...ids)
+				.all<{
+					id: string;
+					activity_type: string;
+					activity_label: string;
+					start_at: number;
+					end_at: number;
+					local_date: string;
+					duration_sec: number;
+					active_energy_kcal: number | null;
+					total_distance_m: number | null;
+					elevation_ascended_m: number | null;
+					avg_hr: number | null;
+					max_hr: number | null;
+					avg_pace_sec_per_km: number | null;
+					avg_power_w: number | null;
+					hr_zones_json: string;
+					metadata_json: string;
+					deleted_at: number | null;
+				}>();
+			for (const r of rows.results) {
+				existingWorkoutMap.set(r.id, r);
+			}
+		}
+
+		for (const w of dedupWorkouts.values()) {
+			const label =
+				w.activityLabel?.trim() ||
+				ACTIVITY_LABELS[w.activityType] ||
+				w.activityType;
+			const detailKey = detailKeys.get(w.id) ?? null;
+			const hrZonesJson = JSON.stringify(w.hrZones);
+			const metadataJson = JSON.stringify(w.metadata);
+			const prev = existingWorkoutMap.get(w.id);
+			if (
+				prev &&
+				prev.deleted_at === null &&
+				detailKey === null &&
+				prev.activity_type === w.activityType &&
+				prev.activity_label === label &&
+				prev.start_at === w.startAt &&
+				prev.end_at === w.endAt &&
+				prev.local_date === w.localDate &&
+				sameNum(prev.duration_sec, w.durationSec) &&
+				sameNum(prev.active_energy_kcal, w.activeEnergyKcal) &&
+				sameNum(prev.total_distance_m, w.totalDistanceM) &&
+				sameNum(prev.elevation_ascended_m, w.elevationAscendedM) &&
+				sameNum(prev.avg_hr, w.avgHr) &&
+				sameNum(prev.max_hr, w.maxHr) &&
+				sameNum(prev.avg_pace_sec_per_km, w.avgPaceSecPerKm) &&
+				sameNum(prev.avg_power_w, w.avgPowerW) &&
+				prev.hr_zones_json === hrZonesJson &&
+				prev.metadata_json === metadataJson
+			) {
+				unchangedCount++;
+				continue;
+			}
+			changedWorkouts.push(w);
+			stmts.push(
+				env.DB.prepare(
+					`INSERT INTO workouts (
+						id, user_id, activity_type, activity_label, start_at, end_at, local_date, duration_sec,
+						active_energy_kcal, total_distance_m, elevation_ascended_m, avg_hr, max_hr,
+						avg_pace_sec_per_km, avg_power_w, hr_zones_json, metadata_json, detail_r2_key,
+						source_device_id, deleted_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+					ON CONFLICT(user_id, id) DO UPDATE SET
+						activity_type = excluded.activity_type,
+						activity_label = excluded.activity_label,
+						start_at = excluded.start_at,
+						end_at = excluded.end_at,
+						local_date = excluded.local_date,
+						duration_sec = excluded.duration_sec,
+						active_energy_kcal = excluded.active_energy_kcal,
+						total_distance_m = excluded.total_distance_m,
+						elevation_ascended_m = excluded.elevation_ascended_m,
+						avg_hr = excluded.avg_hr,
+						max_hr = excluded.max_hr,
+						avg_pace_sec_per_km = excluded.avg_pace_sec_per_km,
+						avg_power_w = excluded.avg_power_w,
+						hr_zones_json = excluded.hr_zones_json,
+						metadata_json = excluded.metadata_json,
+						detail_r2_key = COALESCE(excluded.detail_r2_key, workouts.detail_r2_key),
+						deleted_at = NULL,
+						updated_at = excluded.updated_at`,
+				).bind(
+					w.id,
+					user.id,
+					w.activityType,
+					label,
+					w.startAt,
+					w.endAt,
+					w.localDate,
+					w.durationSec,
+					w.activeEnergyKcal ?? null,
+					w.totalDistanceM ?? null,
+					w.elevationAscendedM ?? null,
+					w.avgHr ?? null,
+					w.maxHr ?? null,
+					w.avgPaceSecPerKm ?? null,
+					w.avgPowerW ?? null,
+					hrZonesJson,
+					metadataJson,
+					detailKey,
+					device.id,
+					now,
+				),
+			);
+		}
+	}
+
+	// 5. Diff & Upsert health_samples
+	const dedupSamples = new Map<string, z.infer<typeof HealthSampleInput>>();
 	for (const sample of payload.samples) {
 		if (!isCategoryId(sample.category)) continue;
+		dedupSamples.set(sample.id, sample);
+	}
+	const changedSamples: Array<z.infer<typeof HealthSampleInput>> = [];
+	if (dedupSamples.size > 0) {
+		const existingSampleMap = new Map<
+			string,
+			{
+				id: string;
+				category: string;
+				type: string;
+				start_at: number;
+				end_at: number;
+				local_date: string;
+				value_num: number | null;
+				value_num2: number | null;
+				value_text: string | null;
+				unit: string;
+				source_name: string;
+				payload_json: string;
+				deleted_at: number | null;
+			}
+		>();
+		for (const ids of chunkArray([...dedupSamples.keys()])) {
+			const placeholders = ids.map(() => "?").join(",");
+			const rows = await env.DB.prepare(
+				`SELECT id, category, type, start_at, end_at, local_date, value_num, value_num2,
+				        value_text, unit, source_name, payload_json, deleted_at
+				 FROM health_samples
+				 WHERE user_id = ? AND id IN (${placeholders})`,
+			)
+				.bind(user.id, ...ids)
+				.all<{
+					id: string;
+					category: string;
+					type: string;
+					start_at: number;
+					end_at: number;
+					local_date: string;
+					value_num: number | null;
+					value_num2: number | null;
+					value_text: string | null;
+					unit: string;
+					source_name: string;
+					payload_json: string;
+					deleted_at: number | null;
+				}>();
+			for (const r of rows.results) {
+				existingSampleMap.set(r.id, r);
+			}
+		}
+
+		for (const sample of dedupSamples.values()) {
+			const payloadJson = JSON.stringify(sample.payload);
+			const prev = existingSampleMap.get(sample.id);
+			if (
+				prev &&
+				prev.deleted_at === null &&
+				prev.category === sample.category &&
+				prev.type === sample.type &&
+				prev.start_at === sample.startAt &&
+				prev.end_at === sample.endAt &&
+				prev.local_date === sample.localDate &&
+				sameNum(prev.value_num, sample.valueNum) &&
+				sameNum(prev.value_num2, sample.valueNum2) &&
+				sameText(prev.value_text, sample.valueText) &&
+				prev.unit === sample.unit &&
+				prev.source_name === sample.sourceName &&
+				prev.payload_json === payloadJson
+			) {
+				unchangedCount++;
+				continue;
+			}
+			changedSamples.push(sample);
+			stmts.push(
+				env.DB.prepare(
+					`INSERT INTO health_samples (
+						id, user_id, category, type, start_at, end_at, local_date,
+						value_num, value_num2, value_text, unit, source_name, payload_json, deleted_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+					ON CONFLICT(user_id, id) DO UPDATE SET
+						start_at = excluded.start_at,
+						end_at = excluded.end_at,
+						local_date = excluded.local_date,
+						value_num = excluded.value_num,
+						value_num2 = excluded.value_num2,
+						value_text = excluded.value_text,
+						unit = excluded.unit,
+						source_name = excluded.source_name,
+						payload_json = excluded.payload_json,
+						deleted_at = NULL,
+						updated_at = excluded.updated_at`,
+				).bind(
+					sample.id,
+					user.id,
+					sample.category,
+					sample.type,
+					sample.startAt,
+					sample.endAt,
+					sample.localDate,
+					sample.valueNum ?? null,
+					sample.valueNum2 ?? null,
+					sample.valueText ?? null,
+					sample.unit,
+					sample.sourceName,
+					payloadJson,
+					now,
+				),
+			);
+		}
+	}
+
+	// 6. 删除同步（tombstone）：仅对库中仍存活的记录执行软删除并计入实际删除数
+	const uniqueDelIds = [...new Set(payload.deletedIds)];
+	const effectiveDeletedIds: string[] = [];
+	if (uniqueDelIds.length > 0) {
+		const activeWorkoutIds = new Set<string>();
+		const activeSampleIds = new Set<string>();
+		for (const ids of chunkArray(uniqueDelIds)) {
+			const placeholders = ids.map(() => "?").join(",");
+			const [wRows, sRows] = await Promise.all([
+				env.DB.prepare(
+					`SELECT id FROM workouts WHERE user_id = ? AND deleted_at IS NULL AND id IN (${placeholders})`,
+				)
+					.bind(user.id, ...ids)
+					.all<{ id: string }>(),
+				env.DB.prepare(
+					`SELECT id FROM health_samples WHERE user_id = ? AND deleted_at IS NULL AND id IN (${placeholders})`,
+				)
+					.bind(user.id, ...ids)
+					.all<{ id: string }>(),
+			]);
+			for (const r of wRows.results) activeWorkoutIds.add(r.id);
+			for (const r of sRows.results) activeSampleIds.add(r.id);
+		}
+		for (const delId of uniqueDelIds) {
+			let touched = false;
+			if (activeWorkoutIds.has(delId)) {
+				touched = true;
+				stmts.push(
+					env.DB.prepare(
+						"UPDATE workouts SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+					).bind(now, now, user.id, delId),
+				);
+			}
+			if (activeSampleIds.has(delId)) {
+				touched = true;
+				stmts.push(
+					env.DB.prepare(
+						"UPDATE health_samples SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+					).bind(now, now, user.id, delId),
+				);
+			}
+			if (touched) {
+				effectiveDeletedIds.push(delId);
+			}
+		}
+	}
+
+	const changedRecords =
+		changedDaily.length +
+		changedHourly.length +
+		changedSleeps.length +
+		changedWorkouts.length +
+		changedSamples.length;
+	const effectiveDeletedCount =
+		effectiveDeletedIds.length + reconcileDeletedCount;
+	const hasEffectiveChanges =
+		changedRecords > 0 || effectiveDeletedCount > 0 || detailKeys.size > 0;
+
+	// 仅在确有实质变更或删除时才将净变更归档到 R2 并记录 sync_batches，杜绝重复空包膨胀
+	if (hasEffectiveChanges) {
+		const monthDir = localDateInTimezone(now, user.timezone).slice(0, 7);
+		const rawKey = `raw/${user.id}/${monthDir}/${payload.batchId}.json.gz`;
+		const deltaArchive = {
+			batchId: payload.batchId,
+			syncRequestId: payload.syncRequestId ?? null,
+			categories,
+			dailyMetrics: changedDaily,
+			hourlyMetrics: changedHourly,
+			sleepSessions: changedSleeps,
+			workouts: changedWorkouts,
+			samples: changedSamples,
+			deletedIds: effectiveDeletedIds,
+			reconcileDates: payload.reconcileDates,
+			...(payload.workoutDetails
+				? { workoutDetails: payload.workoutDetails }
+				: {}),
+		};
+		const rawBytes = new TextEncoder().encode(JSON.stringify(deltaArchive));
+		const compressed = await gzipBytes(rawBytes);
+		await env.STORAGE.put(rawKey, compressed, {
+			httpMetadata: {
+				contentType: "application/json",
+				contentEncoding: "gzip",
+			},
+		});
 		stmts.push(
 			env.DB.prepare(
-				`INSERT INTO health_samples (
-					id, user_id, category, type, start_at, end_at, local_date,
-					value_num, value_num2, value_text, unit, source_name, payload_json, deleted_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-				ON CONFLICT(user_id, id) DO UPDATE SET
-					start_at = excluded.start_at,
-					end_at = excluded.end_at,
-					local_date = excluded.local_date,
-					value_num = excluded.value_num,
-					value_num2 = excluded.value_num2,
-					value_text = excluded.value_text,
-					unit = excluded.unit,
-					source_name = excluded.source_name,
-					payload_json = excluded.payload_json,
-					deleted_at = NULL,
-					updated_at = excluded.updated_at`,
+				`INSERT INTO sync_batches (
+					id, user_id, device_id, sync_request_id, categories_json, record_count, deleted_count, r2_key, byte_size, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			).bind(
-				sample.id,
+				payload.batchId,
 				user.id,
-				sample.category,
-				sample.type,
-				sample.startAt,
-				sample.endAt,
-				sample.localDate,
-				sample.valueNum ?? null,
-				sample.valueNum2 ?? null,
-				sample.valueText ?? null,
-				sample.unit,
-				sample.sourceName,
-				JSON.stringify(sample.payload),
+				device.id,
+				payload.syncRequestId ?? null,
+				JSON.stringify(categories),
+				changedRecords,
+				effectiveDeletedCount,
+				rawKey,
+				compressed.byteLength,
 				now,
 			),
 		);
 	}
 
-	// 删除同步（tombstone）
-	for (const delId of payload.deletedIds) {
-		stmts.push(
-			env.DB.prepare(
-				"UPDATE workouts SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
-			).bind(now, now, user.id, delId),
-			env.DB.prepare(
-				"UPDATE health_samples SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
-			).bind(now, now, user.id, delId),
-		);
-	}
-
-	const totalRecords =
-		payload.dailyMetrics.length +
-		payload.hourlyMetrics.length +
-		payload.sleepSessions.length +
-		payload.workouts.length +
-		payload.samples.length;
-
-	// 记录批次和设备今日上传统计
+	// 记录设备同步时间与今日真实新增/变更条数
 	const today = localDateInTimezone(now, user.timezone);
 	const nextTodayCount =
 		device.today_date === today
-			? device.today_uploaded_count + totalRecords
-			: totalRecords;
+			? device.today_uploaded_count + changedRecords
+			: changedRecords;
 	const backfillProgress = payload.backfillProgress ?? device.backfill_progress;
 	const backfillDone =
 		payload.backfillDone !== undefined
@@ -591,22 +1095,6 @@ export async function handleSyncUpload(
 			: device.backfill_done;
 
 	stmts.push(
-		env.DB.prepare(
-			`INSERT INTO sync_batches (
-				id, user_id, device_id, sync_request_id, categories_json, record_count, deleted_count, r2_key, byte_size, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		).bind(
-			payload.batchId,
-			user.id,
-			device.id,
-			payload.syncRequestId ?? null,
-			JSON.stringify(categories),
-			totalRecords,
-			payload.deletedIds.length,
-			rawKey,
-			compressed.byteLength,
-			now,
-		),
 		env.DB.prepare(
 			`UPDATE devices
 			 SET last_sync_at = ?, last_seen_at = ?, today_date = ?, today_uploaded_count = ?,
@@ -624,25 +1112,43 @@ export async function handleSyncUpload(
 	);
 
 	// 完成指定的或当前待处理的同步请求
+	const syncDoneNote =
+		changedRecords === 0 && effectiveDeletedCount === 0
+			? "已完成同步（数据无新增变化）"
+			: "已完成同步";
 	if (payload.syncRequestId) {
 		stmts.push(
 			env.DB.prepare(
 				`UPDATE sync_requests
 				 SET status = 'completed', uploaded_count = ?, completed_at = ?, updated_at = ?,
-				     note = CASE WHEN delivery_mode = 'alert' THEN '解锁后自动完成' ELSE '已完成同步' END
+				     note = CASE WHEN delivery_mode = 'alert' THEN '解锁后自动完成' ELSE ? END
 				 WHERE id = ? AND user_id = ?`,
-			).bind(totalRecords, now, now, payload.syncRequestId, user.id),
+			).bind(
+				changedRecords,
+				now,
+				now,
+				syncDoneNote,
+				payload.syncRequestId,
+				user.id,
+			),
 		);
 	} else {
 		stmts.push(
 			env.DB.prepare(
 				`UPDATE sync_requests
 				 SET status = 'completed', uploaded_count = ?, completed_at = ?, updated_at = ?,
-				     note = CASE WHEN delivery_mode = 'alert' THEN '解锁后自动完成' ELSE '已完成同步' END
+				     note = CASE WHEN delivery_mode = 'alert' THEN '解锁后自动完成' ELSE ? END
 				 WHERE user_id = ? AND status IN ('silent_sent', 'notified_user', 'no_push_channel')
 				   AND requested_categories_json != '["location"]'
 				   AND created_at >= ?`,
-			).bind(totalRecords, now, now, user.id, now - 6 * 60 * 60 * 1000),
+			).bind(
+				changedRecords,
+				now,
+				now,
+				syncDoneNote,
+				user.id,
+				now - 6 * 60 * 60 * 1000,
+			),
 		);
 	}
 
@@ -651,10 +1157,12 @@ export async function handleSyncUpload(
 	return Response.json({
 		ok: true,
 		deduplicated: false,
-		uploadedCount: totalRecords,
-		deletedCount: payload.deletedIds.length,
+		uploadedCount: changedRecords,
+		unchangedCount,
+		deletedCount: effectiveDeletedCount,
 		todayUploadedCount: nextTodayCount,
 		lastSyncAt: now,
+		dataEpoch: user.data_epoch,
 	});
 }
 
@@ -691,6 +1199,7 @@ export async function handlePendingSyncRequests(
 		}>();
 
 	return Response.json({
+		dataEpoch: auth.user.data_epoch,
 		requests: results.map((r) => ({
 			id: r.id,
 			initiator: r.initiator_label,

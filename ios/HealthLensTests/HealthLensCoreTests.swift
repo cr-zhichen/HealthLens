@@ -1,4 +1,5 @@
 import CoreLocation
+import MapKit
 import XCTest
 @testable import HealthLens
 
@@ -164,9 +165,146 @@ final class HealthLensCoreTests: XCTestCase {
         )
         XCTAssertEqual(shanghai.city, "上海市")
         XCTAssertEqual(shanghai.district, "徐汇区")
-        XCTAssertEqual(shanghai.localityDetail, "漕河泾开发区")
+        XCTAssertEqual(shanghai.street, "宜山路")
+        XCTAssertEqual(shanghai.landmark, "漕河泾开发区")
+        XCTAssertEqual(shanghai.briefDetail, "漕河泾开发区")
         XCTAssertEqual(shanghai.placeLabel, "公司")
         XCTAssertEqual(shanghai.displaySummary, "上海市 徐汇区 · 公司")
+    }
+
+    func testNearbyPlaceExtractorFiltersRoundsSortsAndCapsAtFive() {
+        let centerLat = 31.1712
+        let centerLon = 121.4012
+        // 约 1° 纬度 ≈ 111,000m，每 0.0001° ≈ 11.1m
+        let candidates: [NearbyPlaceExtractor.RawCandidate] = [
+            .init(name: "漕河泾开发区", category: .park, latitude: centerLat, longitude: centerLon), // 与当前 landmark 同名，应排除
+            .init(name: "   ", category: .store, latitude: centerLat + 0.0001, longitude: centerLon), // 空名，应排除
+            .init(name: "超远商场", category: .store, latitude: centerLat + 0.0030, longitude: centerLon), // > 250m (~333m)，应排除
+            .init(name: "宜山路站", category: .publicTransport, latitude: centerLat + 0.00075, longitude: centerLon), // ~83m -> 80m
+            .init(name: "宜山路站", category: .publicTransport, latitude: centerLat + 0.00140, longitude: centerLon), // 同名较远，应去重
+            .init(name: "星巴克", category: .cafe, latitude: centerLat + 0.00035, longitude: centerLon), // ~39m -> 40m
+            .init(name: "漕河泾公园", category: .park, latitude: centerLat + 0.00110, longitude: centerLon), // ~122m -> 120m
+            .init(name: "华鑫天地", category: .store, latitude: centerLat + 0.00160, longitude: centerLon), // ~178m -> 180m
+            .init(name: "运动馆", category: .fitnessCenter, latitude: centerLat + 0.00190, longitude: centerLon), // ~211m -> 210m
+            .init(name: "第六个地标", category: nil, latitude: centerLat + 0.00210, longitude: centerLon), // ~233m，超过上限 5 条被截断
+        ]
+
+        let places = NearbyPlaceExtractor.extract(
+            from: candidates,
+            centerLatitude: centerLat,
+            centerLongitude: centerLon,
+            excludingLandmark: "漕河泾开发区"
+        )
+        XCTAssertEqual(places.count, 5)
+        XCTAssertEqual(places.map(\.name), ["星巴克", "宜山路站", "漕河泾公园", "华鑫天地", "运动馆"])
+        XCTAssertEqual(places.map(\.distanceM), [40, 80, 120, 180, 210])
+        XCTAssertEqual(places[0].category, "咖啡茶饮")
+        XCTAssertEqual(places[1].category, "公共交通")
+        XCTAssertEqual(places[2].category, "公园")
+        XCTAssertEqual(places[4].category, "运动健身")
+        XCTAssertNil(NearbyPlaceExtractor.localizedCategory(for: nil))
+    }
+
+    func testSyncAggregateFingerprinterFiltersUnchangedAndGroupsSleepAtomicallyByDate() {
+        let d1 = DailyMetricPayload(date: "2026-12-21", metric: "steps", category: "activity", unit: "步", sum: 9000, avg: nil, min: nil, max: nil, latest: 9000, sampleCount: 1)
+        let d2 = DailyMetricPayload(date: "2026-12-22", metric: "steps", category: "activity", unit: "步", sum: 3200, avg: nil, min: nil, max: nil, latest: 3200, sampleCount: 1)
+        let h1 = HourlyMetricPayload(hourStart: 1_798_000_000_000, localDate: "2026-12-22", metric: "steps", category: "activity", unit: "步", sum: 400, avg: nil, min: nil, max: nil, sampleCount: 1)
+        let primarySleep = SleepSessionPayload(
+            id: "sleep:2026-12-22:primary",
+            date: "2026-12-22",
+            isPrimary: true,
+            startAt: 1000,
+            endAt: 2000,
+            inBedSec: 25200,
+            asleepSec: 24000,
+            deepSec: 5000,
+            remSec: 5000,
+            coreSec: 14000,
+            awakeSec: 1200,
+            efficiency: 95.2,
+            avgHr: 55,
+            minHr: 48,
+            avgHrv: 60,
+            wristTempDelta: nil,
+            respiratoryRate: nil,
+            breathingDisturbances: nil,
+            stages: []
+        )
+        let napSleep = SleepSessionPayload(
+            id: "sleep:2026-12-22:nap:3000",
+            date: "2026-12-22",
+            isPrimary: false,
+            startAt: 3000,
+            endAt: 4000,
+            inBedSec: 1800,
+            asleepSec: 1800,
+            deepSec: 0,
+            remSec: 0,
+            coreSec: 1800,
+            awakeSec: 0,
+            efficiency: 100,
+            avgHr: 64,
+            minHr: 60,
+            avgHrv: nil,
+            wristTempDelta: nil,
+            respiratoryRate: nil,
+            breathingDisturbances: nil,
+            stages: []
+        )
+
+        // 首次采集全部保留
+        let first = SyncAggregateFingerprinter.filter(
+            dailyMetrics: [d1, d2],
+            hourlyMetrics: [h1],
+            sleepSessions: [primarySleep],
+            existingFingerprints: [:],
+            filterUnchanged: true
+        )
+        XCTAssertEqual(first.dailyMetrics.count, 2)
+        XCTAssertEqual(first.hourlyMetrics.count, 1)
+        XCTAssertEqual(first.sleepSessions.count, 1)
+
+        // 完全未变化时全部过滤为 0
+        let second = SyncAggregateFingerprinter.filter(
+            dailyMetrics: [d1, d2],
+            hourlyMetrics: [h1],
+            sleepSessions: [primarySleep],
+            existingFingerprints: first.updatedFingerprints,
+            filterUnchanged: true
+        )
+        XCTAssertTrue(second.dailyMetrics.isEmpty)
+        XCTAssertTrue(second.hourlyMetrics.isEmpty)
+        XCTAssertTrue(second.sleepSessions.isEmpty)
+
+        // 当天步数变化 + 同日新增午睡：仅传变化步数 + 该日完整主睡眠与午睡（原子整天），未变昨日步数跳过
+        let d2Updated = DailyMetricPayload(date: "2026-12-22", metric: "steps", category: "activity", unit: "步", sum: 3650, avg: nil, min: nil, max: nil, latest: 3650, sampleCount: 1)
+        let third = SyncAggregateFingerprinter.filter(
+            dailyMetrics: [d1, d2Updated],
+            hourlyMetrics: [h1],
+            sleepSessions: [primarySleep, napSleep],
+            existingFingerprints: first.updatedFingerprints,
+            filterUnchanged: true
+        )
+        XCTAssertEqual(third.dailyMetrics.map(\.date), ["2026-12-22"])
+        XCTAssertTrue(third.hourlyMetrics.isEmpty)
+        XCTAssertEqual(third.sleepSessions.count, 2)
+
+        // 过期键裁剪：超过 45 天的旧日期指纹自动淘汰
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let refNow = cal.date(from: DateComponents(year: 2026, month: 12, day: 22))!
+        let pruned = SyncAggregateFingerprinter.prune(
+            [
+                "d:2026-10-01:steps": "old",
+                "d:2026-12-20:steps": "fresh",
+                "s:2026-10-15": "old_sleep",
+                "s:2026-12-22": "fresh_sleep",
+            ],
+            keepingDays: 45,
+            now: refNow,
+            calendar: cal
+        )
+        XCTAssertEqual(Set(pruned.keys), ["d:2026-12-20:steps", "s:2026-12-22"])
     }
 
     func testLocationReportDeduplicatorThrottlesSignificantChangeOnly() {
@@ -237,7 +375,9 @@ final class HealthLensCoreTests: XCTestCase {
             region: "上海市",
             city: "上海市",
             district: "黄浦区",
-            localityDetail: nil,
+            street: nil,
+            landmark: nil,
+            nearbyPlaces: nil,
             placeLabel: nil,
             locationTimezone: "Asia/Shanghai"
         )
@@ -251,7 +391,9 @@ final class HealthLensCoreTests: XCTestCase {
             region: "浙江省",
             city: "杭州市",
             district: "西湖区",
-            localityDetail: nil,
+            street: nil,
+            landmark: nil,
+            nearbyPlaces: nil,
             placeLabel: nil,
             locationTimezone: "Asia/Shanghai"
         )

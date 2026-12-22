@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { base64Url, gzipBytes } from "../src/crypto.ts";
+import { ensureSchema, MIGRATIONS } from "../src/db/schema.ts";
 import { ApnsPushProvider } from "../src/push.ts";
 import { requestActiveSync } from "../src/sync.ts";
 import type { AgentGrantRow, UserRow } from "../src/types.ts";
 import {
 	createSignedInUser,
+	createSqliteD1,
 	createTestHarness,
 	parseMcpSseOrJson,
 } from "./helpers.ts";
@@ -103,7 +105,15 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 				region: "上海市",
 				city: "上海市",
 				district: "徐汇区",
-				localityDetail: "漕河泾开发区",
+				street: "宜山路",
+				landmark: "漕河泾开发区",
+				nearbyPlaces: [
+					{ name: "漕河泾公园", category: "公园", distanceM: 184 },
+					{ name: "宜山路地铁站", category: "公共交通", distanceM: 76 },
+					{ name: "星巴克", category: "咖啡茶饮", distanceM: 112 },
+					{ name: "宜山路地铁站", category: "公共交通", distanceM: 140 },
+					{ name: "华鑫天地", category: "商店", distanceM: 223 },
+				],
 				placeLabel: "公司",
 				locationTimezone: "Asia/Shanghai",
 			},
@@ -119,7 +129,11 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 					region: "上海市",
 					city: "上海市",
 					district: "徐汇区",
-					localityDetail: "漕河泾开发区",
+					street: "宜山路",
+					landmark: "漕河泾开发区",
+					nearbyPlaces: [
+						{ name: "宜山路地铁站", category: "公共交通", distanceM: 76 },
+					],
 					placeLabel: "公司",
 					locationTimezone: "Asia/Shanghai",
 				},
@@ -139,7 +153,7 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 		});
 		assert.equal(repRes.status, 200);
 
-		// 4. Key-URL agent without location forces canReadExactLocation=false
+		// 4. Key-URL agent without location forces locationPrecision="area"
 		const healthOnlyRes = await h.fetchWorker("/api/agents/key-url", {
 			method: "POST",
 			headers: {
@@ -151,7 +165,7 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 				displayName: "HealthOnly",
 				allowedCategories: ["heart"],
 				canRequestSync: true,
-				canReadExactLocation: true,
+				locationPrecision: "exact",
 			}),
 		});
 		const healthOnly = (await healthOnlyRes.json()) as {
@@ -218,7 +232,7 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 		const healthOvObj = JSON.parse(healthOv.result.content[0]?.text ?? "{}");
 		assert.equal("location" in healthOvObj, false);
 
-		// 5. Semantic-only location agent (canReadExactLocation=false) gets semantic tags, NEVER raw coords/street
+		// 5. Area-only location agent (locationPrecision="area") gets city/district/placeLabel, NEVER street/landmark/nearby/coords
 		const semRes = await h.fetchWorker("/api/agents/key-url", {
 			method: "POST",
 			headers: {
@@ -230,7 +244,7 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 				displayName: "WeatherBot",
 				allowedCategories: ["location"],
 				canRequestSync: true,
-				canReadExactLocation: false,
+				locationPrecision: "area",
 			}),
 		});
 		const semAgent = (await semRes.json()) as {
@@ -256,7 +270,7 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 		);
 		const semLoc = JSON.parse(semLocRpc.result.content[0]?.text ?? "{}");
 		assert.equal(semLoc.hasLocation, true);
-		assert.equal(semLoc.precision, "semantic");
+		assert.equal(semLoc.precision, "area");
 		assert.equal(semLoc.current.city, "上海市");
 		assert.equal(semLoc.current.district, "徐汇区");
 		assert.equal(semLoc.current.placeLabel, "公司");
@@ -266,14 +280,71 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 		assert.equal("latitude" in semLoc.current, false);
 		assert.equal("longitude" in semLoc.current, false);
 		assert.equal("horizontalAccuracyM" in semLoc.current, false);
-		assert.equal("localityDetail" in semLoc.current, false);
+		assert.equal("street" in semLoc.current, false);
+		assert.equal("landmark" in semLoc.current, false);
+		assert.equal("nearbyPlaces" in semLoc.current, false);
 		assert.equal(semLoc.recentVisits.length, 1);
 		assert.equal(semLoc.recentVisits[0].isOngoing, true);
 		assert.match(semLoc.recentVisits[0].arrivalLocal, /\+08:00$/);
 		assert.equal("latitude" in semLoc.recentVisits[0], false);
-		assert.equal("localityDetail" in semLoc.recentVisits[0], false);
+		assert.equal("street" in semLoc.recentVisits[0], false);
+		assert.equal("landmark" in semLoc.recentVisits[0], false);
+		assert.equal("nearbyPlaces" in semLoc.recentVisits[0], false);
 
-		// 6. PATCH agent to enable exact location -> exposes rounded coords & localityDetail
+		// 6a. PATCH agent to "landmark" -> exposes street, landmark & 10m-rounded sorted nearbyPlaces, NEVER raw coords
+		const patchLandmarkRes = await h.fetchWorker(`/api/agents/${semAgent.id}`, {
+			method: "PATCH",
+			headers: {
+				Origin: "https://healthlens.example.com",
+				Cookie: user.cookie,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				allowedCategories: ["location"],
+				locationPrecision: "landmark",
+			}),
+		});
+		assert.equal(patchLandmarkRes.status, 200);
+		const patchedLandmark = (await patchLandmarkRes.json()) as {
+			agent: { locationPrecision: string };
+		};
+		assert.equal(patchedLandmark.agent.locationPrecision, "landmark");
+
+		const landmarkLocRpc = await parseMcpSseOrJson(
+			await h.fetchWorker(semPath, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Accept: "application/json, text/event-stream",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 41,
+					method: "tools/call",
+					params: { name: "get_location_context", arguments: {} },
+				}),
+			}),
+		);
+		const landmarkLoc = JSON.parse(
+			landmarkLocRpc.result.content[0]?.text ?? "{}",
+		);
+		assert.equal(landmarkLoc.precision, "landmark");
+		assert.equal(landmarkLoc.current.street, "宜山路");
+		assert.equal(landmarkLoc.current.landmark, "漕河泾开发区");
+		assert.deepEqual(landmarkLoc.current.nearbyPlaces, [
+			{ name: "宜山路地铁站", category: "公共交通", distanceM: 80 },
+			{ name: "星巴克", category: "咖啡茶饮", distanceM: 110 },
+			{ name: "漕河泾公园", category: "公园", distanceM: 180 },
+			{ name: "华鑫天地", category: "商店", distanceM: 220 },
+		]);
+		assert.equal("latitude" in landmarkLoc.current, false);
+		assert.equal("longitude" in landmarkLoc.current, false);
+		assert.equal("horizontalAccuracyM" in landmarkLoc.current, false);
+		assert.equal(landmarkLoc.recentVisits[0].street, "宜山路");
+		assert.equal(landmarkLoc.recentVisits[0].landmark, "漕河泾开发区");
+		assert.equal("latitude" in landmarkLoc.recentVisits[0], false);
+
+		// 6b. PATCH agent to "exact" -> exposes rounded coords alongside street/landmark/nearbyPlaces
 		const patchExactRes = await h.fetchWorker(`/api/agents/${semAgent.id}`, {
 			method: "PATCH",
 			headers: {
@@ -283,14 +354,14 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 			},
 			body: JSON.stringify({
 				allowedCategories: ["location"],
-				canReadExactLocation: true,
+				locationPrecision: "exact",
 			}),
 		});
 		assert.equal(patchExactRes.status, 200);
 		const patched = (await patchExactRes.json()) as {
-			agent: { canReadExactLocation: boolean };
+			agent: { locationPrecision: string };
 		};
-		assert.equal(patched.agent.canReadExactLocation, true);
+		assert.equal(patched.agent.locationPrecision, "exact");
 
 		const exactLocRpc = await parseMcpSseOrJson(
 			await h.fetchWorker(semPath, {
@@ -312,10 +383,12 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 		assert.equal(exactLoc.current.latitude, 31.171235);
 		assert.equal(exactLoc.current.longitude, 121.401235);
 		assert.equal(exactLoc.current.horizontalAccuracyM, 28.4);
-		assert.equal(exactLoc.current.localityDetail, "漕河泾开发区");
+		assert.equal(exactLoc.current.street, "宜山路");
+		assert.equal(exactLoc.current.landmark, "漕河泾开发区");
+		assert.equal(exactLoc.current.nearbyPlaces.length, 4);
 		assert.equal(exactLoc.recentVisits[0].latitude, 31.171235);
 
-		// Removing location via PATCH automatically resets canReadExactLocation to false
+		// Removing location via PATCH automatically resets locationPrecision to "area"
 		const dropLocRes = await h.fetchWorker(`/api/agents/${semAgent.id}`, {
 			method: "PATCH",
 			headers: {
@@ -325,15 +398,15 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 			},
 			body: JSON.stringify({
 				allowedCategories: ["activity"],
-				canReadExactLocation: true,
+				locationPrecision: "exact",
 			}),
 		});
 		const dropped = (await dropLocRes.json()) as {
-			agent: { canReadExactLocation: boolean };
+			agent: { locationPrecision: string };
 		};
-		assert.equal(dropped.agent.canReadExactLocation, false);
+		assert.equal(dropped.agent.locationPrecision, "area");
 
-		// 7. OAuth 2.1 consent approving ONLY location (with exact coords unchecked)
+		// 7. OAuth 2.1 consent approving ONLY location with "landmark" precision (street + nearby, no coords)
 		const regRes = await h.fetchWorker("/oauth/register", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
@@ -355,7 +428,7 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 		);
 		const consentHtml = await consentRes.text();
 		assert.match(consentHtml, /允许读取位置与停留/);
-		assert.match(consentHtml, /允许读取精确坐标/);
+		assert.match(consentHtml, /街道与附近地标/);
 		const handle = /name="handle"\s+value="([^"]+)"/.exec(consentHtml)?.[1];
 		assert.ok(handle);
 		const consentCookie = (consentRes.headers.get("set-cookie") ?? "").split(
@@ -366,6 +439,7 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 		form.set("handle", handle);
 		form.set("decision", "approve");
 		form.append("category", "location");
+		form.set("locationPrecision", "landmark");
 		const approveRes = await h.fetchWorker("/authorize", {
 			method: "POST",
 			headers: {
@@ -410,8 +484,11 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 			}),
 		);
 		const oauthLocData = JSON.parse(oauthLoc.result.content[0]?.text ?? "{}");
-		assert.equal(oauthLocData.precision, "semantic");
+		assert.equal(oauthLocData.precision, "landmark");
 		assert.equal(oauthLocData.current.city, "上海市");
+		assert.equal(oauthLocData.current.street, "宜山路");
+		assert.equal(oauthLocData.current.landmark, "漕河泾开发区");
+		assert.equal(oauthLocData.current.nearbyPlaces.length, 4);
 		assert.equal("latitude" in oauthLocData.current, false);
 
 		// Pure-location OAuth client cannot read sleep
@@ -766,5 +843,77 @@ describe("Background location reporting, privacy isolation, storage limits, and 
 		});
 		assert.equal(req2.alreadyFresh, true);
 		assert.equal(sent.length, 1);
+	});
+
+	it("migrates populated v4 location and agent grant rows cleanly to Migration v5", async () => {
+		const db = createSqliteD1();
+		await db
+			.prepare(
+				`CREATE TABLE IF NOT EXISTS schema_migrations (
+					version INTEGER PRIMARY KEY,
+					applied_at INTEGER NOT NULL
+				)`,
+			)
+			.run();
+		for (const m of MIGRATIONS.filter((x) => x.version <= 4)) {
+			await db.batch([
+				...m.statements.map((sql) => db.prepare(sql)),
+				db
+					.prepare(
+						"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+					)
+					.bind(m.version, 1000),
+			]);
+		}
+
+		await db
+			.prepare(
+				`INSERT INTO users (id, username, password_hash, created_at, updated_at)
+				 VALUES ('u-v4', 'v4user', 'hash', 1000, 1000)`,
+			)
+			.run();
+		await db
+			.prepare(
+				`INSERT INTO agent_grants (id, user_id, kind, display_name, allowed_categories_json, can_read_exact_location, created_at)
+				 VALUES ('g-exact', 'u-v4', 'key_url', 'ExactBot', '["location"]', 1, 1000),
+				        ('g-area', 'u-v4', 'key_url', 'AreaBot', '["location"]', 0, 1000)`,
+			)
+			.run();
+		await db
+			.prepare(
+				`INSERT INTO location_latest (user_id, source, recorded_at, latitude, longitude, locality_detail, updated_at)
+				 VALUES ('u-v4', 'manual', 2000, 31.23, 121.47, '漕河泾开发区', 2000)`,
+			)
+			.run();
+
+		await ensureSchema(db);
+
+		const userRow = await db
+			.prepare("SELECT data_epoch FROM users WHERE id = 'u-v4'")
+			.first<{ data_epoch: number }>();
+		assert.equal(userRow?.data_epoch, 1);
+
+		const grants = await db
+			.prepare(
+				"SELECT id, location_precision FROM agent_grants WHERE user_id = 'u-v4' ORDER BY id",
+			)
+			.all<{ id: string; location_precision: string }>();
+		assert.deepEqual(grants.results, [
+			{ id: "g-area", location_precision: "area" },
+			{ id: "g-exact", location_precision: "exact" },
+		]);
+
+		const latest = await db
+			.prepare(
+				"SELECT street, landmark, nearby_places_json FROM location_latest WHERE user_id = 'u-v4'",
+			)
+			.first<{
+				street: string | null;
+				landmark: string | null;
+				nearby_places_json: string;
+			}>();
+		assert.equal(latest?.street, null);
+		assert.equal(latest?.landmark, "漕河泾开发区");
+		assert.equal(latest?.nearby_places_json, "[]");
 	});
 });

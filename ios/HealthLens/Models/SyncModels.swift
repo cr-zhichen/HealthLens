@@ -137,9 +137,11 @@ struct SyncUploadResponse: Codable {
     let ok: Bool
     let deduplicated: Bool?
     let uploadedCount: Int?
+    let unchangedCount: Int?
     let deletedCount: Int?
     let todayUploadedCount: Int?
     let lastSyncAt: Int64?
+    let dataEpoch: Int?
 }
 
 struct PendingSyncRequestItem: Codable, Identifiable {
@@ -154,6 +156,7 @@ struct PendingSyncRequestItem: Codable, Identifiable {
 }
 
 struct PendingSyncResponse: Codable {
+    let dataEpoch: Int?
     let requests: [PendingSyncRequestItem]
 }
 
@@ -344,5 +347,134 @@ enum SleepStageMerger {
         }
         total += curEnd.timeIntervalSince(curStart)
         return Int(total.rounded())
+    }
+}
+
+/// 为滚动窗口聚合项（日汇总、小时汇总、按日期整天分组的睡眠）生成稳定数值指纹，
+/// 常规增量同步时过滤未变化条目，避免每次点同步都重传数天历史聚合数据。
+enum SyncAggregateFingerprinter {
+    static let retentionDays: Int = 45
+
+    struct FilteredResult {
+        let dailyMetrics: [DailyMetricPayload]
+        let hourlyMetrics: [HourlyMetricPayload]
+        let sleepSessions: [SleepSessionPayload]
+        let updatedFingerprints: [String: String]
+    }
+
+    static func dailyKey(for item: DailyMetricPayload) -> String {
+        "d:\(item.date):\(item.metric)"
+    }
+
+    static func dailyFingerprint(for item: DailyMetricPayload) -> String {
+        "\(item.unit)|\(fmt(item.sum))|\(fmt(item.avg))|\(fmt(item.min))|\(fmt(item.max))|\(fmt(item.latest))"
+    }
+
+    static func hourlyKey(for item: HourlyMetricPayload) -> String {
+        "h:\(item.localDate):\(item.hourStart):\(item.metric)"
+    }
+
+    static func hourlyFingerprint(for item: HourlyMetricPayload) -> String {
+        "\(item.unit)|\(fmt(item.sum))|\(fmt(item.avg))|\(fmt(item.min))|\(fmt(item.max))"
+    }
+
+    static func sleepDayKey(for date: String) -> String {
+        "s:\(date)"
+    }
+
+    static func sleepDayFingerprint(for sessions: [SleepSessionPayload]) -> String {
+        sessions
+            .sorted { $0.id < $1.id }
+            .map { s in
+                let stagesSig = s.stages.map { "\($0.stage):\($0.startAt)-\($0.endAt)" }.joined(separator: ",")
+                return "\(s.id)|\(s.isPrimary ? 1 : 0)|\(s.startAt)|\(s.endAt)|\(s.inBedSec)|\(s.asleepSec)|\(s.deepSec)|\(s.remSec)|\(s.coreSec)|\(s.awakeSec)|\(fmt(s.efficiency))|\(fmt(s.avgHr))|\(fmt(s.minHr))|\(fmt(s.avgHrv))|\(fmt(s.wristTempDelta))|\(fmt(s.respiratoryRate))|\(fmt(s.breathingDisturbances))|\(stagesSig)"
+            }
+            .joined(separator: ";")
+    }
+
+    static func filter(
+        dailyMetrics: [DailyMetricPayload],
+        hourlyMetrics: [HourlyMetricPayload],
+        sleepSessions: [SleepSessionPayload],
+        existingFingerprints: [String: String],
+        filterUnchanged: Bool
+    ) -> FilteredResult {
+        var nextDaily: [DailyMetricPayload] = []
+        var nextHourly: [HourlyMetricPayload] = []
+        var nextSleeps: [SleepSessionPayload] = []
+        var updates: [String: String] = [:]
+
+        for item in dailyMetrics {
+            let key = dailyKey(for: item)
+            let fp = dailyFingerprint(for: item)
+            updates[key] = fp
+            if !filterUnchanged || existingFingerprints[key] != fp {
+                nextDaily.append(item)
+            }
+        }
+
+        for item in hourlyMetrics {
+            let key = hourlyKey(for: item)
+            let fp = hourlyFingerprint(for: item)
+            updates[key] = fp
+            if !filterUnchanged || existingFingerprints[key] != fp {
+                nextHourly.append(item)
+            }
+        }
+
+        // 睡眠按归属日期整天原子比较：同日新增午睡或补齐心率时将该日全部睡眠会话一起上传
+        let sleepByDate = Dictionary(grouping: sleepSessions, by: \.date)
+        for date in sleepByDate.keys.sorted() {
+            guard let daySessions = sleepByDate[date], !daySessions.isEmpty else { continue }
+            let key = sleepDayKey(for: date)
+            let fp = sleepDayFingerprint(for: daySessions)
+            updates[key] = fp
+            if !filterUnchanged || existingFingerprints[key] != fp {
+                nextSleeps.append(contentsOf: daySessions)
+            }
+        }
+
+        return FilteredResult(
+            dailyMetrics: nextDaily,
+            hourlyMetrics: nextHourly,
+            sleepSessions: nextSleeps,
+            updatedFingerprints: updates
+        )
+    }
+
+    static func prune(
+        _ map: [String: String],
+        keepingDays: Int = retentionDays,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [String: String] {
+        guard !map.isEmpty else { return [:] }
+        let cutoffDate = calendar.date(byAdding: .day, value: -keepingDays, to: now)
+            ?? now.addingTimeInterval(-Double(keepingDays) * 86_400)
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = calendar.timeZone
+        fmt.dateFormat = "yyyy-MM-dd"
+        let cutoffYmd = fmt.string(from: cutoffDate)
+
+        var kept: [String: String] = [:]
+        kept.reserveCapacity(map.count)
+        for (key, value) in map {
+            let parts = key.split(separator: ":", maxSplits: 2)
+            if parts.count >= 2 {
+                let ymd = String(parts[1])
+                if ymd.count == 10 && ymd < cutoffYmd {
+                    continue
+                }
+            }
+            kept[key] = value
+        }
+        return kept
+    }
+
+    private static func fmt(_ value: Double?) -> String {
+        guard let value else { return "" }
+        return String(format: "%.4f", value)
     }
 }

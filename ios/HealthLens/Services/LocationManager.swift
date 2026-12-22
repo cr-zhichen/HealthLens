@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import MapKit
 
 enum LocationAccessError: LocalizedError {
     case notAuthorized
@@ -31,7 +32,7 @@ final class LocationManager: NSObject, ObservableObject {
     private var pendingAlwaysUpgrade = false
     private var pendingLocationContinuations: [CheckedContinuation<CLLocation, Error>] = []
     private var requestTimeoutTask: Task<Void, Never>?
-    private var geocodeCache: (location: CLLocation, semantics: ResolvedLocationSemantics, at: Date)?
+    private var geocodeCache: (location: CLLocation, semantics: ResolvedLocationSemantics, hasNearby: Bool, at: Date)?
 
     private static var supportsBackgroundLocationMode: Bool {
         let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
@@ -179,12 +180,13 @@ final class LocationManager: NSObject, ObservableObject {
         }
     }
 
-    /// 手机端反地理编码为城市 / 行政区语义标签，并结合自定义围栏附加 placeLabel（内置 150m 缓存防频控）。
+    /// 手机端反地理编码为城市 / 行政区 / 街道 / 地标，并可选检索周边 250m 内最近 5 个地标（内置 150m 缓存防频控）。
     func resolveSemantics(
         for location: CLLocation,
         fences: [LocationPlaceFence],
         overridePlaceLabel: String? = nil,
-        excludingFenceId: UUID? = nil
+        excludingFenceId: UUID? = nil,
+        includeNearby: Bool = true
     ) async -> ResolvedLocationSemantics {
         let placeLabel = overridePlaceLabel ?? LocationFenceMatcher.matchLabel(
             latitude: location.coordinate.latitude,
@@ -194,6 +196,7 @@ final class LocationManager: NSObject, ObservableObject {
         )
 
         if let cache = geocodeCache,
+           (!includeNearby || cache.hasNearby),
            location.distance(from: cache.location) < 150,
            Date().timeIntervalSince(cache.at) < 12 * 3600,
            cache.semantics.city != nil {
@@ -202,18 +205,103 @@ final class LocationManager: NSObject, ObservableObject {
                 region: cache.semantics.region,
                 city: cache.semantics.city,
                 district: cache.semantics.district,
-                localityDetail: cache.semantics.localityDetail,
+                street: cache.semantics.street,
+                landmark: cache.semantics.landmark,
+                nearbyPlaces: includeNearby ? cache.semantics.nearbyPlaces : [],
                 locationTimezone: cache.semantics.locationTimezone,
                 placeLabel: placeLabel
             )
         }
 
         let placemark = await reverseGeocodeWithTimeout(location: location, timeoutSeconds: 6)
-        let extracted = PlacemarkSemanticExtractor.extract(from: placemark, placeLabel: placeLabel)
+        let base = PlacemarkSemanticExtractor.extract(from: placemark, placeLabel: placeLabel)
+
+        var nearbyPlaces: [NearbyPlacePayload] = []
+        var nearbySucceeded = false
+        if includeNearby {
+            let searchCenter = ChinaCoordinateConverter.wgs84ToGcj02(
+                latitude: location.coordinate.latitude,
+                longitude: location.coordinate.longitude,
+                isoCountryCode: placemark?.isoCountryCode
+            )
+            let nearbyResult = await fetchNearbyPlacesWithTimeout(
+                center: searchCenter,
+                radiusMeters: NearbyPlaceExtractor.defaultRadiusMeters,
+                excludingLandmark: base.landmark,
+                timeoutSeconds: 3.5
+            )
+            nearbyPlaces = nearbyResult.places
+            nearbySucceeded = nearbyResult.succeeded
+        }
+
+        let extracted = ResolvedLocationSemantics(
+            country: base.country,
+            region: base.region,
+            city: base.city,
+            district: base.district,
+            street: base.street,
+            landmark: base.landmark,
+            nearbyPlaces: nearbyPlaces,
+            locationTimezone: base.locationTimezone,
+            placeLabel: placeLabel
+        )
         if extracted.city != nil {
-            geocodeCache = (location, extracted, Date())
+            let cachedNearbyValid = includeNearby && nearbySucceeded
+            let shouldPreserveExistingNearby = !cachedNearbyValid && (geocodeCache?.hasNearby == true)
+                && (geocodeCache.map { location.distance(from: $0.location) < 150 } ?? false)
+            if !shouldPreserveExistingNearby {
+                geocodeCache = (location, extracted, cachedNearbyValid, Date())
+            }
         }
         return extracted
+    }
+
+    private func fetchNearbyPlacesWithTimeout(
+        center: CLLocationCoordinate2D,
+        radiusMeters: CLLocationDistance,
+        excludingLandmark: String?,
+        timeoutSeconds: TimeInterval
+    ) async -> (places: [NearbyPlacePayload], succeeded: Bool) {
+        let request = MKLocalPointsOfInterestRequest(center: center, radius: radiusMeters)
+        let search = MKLocalSearch(request: request)
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            let finish: @MainActor ([NearbyPlacePayload], Bool) -> Void = { items, succeeded in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: (items, succeeded))
+            }
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                search.cancel()
+                finish([], false)
+            }
+            search.start { response, error in
+                let isNoResult = (error as? MKError)?.code == .placemarkNotFound
+                let succeeded = error == nil || isNoResult
+                let candidates = (response?.mapItems ?? []).map { item in
+                    NearbyPlaceExtractor.RawCandidate(
+                        name: item.name,
+                        category: item.pointOfInterestCategory,
+                        latitude: item.placemark.coordinate.latitude,
+                        longitude: item.placemark.coordinate.longitude
+                    )
+                }
+                let extracted = NearbyPlaceExtractor.extract(
+                    from: candidates,
+                    centerLatitude: center.latitude,
+                    centerLongitude: center.longitude,
+                    radiusMeters: radiusMeters,
+                    maxItems: NearbyPlaceExtractor.maxItems,
+                    excludingLandmark: excludingLandmark
+                )
+                Task { @MainActor in
+                    timeoutTask.cancel()
+                    finish(extracted, succeeded)
+                }
+            }
+        }
     }
 
     private func reverseGeocodeWithTimeout(

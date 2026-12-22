@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import MapKit
 
 enum LocationReportSource: String, Codable, Equatable {
     case significantChange = "significant_change"
@@ -36,6 +37,12 @@ struct LocationPlaceFence: Codable, Identifiable, Equatable {
     }
 }
 
+struct NearbyPlacePayload: Codable, Equatable {
+    let name: String
+    let category: String?
+    let distanceM: Int
+}
+
 struct LocationSnapshotPayload: Codable, Equatable {
     let recordedAt: Int64
     let source: LocationReportSource
@@ -46,7 +53,9 @@ struct LocationSnapshotPayload: Codable, Equatable {
     let region: String?
     let city: String?
     let district: String?
-    let localityDetail: String?
+    let street: String?
+    let landmark: String?
+    let nearbyPlaces: [NearbyPlacePayload]?
     let placeLabel: String?
     let locationTimezone: String?
 
@@ -56,7 +65,9 @@ struct LocationSnapshotPayload: Codable, Equatable {
             region: region,
             city: city,
             district: district,
-            localityDetail: localityDetail,
+            street: street,
+            landmark: landmark,
+            nearbyPlaces: nearbyPlaces ?? [],
             locationTimezone: locationTimezone,
             placeLabel: placeLabel
         ).displaySummary
@@ -74,7 +85,9 @@ struct LocationVisitPayload: Codable, Equatable {
     let region: String?
     let city: String?
     let district: String?
-    let localityDetail: String?
+    let street: String?
+    let landmark: String?
+    let nearbyPlaces: [NearbyPlacePayload]?
     let placeLabel: String?
     let locationTimezone: String?
 }
@@ -96,9 +109,15 @@ struct ResolvedLocationSemantics: Equatable {
     let region: String?
     let city: String?
     let district: String?
-    let localityDetail: String?
+    let street: String?
+    let landmark: String?
+    let nearbyPlaces: [NearbyPlacePayload]
     let locationTimezone: String?
     let placeLabel: String?
+
+    var briefDetail: String? {
+        landmark ?? street
+    }
 
     var displaySummary: String {
         var parts: [String] = []
@@ -127,27 +146,36 @@ enum PlacemarkSemanticExtractor {
         areasOfInterest: [String]?,
         thoroughfare: String?,
         timeZoneIdentifier: String?,
-        placeLabel: String? = nil
+        placeLabel: String? = nil,
+        nearbyPlaces: [NearbyPlacePayload] = []
     ) -> ResolvedLocationSemantics {
         let resolvedCountry = clean(country)
         let resolvedRegion = clean(administrativeArea)
         // 直辖市（如上海、北京）在 CLPlacemark 中常只有 administrativeArea 而 locality 为空
         let resolvedCity = clean(locality) ?? resolvedRegion
         let resolvedDistrict = clean(subLocality)
-        let resolvedDetail = areasOfInterest?.compactMap(clean).first ?? clean(thoroughfare)
+        // 仅取路名 thoroughfare（不含 subThoroughfare 门牌号），与当前所属地标 areasOfInterest 独立拆分
+        let resolvedStreet = clean(thoroughfare)
+        let resolvedLandmark = areasOfInterest?.compactMap(clean).first
         let resolvedTz = clean(timeZoneIdentifier)
         return ResolvedLocationSemantics(
             country: resolvedCountry,
             region: resolvedRegion,
             city: resolvedCity,
             district: resolvedDistrict,
-            localityDetail: resolvedDetail,
+            street: resolvedStreet,
+            landmark: resolvedLandmark,
+            nearbyPlaces: nearbyPlaces,
             locationTimezone: resolvedTz,
             placeLabel: clean(placeLabel)
         )
     }
 
-    static func extract(from placemark: CLPlacemark?, placeLabel: String? = nil) -> ResolvedLocationSemantics {
+    static func extract(
+        from placemark: CLPlacemark?,
+        placeLabel: String? = nil,
+        nearbyPlaces: [NearbyPlacePayload] = []
+    ) -> ResolvedLocationSemantics {
         extract(
             country: placemark?.country,
             administrativeArea: placemark?.administrativeArea,
@@ -156,7 +184,8 @@ enum PlacemarkSemanticExtractor {
             areasOfInterest: placemark?.areasOfInterest,
             thoroughfare: placemark?.thoroughfare,
             timeZoneIdentifier: placemark?.timeZone?.identifier,
-            placeLabel: placeLabel
+            placeLabel: placeLabel,
+            nearbyPlaces: nearbyPlaces
         )
     }
 
@@ -165,6 +194,104 @@ enum PlacemarkSemanticExtractor {
             return nil
         }
         return trimmed
+    }
+}
+
+/// 从 MapKit 周边 POI 候选中过滤、按 10 米取整、去重排序并截取最近的最多 5 个周边地标。
+enum NearbyPlaceExtractor {
+    static let defaultRadiusMeters: Double = 250
+    static let maxItems: Int = 5
+
+    struct RawCandidate {
+        let name: String?
+        let category: MKPointOfInterestCategory?
+        let latitude: Double
+        let longitude: Double
+    }
+
+    static func extract(
+        from candidates: [RawCandidate],
+        centerLatitude: Double,
+        centerLongitude: Double,
+        radiusMeters: Double = defaultRadiusMeters,
+        maxItems: Int = maxItems,
+        excludingLandmark: String? = nil
+    ) -> [NearbyPlacePayload] {
+        guard !candidates.isEmpty, maxItems > 0 else { return [] }
+        let centerLoc = CLLocation(latitude: centerLatitude, longitude: centerLongitude)
+        let excludedKey = excludingLandmark?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        var bestByKey: [String: (payload: NearbyPlacePayload, rawDistance: Double)] = [:]
+        for item in candidates {
+            guard let rawName = item.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawName.isEmpty else {
+                continue
+            }
+            let key = rawName.lowercased()
+            if let excludedKey, !excludedKey.isEmpty, key == excludedKey {
+                continue
+            }
+            let dist = centerLoc.distance(from: CLLocation(latitude: item.latitude, longitude: item.longitude))
+            guard dist.isFinite, dist >= 0, dist <= radiusMeters else { continue }
+            // 按 10 米取整，保留距离语义同时避免多地标精确距离三角定位反推坐标
+            let roundedMeters = max(0, Int((dist / 10.0).rounded()) * 10)
+            let payload = NearbyPlacePayload(
+                name: String(rawName.prefix(64)),
+                category: localizedCategory(for: item.category),
+                distanceM: roundedMeters
+            )
+            if let prev = bestByKey[key] {
+                if dist < prev.rawDistance {
+                    bestByKey[key] = (payload, dist)
+                }
+            } else {
+                bestByKey[key] = (payload, dist)
+            }
+        }
+
+        return bestByKey.values
+            .sorted {
+                if $0.rawDistance != $1.rawDistance { return $0.rawDistance < $1.rawDistance }
+                return $0.payload.name < $1.payload.name
+            }
+            .prefix(maxItems)
+            .map(\.payload)
+    }
+
+    static func localizedCategory(for category: MKPointOfInterestCategory?) -> String? {
+        guard let category else { return nil }
+        switch category {
+        case .publicTransport:
+            return "公共交通"
+        case .airport:
+            return "机场"
+        case .park, .nationalPark:
+            return "公园"
+        case .restaurant, .foodMarket:
+            return "餐饮"
+        case .cafe, .bakery:
+            return "咖啡茶饮"
+        case .store:
+            return "商店"
+        case .hospital, .pharmacy:
+            return "医疗"
+        case .school, .university, .library:
+            return "学校文教"
+        case .hotel:
+            return "酒店"
+        case .fitnessCenter, .stadium:
+            return "运动健身"
+        case .museum, .theater, .movieTheater:
+            return "文化娱乐"
+        case .bank, .atm:
+            return "银行金融"
+        case .parking, .gasStation, .evCharger:
+            return "停车补能"
+        default:
+            return nil
+        }
     }
 }
 

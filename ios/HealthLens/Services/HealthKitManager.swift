@@ -19,6 +19,7 @@ enum HealthKitAccessError: LocalizedError {
 struct CollectedHealthBatch {
     let batch: SyncUploadBatch
     let pendingAnchors: [String: HKQueryAnchor]
+    let pendingFingerprints: [String: String]
 }
 
 final class HealthKitManager {
@@ -181,7 +182,7 @@ final class HealthKitManager {
         }
     }
 
-    /// 采集指定时间窗口内的汇总指标、睡眠、运动与离散样本；支持增量 Anchor 及删除同步。
+    /// 采集指定时间窗口内的汇总指标、睡眠、运动与离散样本；支持增量 Anchor、本地聚合指纹过滤及删除同步。
     func collectBatch(
         categories: Set<HealthCategory>,
         startDate: Date,
@@ -192,7 +193,8 @@ final class HealthKitManager {
         includeRecentHourly: Bool = true,
         reconcileDates: [String] = [],
         backfillProgress: Int? = nil,
-        backfillDone: Bool? = nil
+        backfillDone: Bool? = nil,
+        filterUnchangedAggregates: Bool = false
     ) async throws -> CollectedHealthBatch {
         guard isAvailable else { throw HealthKitAccessError.unavailable }
         #if targetEnvironment(simulator)
@@ -275,13 +277,21 @@ final class HealthKitManager {
             dailyMetrics.append(contentsOf: mindfulDaily)
         }
 
+        let filtered = SyncAggregateFingerprinter.filter(
+            dailyMetrics: dailyMetrics,
+            hourlyMetrics: hourlyMetrics,
+            sleepSessions: sleepSessions,
+            existingFingerprints: stateStore.aggregateFingerprints,
+            filterUnchanged: filterUnchangedAggregates
+        )
+
         let batch = SyncUploadBatch(
             batchId: UUID().uuidString.lowercased(),
             syncRequestId: syncRequestId,
             categories: categories.map(\.rawValue).sorted(),
-            dailyMetrics: dailyMetrics,
-            hourlyMetrics: hourlyMetrics,
-            sleepSessions: sleepSessions,
+            dailyMetrics: filtered.dailyMetrics,
+            hourlyMetrics: filtered.hourlyMetrics,
+            sleepSessions: filtered.sleepSessions,
             workouts: workouts,
             samples: samples,
             deletedIds: Array(Set(deletedIds)),
@@ -289,7 +299,11 @@ final class HealthKitManager {
             backfillProgress: backfillProgress,
             backfillDone: backfillDone
         )
-        return CollectedHealthBatch(batch: batch, pendingAnchors: pendingAnchors)
+        return CollectedHealthBatch(
+            batch: batch,
+            pendingAnchors: pendingAnchors,
+            pendingFingerprints: filtered.updatedFingerprints
+        )
     }
 
     private func queryDailyStatistics(
