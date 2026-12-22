@@ -157,15 +157,14 @@ final class APIClient {
 
     func fetchPendingSyncRequests(
         credentials: PairedCredentials
-    ) async throws -> [PendingSyncRequestItem] {
+    ) async throws -> PendingSyncResponse {
         guard let url = URL(string: "\(credentials.serverURL)/api/sync/pending") else {
             throw APIClientError.invalidURL
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("Bearer \(credentials.deviceToken)", forHTTPHeaderField: "Authorization")
-        let res: PendingSyncResponse = try await perform(req)
-        return res.requests
+        return try await perform(req)
     }
 
     func reportLocked(

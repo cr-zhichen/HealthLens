@@ -444,4 +444,245 @@ describe("Device pairing, HealthKit sync, deletion, and export", () => {
 		assert.equal(ovV2.sleep.naps?.[0]?.avgHr, 66);
 		assert.equal(ovV2.sleep.naps?.[0]?.minHr, 61);
 	});
+
+	it("skips unchanged rows on server diff, avoids empty R2 archives, counts only real deltas, and bumps dataEpoch on wipe", async () => {
+		const h = createTestHarness();
+		const user = await createSignedInUser(h, "diffuser");
+		const pair = (await (
+			await h.fetchWorker("/api/devices/pairings", {
+				method: "POST",
+				headers: {
+					Origin: "https://healthlens.example.com",
+					Cookie: user.cookie,
+				},
+			})
+		).json()) as { code: string };
+		const dev = (await (
+			await h.fetchWorker("/api/pair/exchange", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ code: pair.code, deviceName: "iPhone Diff" }),
+			})
+		).json()) as { deviceId: string; deviceToken: string };
+
+		const now = Date.now();
+		const hourStart = Math.floor(now / 3_600_000) * 3_600_000;
+		const initialPayload = {
+			categories: ["activity", "heart", "sleep"],
+			dailyMetrics: [
+				{
+					date: "2026-12-22",
+					metric: "steps",
+					unit: "步",
+					sum: 5200,
+					sampleCount: 1,
+				},
+				{
+					date: "2026-12-21",
+					metric: "steps",
+					unit: "步",
+					sum: 9100,
+					sampleCount: 1,
+				},
+			],
+			hourlyMetrics: [
+				{
+					hourStart,
+					localDate: "2026-12-22",
+					metric: "steps",
+					unit: "步",
+					sum: 420,
+					sampleCount: 1,
+				},
+			],
+			sleepSessions: [
+				{
+					id: "sleep:2026-12-22:primary",
+					date: "2026-12-22",
+					isPrimary: true,
+					startAt: now - 8 * 3600_000,
+					endAt: now - 1 * 3600_000,
+					inBedSec: 25200,
+					asleepSec: 24000,
+					coreSec: 24000,
+					efficiency: 95.2,
+					stages: [],
+				},
+			],
+		};
+
+		// 1. First upload writes all 4 records and creates 1 R2 archive + 1 sync_batches row
+		const res1 = (await (
+			await h.fetchWorker("/api/sync/upload", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${dev.deviceToken}`,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({ batchId: "diff-b1", ...initialPayload }),
+			})
+		).json()) as {
+			uploadedCount: number;
+			unchangedCount: number;
+			todayUploadedCount: number;
+			dataEpoch: number;
+		};
+		assert.equal(res1.uploadedCount, 4);
+		assert.equal(res1.unchangedCount, 0);
+		assert.equal(res1.todayUploadedCount, 4);
+		assert.equal(res1.dataEpoch, 1);
+		const r2AfterFirst = h.r2.objects.size;
+		const batchesAfterFirst = (
+			await h.env.DB.prepare(
+				"SELECT COUNT(*) AS cnt FROM sync_batches WHERE user_id = ?",
+			)
+				.bind(user.userId)
+				.first<{ cnt: number }>()
+		)?.cnt;
+		assert.equal(r2AfterFirst, 1);
+		assert.equal(batchesAfterFirst, 1);
+
+		// 2. Re-uploading identical data under a brand-new batchId writes 0 records, 0 R2 objects, 0 sync_batches
+		const res2 = (await (
+			await h.fetchWorker("/api/sync/upload", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${dev.deviceToken}`,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({ batchId: "diff-b2", ...initialPayload }),
+			})
+		).json()) as {
+			uploadedCount: number;
+			unchangedCount: number;
+			todayUploadedCount: number;
+			lastSyncAt: number;
+		};
+		assert.equal(res2.uploadedCount, 0);
+		assert.equal(res2.unchangedCount, 4);
+		assert.equal(res2.todayUploadedCount, 4);
+		assert.ok(res2.lastSyncAt > 0);
+		assert.equal(h.r2.objects.size, r2AfterFirst);
+		const batchesAfterSecond = (
+			await h.env.DB.prepare(
+				"SELECT COUNT(*) AS cnt FROM sync_batches WHERE user_id = ?",
+			)
+				.bind(user.userId)
+				.first<{ cnt: number }>()
+		)?.cnt;
+		assert.equal(batchesAfterSecond, 1);
+
+		// 3. Uploading with ONLY today's steps changed counts uploadedCount=1, unchangedCount=3, and writes 1 new R2 delta
+		const res3 = (await (
+			await h.fetchWorker("/api/sync/upload", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${dev.deviceToken}`,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					batchId: "diff-b3",
+					...initialPayload,
+					dailyMetrics: [
+						{ ...initialPayload.dailyMetrics[0], sum: 5450 },
+						initialPayload.dailyMetrics[1],
+					],
+				}),
+			})
+		).json()) as {
+			uploadedCount: number;
+			unchangedCount: number;
+			todayUploadedCount: number;
+		};
+		assert.equal(res3.uploadedCount, 1);
+		assert.equal(res3.unchangedCount, 3);
+		assert.equal(res3.todayUploadedCount, 5);
+		assert.equal(h.r2.objects.size, r2AfterFirst + 1);
+
+		// 4. Reconciling unchanged dates preserves server-derived sleep_duration and writes 0 new R2 archives
+		const r2BeforeReconcile = h.r2.objects.size;
+		const resReconcile = (await (
+			await h.fetchWorker("/api/sync/upload", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${dev.deviceToken}`,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					batchId: "diff-reconcile-4",
+					...initialPayload,
+					dailyMetrics: [
+						{ ...initialPayload.dailyMetrics[0], sum: 5450 },
+						initialPayload.dailyMetrics[1],
+					],
+					reconcileDates: ["2026-12-22"],
+				}),
+			})
+		).json()) as {
+			uploadedCount: number;
+			deletedCount: number;
+			unchangedCount: number;
+		};
+		assert.equal(resReconcile.uploadedCount, 0);
+		assert.equal(resReconcile.deletedCount, 0);
+		assert.equal(h.r2.objects.size, r2BeforeReconcile);
+		const sleepDurRow = await h.env.DB.prepare(
+			"SELECT sum_value FROM metric_daily WHERE user_id = ? AND date = '2026-12-22' AND metric = 'sleep_duration'",
+		)
+			.bind(user.userId)
+			.first<{ sum_value: number }>();
+		assert.equal(sleepDurRow?.sum_value, 6.67);
+
+		// 5. Empty heartbeat batch writes 0 R2 objects and still returns latest dataEpoch
+		const resEmpty = (await (
+			await h.fetchWorker("/api/sync/upload", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${dev.deviceToken}`,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					batchId: "diff-empty-5",
+					categories: ["activity"],
+				}),
+			})
+		).json()) as { uploadedCount: number; dataEpoch: number };
+		assert.equal(resEmpty.uploadedCount, 0);
+		assert.equal(resEmpty.dataEpoch, 1);
+		assert.equal(h.r2.objects.size, r2BeforeReconcile);
+
+		// 6. Wiping a health category increments dataEpoch so mobile clients invalidate local fingerprints
+		const wipeRes = await h.fetchWorker("/api/data/categories/activity", {
+			method: "DELETE",
+			headers: {
+				Origin: "https://healthlens.example.com",
+				Cookie: user.cookie,
+			},
+		});
+		assert.equal(wipeRes.status, 200);
+
+		const pendingRes = (await (
+			await h.fetchWorker("/api/sync/pending", {
+				headers: { Authorization: `Bearer ${dev.deviceToken}` },
+			})
+		).json()) as { dataEpoch: number };
+		assert.equal(pendingRes.dataEpoch, 2);
+
+		const resAfterWipe = (await (
+			await h.fetchWorker("/api/sync/upload", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${dev.deviceToken}`,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					batchId: "diff-after-wipe-5",
+					categories: ["activity"],
+					dailyMetrics: [initialPayload.dailyMetrics[1]],
+				}),
+			})
+		).json()) as { uploadedCount: number; dataEpoch: number };
+		assert.equal(resAfterWipe.dataEpoch, 2);
+		assert.equal(resAfterWipe.uploadedCount, 1);
+	});
 });

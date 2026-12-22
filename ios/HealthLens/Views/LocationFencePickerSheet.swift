@@ -304,7 +304,7 @@ struct LocationFencePickerSheet: View {
         do {
             let loc = try await engine.locationManager.requestSingleLocation(timeoutSeconds: timeoutSeconds)
             let wgs = loc.coordinate
-            let semantics = await engine.locationManager.resolveSemantics(for: loc, fences: [])
+            let semantics = await engine.locationManager.resolveSemantics(for: loc, fences: [], includeNearby: false)
             let isoCode = await fetchIsoCountryCode(forWgs: wgs)
             let mapCoord = ChinaCoordinateConverter.wgs84ToGcj02(
                 latitude: wgs.latitude,
@@ -314,7 +314,7 @@ struct LocationFencePickerSheet: View {
             pinnedExactWgsCoordinate = wgs
             selectedIsoCountryCode = isoCode
             moveCamera(to: mapCoord, spanMeters: max(700, radiusMeters * 3.5))
-            let detail = [semantics.city, semantics.district, semantics.localityDetail]
+            let detail = [semantics.city, semantics.district, semantics.briefDetail]
                 .compactMap { $0 }
                 .joined(separator: " ")
             selectedAddressText = detail.isEmpty ? "当前位置" : "当前位置：\(detail)"
@@ -422,7 +422,7 @@ struct LocationFencePickerSheet: View {
             }
             selectedIsoCountryCode = pm.isoCountryCode
             let semantics = PlacemarkSemanticExtractor.extract(from: pm)
-            let detail = [semantics.city, semantics.district, semantics.localityDetail]
+            let detail = [semantics.city, semantics.district, semantics.briefDetail]
                 .compactMap { $0 }
                 .joined(separator: " ")
             selectedAddressText = detail.isEmpty ? "已选定地图位置" : "已选位置：\(detail)"

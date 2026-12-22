@@ -264,6 +264,12 @@ export async function handleDataRoute(
 					userId,
 				),
 			);
+		} else {
+			stmts.push(
+				env.DB.prepare(
+					"UPDATE users SET data_epoch = data_epoch + 1, updated_at = ? WHERE id = ?",
+				).bind(Date.now(), userId),
+			);
 		}
 		await env.DB.batch(stmts);
 		return Response.json({ ok: true, deletedCategory: target });
@@ -295,6 +301,9 @@ export async function handleDataRoute(
 				userId,
 			),
 			env.DB.prepare("DELETE FROM sync_batches WHERE user_id = ?").bind(userId),
+			env.DB.prepare(
+				"UPDATE users SET data_epoch = data_epoch + 1, updated_at = ? WHERE id = ?",
+			).bind(Date.now(), userId),
 		]);
 		return Response.json({ ok: true });
 	}

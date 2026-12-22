@@ -22,6 +22,14 @@ export type CategoryId =
 	| "cycle"
 	| "location";
 
+export type LocationPrecision = "area" | "landmark" | "exact";
+
+export interface NearbyPlaceItem {
+	name: string;
+	category?: string | null;
+	distanceM: number;
+}
+
 export interface UserRow {
 	id: string;
 	username: string;
@@ -34,6 +42,7 @@ export interface UserRow {
 	dnd_start: string;
 	dnd_end: string;
 	notify_cooldown_min: number;
+	data_epoch: number;
 	created_at: number;
 	updated_at: number;
 }
@@ -73,7 +82,7 @@ export interface AgentGrantRow {
 	allowed_categories_json: string;
 	can_request_sync: number;
 	can_notify_user: number;
-	can_read_exact_location: number;
+	location_precision: LocationPrecision;
 	last_used_at: number | null;
 	last_notified_at: number | null;
 	revoked_at: number | null;
@@ -120,7 +129,9 @@ export interface LocationLatestRow {
 	region: string | null;
 	city: string | null;
 	district: string | null;
-	locality_detail: string | null;
+	street: string | null;
+	landmark: string | null;
+	nearby_places_json: string;
 	place_label: string | null;
 	location_timezone: string | null;
 	updated_at: number;
@@ -139,7 +150,9 @@ export interface LocationVisitRow {
 	region: string | null;
 	city: string | null;
 	district: string | null;
-	locality_detail: string | null;
+	street: string | null;
+	landmark: string | null;
+	nearby_places_json: string;
 	place_label: string | null;
 	location_timezone: string | null;
 	updated_at: number;

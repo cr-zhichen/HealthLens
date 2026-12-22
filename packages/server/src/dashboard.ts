@@ -42,7 +42,7 @@ export async function handleDashboardRoute(
 			CATEGORY_IDS,
 			dateParam ?? undefined,
 			Date.now(),
-			{ canReadExactLocation: true },
+			{ locationPrecision: "exact" },
 		);
 		return Response.json(data);
 	}

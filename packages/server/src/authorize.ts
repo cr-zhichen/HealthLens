@@ -5,6 +5,7 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 import { currentSession } from "./auth.ts";
 import { escapeHtml, htmlResponse, PAGE_CSP, redirect } from "./http.ts";
+import { sanitizeLocationPrecision } from "./location.ts";
 import { type AuthProps, type GrantMetadata, oauthOf } from "./oauth.ts";
 import { CATEGORIES, sanitizeCategories } from "./taxonomy.ts";
 import type { AppEnv, UserRow } from "./types.ts";
@@ -64,11 +65,10 @@ export async function handleAuthorize(
 			const canRequestSync = form.get("canRequestSync") === "on" ? 1 : 0;
 			const canNotifyUser =
 				canRequestSync === 1 && form.get("canNotifyUser") === "on" ? 1 : 0;
-			const canReadExactLocation =
-				selectedCats.includes("location") &&
-				form.get("canReadExactLocation") === "on"
-					? 1
-					: 0;
+			const locationPrecision = sanitizeLocationPrecision(
+				form.get("locationPrecision"),
+				selectedCats.includes("location"),
+			);
 
 			const approved = await oauth.approveConsent(request, handle, {
 				scope: selectedCats,
@@ -82,7 +82,7 @@ export async function handleAuthorize(
 			await env.DB.prepare(
 				`INSERT INTO agent_grants (
 					id, user_id, kind, oauth_client_id, display_name, source_domain, redirect_host,
-					allowed_categories_json, can_request_sync, can_notify_user, can_read_exact_location, created_at
+					allowed_categories_json, can_request_sync, can_notify_user, location_precision, created_at
 				) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 				.bind(
@@ -95,7 +95,7 @@ export async function handleAuthorize(
 					JSON.stringify(selectedCats),
 					canRequestSync,
 					canNotifyUser,
-					canReadExactLocation,
+					locationPrecision,
 					now,
 				)
 				.run();
@@ -259,6 +259,11 @@ function renderConsentHtml(
 	.list-row + .list-row { border-top: 1px solid var(--border); }
 	.row-title { font-size: 13px; font-weight: 500; }
 	.row-desc { font-size: 12px; color: var(--muted); }
+	.select {
+		padding: 6px 9px; border-radius: 7px; border: 1px solid var(--border);
+		background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px;
+	}
+	.select:disabled { opacity: .45; cursor: not-allowed; }
 	.buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 	.btn {
 		width: 100%; padding: 10px 14px; border-radius: 7px; font-size: 14px; font-weight: 500;
@@ -298,13 +303,17 @@ function renderConsentHtml(
 				</div>
 				<input type="checkbox" name="category" value="location" id="cb-loc" data-sensitive="1">
 			</label>
-			<label class="list-row">
+			<div class="list-row">
 				<div>
-					<div class="row-title">允许读取精确坐标</div>
-					<div class="row-desc">关闭时仅返回城市与地点标签，不返回经纬度。</div>
+					<div class="row-title">位置精度</div>
+					<div class="row-desc">前两档不返回经纬度。</div>
 				</div>
-				<input type="checkbox" name="canReadExactLocation" id="cb-exact-loc" disabled>
-			</label>
+				<select name="locationPrecision" id="sel-loc-precision" class="select" disabled>
+					<option value="area" selected>仅城市与区县</option>
+					<option value="landmark">街道与附近地标</option>
+					<option value="exact">精确坐标与地标</option>
+				</select>
+			</div>
 		</div>
 		<span class="label">同步与通知权限</span>
 		<div class="list-card">
@@ -336,7 +345,7 @@ function renderConsentHtml(
 	const healthCats = cats.filter(el => el.value !== "location");
 	const regular = healthCats.filter(el => el.dataset.sensitive !== "1");
 	const locCb = document.getElementById("cb-loc");
-	const exactLocCb = document.getElementById("cb-exact-loc");
+	const locPrecisionSel = document.getElementById("sel-loc-precision");
 	const syncCb = document.getElementById("cb-sync");
 	const notifyCb = document.getElementById("cb-notify");
 	const approveBtn = document.getElementById("btn-approve");
@@ -346,10 +355,10 @@ function renderConsentHtml(
 		const checked = cats.filter(c => c.checked).length;
 		approveBtn.disabled = checked === 0;
 		if (!locCb.checked) {
-			exactLocCb.checked = false;
-			exactLocCb.disabled = true;
+			locPrecisionSel.value = "area";
+			locPrecisionSel.disabled = true;
 		} else {
-			exactLocCb.disabled = false;
+			locPrecisionSel.disabled = false;
 		}
 		if (!syncCb.checked) {
 			notifyCb.checked = false;

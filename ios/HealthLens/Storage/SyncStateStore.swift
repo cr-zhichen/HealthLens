@@ -124,6 +124,40 @@ final class SyncStateStore {
         defaults.removeObject(forKey: prefix + "history_start_ts")
         defaults.removeObject(forKey: prefix + "history_cursor_ts")
         defaults.removeObject(forKey: prefix + "history_earliest_ts")
+        clearAggregateFingerprints()
+    }
+
+    var serverDataEpoch: Int {
+        get { defaults.integer(forKey: prefix + "server_data_epoch") }
+        set { defaults.set(newValue, forKey: prefix + "server_data_epoch") }
+    }
+
+    var aggregateFingerprints: [String: String] {
+        get {
+            guard let data = defaults.data(forKey: prefix + "agg_fingerprints"),
+                  let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+                return [:]
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: prefix + "agg_fingerprints")
+            }
+        }
+    }
+
+    func mergeAggregateFingerprints(_ updates: [String: String], now: Date = Date()) {
+        guard !updates.isEmpty else { return }
+        var merged = aggregateFingerprints
+        for (key, value) in updates {
+            merged[key] = value
+        }
+        aggregateFingerprints = SyncAggregateFingerprinter.prune(merged, now: now)
+    }
+
+    func clearAggregateFingerprints() {
+        defaults.removeObject(forKey: prefix + "agg_fingerprints")
     }
 
     var categoryLastSync: [String: Date] {

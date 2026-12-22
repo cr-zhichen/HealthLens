@@ -11,7 +11,12 @@ import {
 	metricCategoryOf,
 	parseJsonCategories,
 } from "./taxonomy.ts";
-import type { CategoryId, DeviceRow, UserRow } from "./types.ts";
+import type {
+	CategoryId,
+	DeviceRow,
+	LocationPrecision,
+	UserRow,
+} from "./types.ts";
 
 interface DailyRow {
 	date: string;
@@ -460,7 +465,7 @@ export async function getHealthOverview(
 	allowedCategories: readonly CategoryId[] = CATEGORY_IDS,
 	targetDate?: string,
 	nowMs = Date.now(),
-	opts: { canReadExactLocation?: boolean } = {},
+	opts: { locationPrecision?: LocationPrecision } = {},
 ) {
 	const allowed = new Set<CategoryId>(allowedCategories);
 	const today = targetDate ?? localDateInTimezone(nowMs, user.timezone);
@@ -727,7 +732,7 @@ export async function getHealthOverview(
 	let location: LocationContext | null = null;
 	if (allowed.has("location")) {
 		const loc = await getLocationContext(db, user, {
-			includeExact: opts.canReadExactLocation === true,
+			precision: opts.locationPrecision ?? "area",
 			includeVisits: true,
 			nowMs,
 		});
