@@ -1,6 +1,6 @@
 # 健康透镜 · HealthLens
 
-健康透镜是一个自托管、面向 AI 的个人健康数据中心。它通过原生 iOS 应用同步 Apple Health 健康数据，并在用户自己的 Cloudflare 账号中提供健康数据看板与远程 MCP 服务，让不同的 AI 应用在授权范围内查询、分析健康状态，并在数据过期时主动请求手机刷新。项目由服务端（`packages/server`）和 iOS 客户端（`ios`）组成，适合希望完全掌控个人健康数据并与 AI 持续协作的用户。
+健康透镜是一个自托管、面向 AI 的个人健康与生活上下文数据中心。它通过原生 iOS 应用按需同步 Apple Health 健康数据、位置环境、系统日历与提醒事项、系统闹钟及快捷指令信号，并在用户自己的 Cloudflare 账号中提供数据看板与远程 MCP 服务。不同的 AI 应用可在授权范围内查询健康与日程状态、在数据过期时请求手机刷新，并在获得写入授权后向手机写入日程、待办或系统级闹钟。项目由服务端（`packages/server`）和 iOS 客户端（`ios`）组成，适合希望完全掌控个人数据并与 AI 持续协作的用户。
 
 ## 服务端部署
 
@@ -27,7 +27,7 @@
 
 ## 接入 AI 应用
 
-在控制台「AI 应用」页面复制远程 MCP 地址（`https://<你的域名>/mcp`），在支持标准远程 MCP 与 OAuth 的客户端（如 Claude、ChatGPT、Gemini、Claude Code、Cursor）中添加连接，并在授权页勾选允许读取的健康分类与同步权限。
+在控制台「AI 应用」页面复制远程 MCP 地址（`https://<你的域名>/mcp`），在支持标准远程 MCP 与 OAuth 的客户端（如 Claude、ChatGPT、Gemini、Claude Code、Cursor）中添加连接，并在授权页勾选允许读取的数据分类、主动刷新权限及可选的日程与闹钟写入权限。
 
 不支持 OAuth 的客户端可在「AI 应用」页面展开「生成带密钥的专属地址」获取一次性专属连接器地址。
 
@@ -35,15 +35,15 @@
 
 在 Cloudflare Worker 的 **Variables and Secrets** 中设置以下项目：
 
-| 名称                 | 作用                                                          | 默认值                |
-| -------------------- | ------------------------------------------------------------- | --------------------- |
-| `ADMIN_KEY`          | 登录管理页 `/admin` 的管理员密钥，必填                        | 无                    |
-| `EMAIL_FROM`         | Cloudflare Email Sending 发件地址，留空关闭邮箱验证与找回密码 | 无                    |
-| `ALLOW_REGISTRATION` | 设为 `true` 且已配置 `EMAIL_FROM` 时开放邮箱自助注册          | `false`               |
-| `APNS_KEY`           | Apple 推送通知 `.p8` 私钥内容，启用 AI 主动请求同步推送时填写 | 无                    |
-| `APNS_KEY_ID`        | Apple 推送密钥 ID                                             | 无                    |
-| `APNS_TEAM_ID`       | Apple 开发者团队 ID                                           | 无                    |
-| `APNS_TOPIC`         | iOS 客户端 Bundle ID                                          | `cn.ccrui.healthlens` |
+| 名称                 | 作用                                                                          | 默认值                |
+| -------------------- | ----------------------------------------------------------------------------- | --------------------- |
+| `ADMIN_KEY`          | 登录管理页 `/admin` 的管理员密钥，必填                                        | 无                    |
+| `EMAIL_FROM`         | Cloudflare Email Sending 发件地址，留空关闭邮箱验证与找回密码                 | 无                    |
+| `ALLOW_REGISTRATION` | 设为 `true` 且已配置 `EMAIL_FROM` 时开放邮箱自助注册                          | `false`               |
+| `APNS_KEY`           | Apple 推送通知 `.p8` 私钥内容，启用 AI 主动请求同步及远程下发日程、闹钟时填写 | 无                    |
+| `APNS_KEY_ID`        | Apple 推送密钥 ID                                                             | 无                    |
+| `APNS_TEAM_ID`       | Apple 开发者团队 ID                                                           | 无                    |
+| `APNS_TOPIC`         | iOS 客户端 Bundle ID                                                          | `cn.ccrui.healthlens` |
 
 ## 更新
 

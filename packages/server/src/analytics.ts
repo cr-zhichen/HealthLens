@@ -1,4 +1,12 @@
 import {
+	getContextSignalsView,
+	getDeviceAlarmsView,
+	getMotionLatestView,
+	getScheduleSnapshotView,
+} from "./context.ts";
+import { gunzipJson } from "./crypto.ts";
+import { buildDeviceRuntimeSummary } from "./devices.ts";
+import {
 	formatLocalIso,
 	formatRelativeAge,
 	localDateInTimezone,
@@ -12,11 +20,15 @@ import {
 	parseJsonCategories,
 } from "./taxonomy.ts";
 import type {
+	AppEnv,
 	CategoryId,
 	DeviceRow,
 	LocationPrecision,
+	MedicationLogRow,
+	MedicationRow,
 	UserRow,
 } from "./types.ts";
+import { queryRecentDailyEnvironment } from "./weather.ts";
 
 interface DailyRow {
 	date: string;
@@ -87,6 +99,7 @@ interface ResolvedSleepNight {
 	avgHrv: number | null;
 	wristTempDelta: number | null;
 	respiratoryRate: number | null;
+	breathingDisturbances: number | null;
 	naps: SleepNapSummary[];
 }
 
@@ -139,6 +152,7 @@ function resolveDailySleep(
 		avgHrv: number | null;
 		wristTempDelta: number | null;
 		respiratoryRate: number | null;
+		breathingDisturbances: number | null;
 	}
 
 	const byDate = new Map<string, CandidateCluster[]>();
@@ -227,6 +241,7 @@ function resolveDailySleep(
 					avgHrv: row.avg_hrv,
 					wristTempDelta: row.wrist_temp_delta,
 					respiratoryRate: row.respiratory_rate,
+					breathingDisturbances: row.breathing_disturbances,
 				});
 			}
 		} else {
@@ -248,6 +263,7 @@ function resolveDailySleep(
 				avgHrv: row.avg_hrv,
 				wristTempDelta: row.wrist_temp_delta,
 				respiratoryRate: row.respiratory_rate,
+				breathingDisturbances: row.breathing_disturbances,
 			});
 		}
 		byDate.set(row.date, list);
@@ -307,10 +323,96 @@ function resolveDailySleep(
 			avgHrv: primary.avgHrv,
 			wristTempDelta: primary.wristTempDelta,
 			respiratoryRate: primary.respiratoryRate,
+			breathingDisturbances: primary.breathingDisturbances,
 			naps,
 		});
 	}
 	return resolved;
+}
+
+/**
+ * 以正午 12:00 为锚点，将时间戳映射到连续的 [12, 36) 小时区间，
+ * 避免 23:45 与 00:15 跨午夜计算均值与标准差时出现跳变失真。
+ */
+function unwrappedNoonHours(epochMs: number, timezone: string): number {
+	try {
+		const parts = new Intl.DateTimeFormat("en-GB", {
+			timeZone: timezone,
+			hour: "2-digit",
+			minute: "2-digit",
+			hourCycle: "h23",
+		}).formatToParts(new Date(epochMs));
+		const h = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
+		const m = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
+		const dec = h + m / 60;
+		return dec < 12 ? dec + 24 : dec;
+	} catch {
+		const dt = new Date(epochMs);
+		const dec = dt.getUTCHours() + dt.getUTCMinutes() / 60;
+		return dec < 12 ? dec + 24 : dec;
+	}
+}
+
+function formatClockFromHours(unwrappedHours: number): string {
+	const normalized = ((unwrappedHours % 24) + 24) % 24;
+	const totalMin = Math.round(normalized * 60) % 1440;
+	const hh = String(Math.floor(totalMin / 60)).padStart(2, "0");
+	const mm = String(totalMin % 60).padStart(2, "0");
+	return `${hh}:${mm}`;
+}
+
+export function computeSleepRegularity(
+	nights: ReadonlyArray<Pick<ResolvedSleepNight, "date" | "startAt" | "endAt">>,
+	timezone: string,
+) {
+	if (nights.length < 2) return null;
+	const sample = nights.slice(0, 14);
+	const bedHours = sample.map((n) => unwrappedNoonHours(n.startAt, timezone));
+	const wakeHours = sample.map((n) => unwrappedNoonHours(n.endAt, timezone));
+	const midpoints = sample.map((n) =>
+		unwrappedNoonHours(Math.round((n.startAt + n.endAt) / 2), timezone),
+	);
+
+	const bedStats = computeStats(bedHours);
+	const wakeStats = computeStats(wakeHours);
+	const midStats = computeStats(midpoints);
+
+	const weekdayMids: number[] = [];
+	const weekendMids: number[] = [];
+	for (let i = 0; i < sample.length; i++) {
+		const night = sample[i];
+		const mid = midpoints[i];
+		if (!night || mid === undefined) continue;
+		const [y, m, d] = night.date.split("-").map(Number);
+		const dow = new Date(Date.UTC(y ?? 2026, (m ?? 1) - 1, d ?? 1)).getUTCDay();
+		// date 为醒来日期：周六(6)与周日(0)早晨醒来对应周末夜睡眠
+		if (dow === 0 || dow === 6) weekendMids.push(mid);
+		else weekdayMids.push(mid);
+	}
+	const weekdayMean = computeStats(weekdayMids).mean;
+	const weekendMean = computeStats(weekendMids).mean;
+	const socialJetlagMin =
+		weekdayMids.length >= 2 &&
+		weekendMids.length >= 1 &&
+		weekdayMean !== null &&
+		weekendMean !== null
+			? Math.round((weekendMean - weekdayMean) * 60)
+			: null;
+
+	return {
+		nightsAnalyzed: sample.length,
+		avgBedtimeClock:
+			bedStats.mean !== null ? formatClockFromHours(bedStats.mean) : null,
+		avgWakeClock:
+			wakeStats.mean !== null ? formatClockFromHours(wakeStats.mean) : null,
+		avgMidpointClock:
+			midStats.mean !== null ? formatClockFromHours(midStats.mean) : null,
+		bedtimeStdDevMin:
+			bedStats.stdDev !== null ? Math.round(bedStats.stdDev * 60) : null,
+		wakeStdDevMin:
+			wakeStats.stdDev !== null ? Math.round(wakeStats.stdDev * 60) : null,
+		socialJetlagMin,
+	};
 }
 
 interface WorkoutRow {
@@ -330,6 +432,7 @@ interface WorkoutRow {
 	avg_power_w: number | null;
 	hr_zones_json: string;
 	metadata_json: string;
+	detail_r2_key?: string | null;
 }
 
 interface SampleRow {
@@ -429,6 +532,13 @@ export async function getFreshnessInfo(
 	const allowedSet = opts?.allowedCategories
 		? new Set<string>(opts.allowedCategories)
 		: null;
+	const includeTimezoneName = allowedSet === null || allowedSet.has("location");
+	const deviceRuntime = primary
+		? buildDeviceRuntimeSummary(primary, tz, {
+				includeTimezoneName,
+				nowMs,
+			})
+		: null;
 	return {
 		hasDevice: devices.length > 0,
 		primaryDeviceName: primary?.name ?? null,
@@ -437,8 +547,13 @@ export async function getFreshnessInfo(
 		ageMinutes,
 		lastSyncText: formatRelativeAge(lastSyncAt, nowMs),
 		isStale: ageMinutes === null || ageMinutes > 60,
+		...(deviceRuntime ? { deviceRuntime } : {}),
 		devices: devices.map((d) => {
 			const cats = parseJsonCategories(d.enabled_categories_json);
+			const runtime = buildDeviceRuntimeSummary(d, tz, {
+				includeTimezoneName,
+				nowMs,
+			});
 			return {
 				id: d.id,
 				name: d.name,
@@ -454,6 +569,7 @@ export async function getFreshnessInfo(
 				lastSyncAt: d.last_sync_at,
 				lastSyncLocal: formatLocalIso(d.last_sync_at, tz),
 				lastSyncText: formatRelativeAge(d.last_sync_at, nowMs),
+				...(runtime ? { runtime } : {}),
 			};
 		}),
 	};
@@ -465,7 +581,11 @@ export async function getHealthOverview(
 	allowedCategories: readonly CategoryId[] = CATEGORY_IDS,
 	targetDate?: string,
 	nowMs = Date.now(),
-	opts: { locationPrecision?: LocationPrecision } = {},
+	opts: {
+		locationPrecision?: LocationPrecision;
+		env?: AppEnv;
+		weatherFetcher?: typeof fetch;
+	} = {},
 ) {
 	const allowed = new Set<CategoryId>(allowedCategories);
 	const today = targetDate ?? localDateInTimezone(nowMs, user.timezone);
@@ -499,6 +619,7 @@ export async function getHealthOverview(
 				baselineAsleep !== null
 					? Math.round(latest.asleepSec / 60 - baselineAsleep)
 					: null;
+			const regularity = computeSleepRegularity(resolvedSleeps, user.timezone);
 			sleep = {
 				date: latest.date,
 				startAt: latest.startAt,
@@ -517,7 +638,9 @@ export async function getHealthOverview(
 				avgHrv: latest.avgHrv,
 				wristTempDelta: latest.wristTempDelta,
 				respiratoryRate: latest.respiratoryRate,
+				breathingDisturbances: latest.breathingDisturbances,
 				deltaVs30dMin: deltaMin,
+				...(regularity ? { regularity } : {}),
 				...(latest.naps.length > 0 ? { naps: latest.naps } : {}),
 			};
 		}
@@ -640,6 +763,7 @@ export async function getHealthOverview(
 				steps: Math.round(row ? (primaryValue(row) ?? 0) : 0),
 			});
 		}
+		const liveMotion = await getMotionLatestView(db, user, nowMs);
 		activity = {
 			date: targetActDate,
 			steps: todaySteps ? Math.round(primaryValue(todaySteps) ?? 0) : 0,
@@ -648,6 +772,7 @@ export async function getHealthOverview(
 			standMinutes: actVal("stand_time"),
 			distanceMeters: actVal("distance_walking_running"),
 			series7d: days7,
+			...(liveMotion ? { liveMotion } : {}),
 		};
 	}
 
@@ -728,16 +853,130 @@ export async function getHealthOverview(
 		};
 	}
 
-	// Location & Stay Context (仅当授权 location 且已有位置上报时返回)
+	// Location & Stay Context (仅当授权 location 且已有位置上报时返回；自动附带天气与空气质量)
 	let location: LocationContext | null = null;
 	if (allowed.has("location")) {
 		const loc = await getLocationContext(db, user, {
 			precision: opts.locationPrecision ?? "area",
 			includeVisits: true,
+			includeWeather: true,
+			env: opts.env,
+			weatherFetcher: opts.weatherFetcher,
 			nowMs,
 		});
 		if (loc.hasLocation) {
 			location = loc;
+		}
+	}
+
+	let medications: Record<string, unknown> | null = null;
+	if (allowed.has("medications")) {
+		const medSummary = await queryMedicationsSummary(db, user, {
+			days: 7,
+			limit: 10,
+			nowMs,
+		});
+		if (medSummary.medications.length > 0 || medSummary.logs.length > 0) {
+			medications = medSummary;
+		}
+	}
+
+	let schedule: Record<string, unknown> | null = null;
+	if (allowed.has("schedule")) {
+		const sched = await getScheduleSnapshotView(db, user, {
+			pastDays: 0,
+			futureDays: 3,
+			nowMs,
+		});
+		if (sched.events.length > 0 || sched.reminders.length > 0) {
+			schedule = {
+				eventCount: sched.eventCount,
+				incompleteReminderCount: sched.incompleteReminderCount,
+				upcomingEvents: sched.events.slice(0, 8),
+				reminders: sched.reminders.filter((r) => !r.isCompleted).slice(0, 8),
+			};
+		}
+	}
+
+	let alarms: Array<Record<string, unknown>> | null = null;
+	if (allowed.has("alarms")) {
+		const list = await getDeviceAlarmsView(db, user);
+		if (list.length > 0) alarms = list;
+	}
+
+	let signals: Array<Record<string, unknown>> | null = null;
+	if (allowed.has("signals")) {
+		const list = await getContextSignalsView(db, user, {
+			days: 3,
+			limit: 5,
+			nowMs,
+		});
+		if (list.length > 0) signals = list;
+	}
+
+	let mood: {
+		recentItems: Array<{
+			startAt: number;
+			startLocal: string | null;
+			localDate: string;
+			valence: number | null;
+			kind: string | null;
+			valenceClassification?: string;
+			labels?: string[];
+			associations?: string[];
+		}>;
+	} | null = null;
+	if (allowed.has("mindfulness")) {
+		const { results: moodRows } = await db
+			.prepare(
+				`SELECT start_at, local_date, value_num, value_text, payload_json
+				 FROM health_samples
+				 WHERE user_id = ? AND type = 'state_of_mind' AND deleted_at IS NULL AND local_date BETWEEN ? AND ?
+				 ORDER BY start_at DESC
+				 LIMIT 5`,
+			)
+			.bind(user.id, start7d, today)
+			.all<{
+				start_at: number;
+				local_date: string;
+				value_num: number | null;
+				value_text: string | null;
+				payload_json: string;
+			}>();
+		if (moodRows.length > 0) {
+			mood = {
+				recentItems: moodRows.map((r) => {
+					let details: Record<string, unknown> = {};
+					try {
+						const parsed = JSON.parse(r.payload_json);
+						if (
+							parsed &&
+							typeof parsed === "object" &&
+							!Array.isArray(parsed)
+						) {
+							details = parsed as Record<string, unknown>;
+						}
+					} catch {
+						details = {};
+					}
+					return {
+						startAt: r.start_at,
+						startLocal: formatLocalIso(r.start_at, user.timezone),
+						localDate: r.local_date,
+						valence: r.value_num !== null ? round(r.value_num, 2) : null,
+						kind: r.value_text,
+						...(typeof details.valenceClassification === "string"
+							? { valenceClassification: details.valenceClassification }
+							: {}),
+						...(Array.isArray(details.labels)
+							? { labels: details.labels.map(String) }
+							: {}),
+						...(Array.isArray(details.associations)
+							? { associations: details.associations.map(String) }
+							: {}),
+					};
+				}),
+			};
 		}
 	}
 
@@ -751,6 +990,11 @@ export async function getHealthOverview(
 		bodyAndVitals,
 		workouts,
 		location,
+		...(mood ? { mood } : {}),
+		...(medications ? { medications } : {}),
+		...(schedule ? { schedule } : {}),
+		...(alarms ? { alarms } : {}),
+		...(signals ? { signals } : {}),
 	};
 }
 
@@ -764,6 +1008,20 @@ function formatWorkout(w: WorkoutRow, timezone = "Asia/Shanghai") {
 	} catch {
 		// keep default
 	}
+	let meta: Record<string, unknown> = {};
+	try {
+		const parsed = JSON.parse(w.metadata_json);
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			meta = parsed as Record<string, unknown>;
+		}
+	} catch {
+		meta = {};
+	}
+	const numMeta = (key: string) =>
+		typeof meta[key] === "number" && Number.isFinite(meta[key])
+			? (meta[key] as number)
+			: null;
+	const effortScore = numMeta("effortScore");
 	return {
 		id: w.id,
 		activityType: w.activity_type,
@@ -787,6 +1045,27 @@ function formatWorkout(w: WorkoutRow, timezone = "Asia/Shanghai") {
 			w.avg_pace_sec_per_km !== null ? round(w.avg_pace_sec_per_km, 0) : null,
 		avgPowerW: w.avg_power_w !== null ? round(w.avg_power_w, 0) : null,
 		hrZones,
+		...(typeof meta.isIndoor === "boolean" ? { isIndoor: meta.isIndoor } : {}),
+		...(effortScore !== null ? { effortScore: round(effortScore, 1) } : {}),
+		...(typeof meta.effortSource === "string"
+			? { effortSource: meta.effortSource }
+			: {}),
+		...(numMeta("weatherTempC") !== null
+			? { weatherTempC: round(numMeta("weatherTempC") as number, 1) }
+			: {}),
+		...(numMeta("weatherHumidityPct") !== null
+			? {
+					weatherHumidityPct: round(numMeta("weatherHumidityPct") as number, 0),
+				}
+			: {}),
+		...(numMeta("avgStrideLengthM") !== null
+			? { avgStrideLengthM: round(numMeta("avgStrideLengthM") as number, 2) }
+			: {}),
+		...(numMeta("avgCadenceSpm") !== null
+			? { avgCadenceSpm: round(numMeta("avgCadenceSpm") as number, 0) }
+			: {}),
+		...(typeof meta.hasRoute === "boolean" ? { hasRoute: meta.hasRoute } : {}),
+		hasDetail: Boolean(w.detail_r2_key),
 	};
 }
 
@@ -991,6 +1270,7 @@ export async function analyzeSleep(
 				)
 			: null;
 
+	const regularity = computeSleepRegularity(resolved, user.timezone);
 	return {
 		startDate: start,
 		endDate: end,
@@ -1006,6 +1286,12 @@ export async function analyzeSleep(
 			avgOvernightHrv: computeStats(
 				resolved.map((s) => s.avgHrv).filter((v): v is number => v !== null),
 			).mean,
+			avgRespiratoryRate: computeStats(
+				resolved
+					.map((s) => s.respiratoryRate)
+					.filter((v): v is number => v !== null),
+			).mean,
+			...(regularity ? { regularity } : {}),
 		},
 		nights: resolved.map((s) => ({
 			date: s.date,
@@ -1024,6 +1310,8 @@ export async function analyzeSleep(
 			minHr: s.minHr,
 			avgHrv: s.avgHrv,
 			wristTempDelta: s.wristTempDelta,
+			respiratoryRate: s.respiratoryRate,
+			breathingDisturbances: s.breathingDisturbances,
 			...(s.naps.length > 0 ? { naps: s.naps } : {}),
 		})),
 	};
@@ -1104,6 +1392,13 @@ export async function analyzeWorkouts(
 				}>();
 
 	const formatted = results.map((w) => formatWorkout(w, user.timezone));
+	const efforts = formatted
+		.map((w) => ("effortScore" in w ? (w.effortScore as number) : null))
+		.filter((v): v is number => v !== null);
+	const loadSum = formatted.reduce((acc, w) => {
+		const eff = "effortScore" in w ? (w.effortScore as number) : null;
+		return eff !== null ? acc + eff * w.durationMin : acc;
+	}, 0);
 
 	return {
 		startDate: start,
@@ -1122,6 +1417,12 @@ export async function analyzeWorkouts(
 				summaryRow?.mean_hr !== null && summaryRow?.mean_hr !== undefined
 					? round(summaryRow.mean_hr, 2)
 					: null,
+			...(efforts.length > 0
+				? {
+						avgEffortScore: computeStats(efforts).mean,
+						totalTrainingLoad: Math.round(loadSum),
+					}
+				: {}),
 		},
 		workouts: formatted,
 	};
@@ -1303,20 +1604,206 @@ export async function queryHealthRecords(
 		ok: true as const,
 		startDate: start,
 		endDate: end,
-		records: results.map((r) => ({
-			id: r.id,
-			category: r.category,
-			type: r.type,
-			startAt: r.start_at,
-			startLocal: formatLocalIso(r.start_at, user.timezone),
-			endAt: r.end_at,
-			endLocal: formatLocalIso(r.end_at, user.timezone),
-			localDate: r.local_date,
-			value: r.value_num,
-			secondaryValue: r.value_num2,
-			label: r.value_text,
-			unit: r.unit,
-			sourceName: r.source_name,
+		records: results.map((r) => {
+			let details: Record<string, unknown> | null = null;
+			if (r.payload_json && r.payload_json !== "{}") {
+				try {
+					const parsed = JSON.parse(r.payload_json);
+					if (
+						parsed &&
+						typeof parsed === "object" &&
+						!Array.isArray(parsed) &&
+						Object.keys(parsed).length > 0
+					) {
+						details = parsed as Record<string, unknown>;
+					}
+				} catch {
+					details = null;
+				}
+			}
+			return {
+				id: r.id,
+				category: r.category,
+				type: r.type,
+				startAt: r.start_at,
+				startLocal: formatLocalIso(r.start_at, user.timezone),
+				endAt: r.end_at,
+				endLocal: formatLocalIso(r.end_at, user.timezone),
+				localDate: r.local_date,
+				value: r.value_num,
+				secondaryValue: r.value_num2,
+				label: r.value_text,
+				unit: r.unit,
+				sourceName: r.source_name,
+				...(details ? { details } : {}),
+			};
+		}),
+	};
+}
+
+export async function getWorkoutDetail(
+	db: D1Database,
+	storage: R2Bucket,
+	user: UserRow,
+	workoutId: string,
+) {
+	const row = await db
+		.prepare(
+			"SELECT * FROM workouts WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+		)
+		.bind(user.id, workoutId)
+		.first<WorkoutRow>();
+	if (!row) return null;
+
+	let detail: unknown = null;
+	if (row.detail_r2_key) {
+		const obj = await storage.get(row.detail_r2_key);
+		if (obj) {
+			try {
+				detail = await gunzipJson(await obj.arrayBuffer());
+			} catch {
+				detail = null;
+			}
+		}
+	}
+
+	return {
+		workout: formatWorkout(row, user.timezone),
+		detail,
+	};
+}
+
+export async function queryMedicationsSummary(
+	db: D1Database,
+	user: UserRow,
+	opts: {
+		days?: number;
+		limit?: number;
+		includeArchived?: boolean;
+		nowMs?: number;
+	} = {},
+) {
+	const now = opts.nowMs ?? Date.now();
+	const end = localDateInTimezone(now, user.timezone);
+	const days = Math.min(365, Math.max(1, opts.days ?? 30));
+	const start = shiftDate(end, -(days - 1));
+	const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
+
+	const [medRes, logRes] = await Promise.all([
+		db
+			.prepare(
+				opts.includeArchived
+					? "SELECT * FROM medications WHERE user_id = ? AND deleted_at IS NULL ORDER BY is_archived ASC, display_name ASC"
+					: "SELECT * FROM medications WHERE user_id = ? AND deleted_at IS NULL AND is_archived = 0 ORDER BY display_name ASC",
+			)
+			.bind(user.id)
+			.all<MedicationRow>(),
+		db
+			.prepare(
+				`SELECT * FROM medication_logs
+				 WHERE user_id = ? AND deleted_at IS NULL AND local_date BETWEEN ? AND ?
+				 ORDER BY logged_at DESC
+				 LIMIT ?`,
+			)
+			.bind(user.id, start, end, limit)
+			.all<MedicationLogRow>(),
+	]);
+
+	let takenCount = 0;
+	let skippedCount = 0;
+	let snoozedCount = 0;
+	for (const l of logRes.results) {
+		if (l.status === "taken") takenCount++;
+		else if (l.status === "skipped") skippedCount++;
+		else if (l.status === "snoozed") snoozedCount++;
+	}
+	const denominator = takenCount + skippedCount;
+	const adherencePct =
+		denominator > 0 ? round((takenCount / denominator) * 100, 1) : null;
+
+	return {
+		startDate: start,
+		endDate: end,
+		summary: {
+			activeCount: medRes.results.filter((m) => m.is_archived === 0).length,
+			takenCount,
+			skippedCount,
+			snoozedCount,
+			adherencePct,
+		},
+		medications: medRes.results.map((m) => ({
+			id: m.id,
+			displayName: m.display_name,
+			nickname: m.nickname,
+			generalForm: m.general_form,
+			isArchived: m.is_archived === 1,
+			hasSchedule: m.has_schedule === 1,
+		})),
+		logs: logRes.results.map((l) => ({
+			id: l.id,
+			medicationId: l.medication_id,
+			medicationName: l.medication_name,
+			status: l.status,
+			scheduleType: l.schedule_type,
+			scheduledAt: l.scheduled_at,
+			scheduledLocal: formatLocalIso(l.scheduled_at, user.timezone),
+			loggedAt: l.logged_at,
+			loggedLocal: formatLocalIso(l.logged_at, user.timezone),
+			localDate: l.local_date,
+			doseQuantity: l.dose_quantity,
+			scheduledQuantity: l.scheduled_quantity,
+			unit: l.unit,
 		})),
 	};
+}
+
+export async function getDailyContextSummary(
+	db: D1Database,
+	user: UserRow,
+	allowedCategories: readonly CategoryId[],
+	opts: {
+		pastDays?: number;
+		futureDays?: number;
+		envDays?: number;
+		signalDays?: number;
+		nowMs?: number;
+	} = {},
+) {
+	const allowed = new Set<CategoryId>(allowedCategories);
+	const now = opts.nowMs ?? Date.now();
+	const out: Record<string, unknown> = {
+		date: localDateInTimezone(now, user.timezone),
+		timezone: user.timezone,
+	};
+
+	if (allowed.has("schedule")) {
+		out.schedule = await getScheduleSnapshotView(db, user, {
+			pastDays: opts.pastDays ?? 7,
+			futureDays: opts.futureDays ?? 7,
+			nowMs: now,
+		});
+	}
+	if (allowed.has("alarms")) {
+		out.alarms = await getDeviceAlarmsView(db, user);
+	}
+	if (allowed.has("signals")) {
+		out.signals = await getContextSignalsView(db, user, {
+			days: opts.signalDays ?? 7,
+			limit: 30,
+			nowMs: now,
+		});
+	}
+	if (allowed.has("activity")) {
+		const motion = await getMotionLatestView(db, user, now);
+		if (motion) out.motion = motion;
+	}
+	if (allowed.has("location")) {
+		out.dailyEnvironment = await queryRecentDailyEnvironment(
+			db,
+			user,
+			opts.envDays ?? 7,
+			now,
+		);
+	}
+	return out;
 }

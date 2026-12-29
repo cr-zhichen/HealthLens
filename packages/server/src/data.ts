@@ -65,37 +65,89 @@ export async function handleDataRoute(
 				? "1970-01-01"
 				: shiftDate(today, -(range === "1y" ? 364 : range === "90d" ? 89 : 29));
 
-		const [metrics, sleeps, workouts, samples, latestLocation, locationVisits] =
-			await Promise.all([
-				env.DB.prepare(
-					"SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count FROM metric_daily WHERE user_id = ? AND date >= ? ORDER BY date DESC, metric ASC",
-				)
-					.bind(userId, startDate)
-					.all(),
-				env.DB.prepare(
-					"SELECT date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL AND date >= ? ORDER BY date DESC, is_primary DESC",
-				)
-					.bind(userId, startDate)
-					.all(),
-				env.DB.prepare(
-					"SELECT id, local_date, activity_type, activity_label, start_at, end_at, duration_sec, active_energy_kcal, total_distance_m, avg_hr, max_hr FROM workouts WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
-				)
-					.bind(userId, startDate)
-					.all(),
-				env.DB.prepare(
-					"SELECT id, local_date, category, type, start_at, value_num, value_num2, value_text, unit FROM health_samples WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
-				)
-					.bind(userId, startDate)
-					.all(),
-				env.DB.prepare("SELECT * FROM location_latest WHERE user_id = ?")
-					.bind(userId)
-					.first(),
-				env.DB.prepare(
-					"SELECT * FROM location_visits WHERE user_id = ? ORDER BY arrival_at DESC",
-				)
-					.bind(userId)
-					.all(),
-			]);
+		const [
+			metrics,
+			sleeps,
+			workouts,
+			samples,
+			latestLocation,
+			locationVisits,
+			environmentDaily,
+			motionLatest,
+			medications,
+			medicationLogs,
+			calendarEvents,
+			reminderItems,
+			deviceAlarms,
+			contextSignals,
+		] = await Promise.all([
+			env.DB.prepare(
+				"SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count FROM metric_daily WHERE user_id = ? AND date >= ? ORDER BY date DESC, metric ASC",
+			)
+				.bind(userId, startDate)
+				.all(),
+			env.DB.prepare(
+				"SELECT date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv, respiratory_rate, breathing_disturbances FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL AND date >= ? ORDER BY date DESC, is_primary DESC",
+			)
+				.bind(userId, startDate)
+				.all(),
+			env.DB.prepare(
+				"SELECT id, local_date, activity_type, activity_label, start_at, end_at, duration_sec, active_energy_kcal, total_distance_m, elevation_ascended_m, avg_hr, max_hr, avg_power_w, metadata_json FROM workouts WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
+			)
+				.bind(userId, startDate)
+				.all(),
+			env.DB.prepare(
+				"SELECT id, local_date, category, type, start_at, value_num, value_num2, value_text, unit, payload_json FROM health_samples WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
+			)
+				.bind(userId, startDate)
+				.all(),
+			env.DB.prepare("SELECT * FROM location_latest WHERE user_id = ?")
+				.bind(userId)
+				.first(),
+			env.DB.prepare(
+				"SELECT * FROM location_visits WHERE user_id = ? ORDER BY arrival_at DESC",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM environment_daily WHERE user_id = ? AND date >= ? ORDER BY date DESC",
+			)
+				.bind(userId, startDate)
+				.all(),
+			env.DB.prepare("SELECT * FROM motion_latest WHERE user_id = ?")
+				.bind(userId)
+				.first(),
+			env.DB.prepare(
+				"SELECT * FROM medications WHERE user_id = ? AND deleted_at IS NULL",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM medication_logs WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY logged_at DESC",
+			)
+				.bind(userId, startDate)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM calendar_events WHERE user_id = ? AND local_date >= ? ORDER BY start_at ASC",
+			)
+				.bind(userId, startDate)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM reminder_items WHERE user_id = ? ORDER BY is_completed ASC, due_at ASC",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM device_alarms WHERE user_id = ? ORDER BY updated_at DESC",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM context_signals WHERE user_id = ? AND local_date >= ? ORDER BY recorded_at DESC",
+			)
+				.bind(userId, startDate)
+				.all(),
+		]);
 
 		let contentBytes: Uint8Array;
 		let contentType: string;
@@ -134,6 +186,14 @@ export async function handleDataRoute(
 				samples: samples.results,
 				latestLocation: latestLocation ?? null,
 				locationVisits: locationVisits.results,
+				environmentDaily: environmentDaily.results,
+				motionLatest: motionLatest ?? null,
+				medications: medications.results,
+				medicationLogs: medicationLogs.results,
+				calendarEvents: calendarEvents.results,
+				reminderItems: reminderItems.results,
+				deviceAlarms: deviceAlarms.results,
+				contextSignals: contextSignals.results,
 			};
 			contentBytes = new TextEncoder().encode(JSON.stringify(doc, null, 2));
 			contentType = "application/json; charset=utf-8";
@@ -161,6 +221,14 @@ export async function handleDataRoute(
 			batches,
 			latestLocation,
 			locationVisits,
+			environmentDaily,
+			motionLatest,
+			medications,
+			medicationLogs,
+			calendarEvents,
+			reminderItems,
+			deviceAlarms,
+			contextSignals,
 		] = await Promise.all([
 			env.DB.prepare("SELECT * FROM metric_daily WHERE user_id = ?")
 				.bind(userId)
@@ -196,10 +264,40 @@ export async function handleDataRoute(
 			)
 				.bind(userId)
 				.all(),
+			env.DB.prepare(
+				"SELECT * FROM environment_daily WHERE user_id = ? ORDER BY date DESC",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare("SELECT * FROM motion_latest WHERE user_id = ?")
+				.bind(userId)
+				.first(),
+			env.DB.prepare(
+				"SELECT * FROM medications WHERE user_id = ? AND deleted_at IS NULL",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare(
+				"SELECT * FROM medication_logs WHERE user_id = ? AND deleted_at IS NULL",
+			)
+				.bind(userId)
+				.all(),
+			env.DB.prepare("SELECT * FROM calendar_events WHERE user_id = ?")
+				.bind(userId)
+				.all(),
+			env.DB.prepare("SELECT * FROM reminder_items WHERE user_id = ?")
+				.bind(userId)
+				.all(),
+			env.DB.prepare("SELECT * FROM device_alarms WHERE user_id = ?")
+				.bind(userId)
+				.all(),
+			env.DB.prepare("SELECT * FROM context_signals WHERE user_id = ?")
+				.bind(userId)
+				.all(),
 		]);
 
 		const bundle = {
-			schemaVersion: 1,
+			schemaVersion: 2,
 			createdAt: new Date().toISOString(),
 			user: {
 				username: session.user.username,
@@ -212,6 +310,14 @@ export async function handleDataRoute(
 			samples: samples.results,
 			latestLocation: latestLocation ?? null,
 			locationVisits: locationVisits.results,
+			environmentDaily: environmentDaily.results,
+			motionLatest: motionLatest ?? null,
+			medications: medications.results,
+			medicationLogs: medicationLogs.results,
+			calendarEvents: calendarEvents.results,
+			reminderItems: reminderItems.results,
+			deviceAlarms: deviceAlarms.results,
+			contextSignals: contextSignals.results,
 			rawArchives: batches.results,
 		};
 		const gzipped = await gzipBytes(
@@ -242,6 +348,13 @@ export async function handleDataRoute(
 				"DELETE FROM health_samples WHERE user_id = ? AND category = ?",
 			).bind(userId, target),
 		];
+		if (target === "activity") {
+			stmts.push(
+				env.DB.prepare("DELETE FROM motion_latest WHERE user_id = ?").bind(
+					userId,
+				),
+			);
+		}
 		if (target === "sleep") {
 			stmts.push(
 				env.DB.prepare("DELETE FROM sleep_sessions WHERE user_id = ?").bind(
@@ -255,6 +368,46 @@ export async function handleDataRoute(
 			);
 			await deleteR2Prefix(env.STORAGE, `workouts/${userId}/`);
 		}
+		if (target === "medications") {
+			stmts.push(
+				env.DB.prepare("DELETE FROM medications WHERE user_id = ?").bind(
+					userId,
+				),
+				env.DB.prepare("DELETE FROM medication_logs WHERE user_id = ?").bind(
+					userId,
+				),
+			);
+		}
+		if (target === "schedule") {
+			stmts.push(
+				env.DB.prepare("DELETE FROM calendar_events WHERE user_id = ?").bind(
+					userId,
+				),
+				env.DB.prepare("DELETE FROM reminder_items WHERE user_id = ?").bind(
+					userId,
+				),
+				env.DB.prepare(
+					"DELETE FROM device_commands WHERE user_id = ? AND category = 'schedule'",
+				).bind(userId),
+			);
+		}
+		if (target === "alarms") {
+			stmts.push(
+				env.DB.prepare("DELETE FROM device_alarms WHERE user_id = ?").bind(
+					userId,
+				),
+				env.DB.prepare(
+					"DELETE FROM device_commands WHERE user_id = ? AND category = 'alarms'",
+				).bind(userId),
+			);
+		}
+		if (target === "signals") {
+			stmts.push(
+				env.DB.prepare("DELETE FROM context_signals WHERE user_id = ?").bind(
+					userId,
+				),
+			);
+		}
 		if (target === "location") {
 			stmts.push(
 				env.DB.prepare("DELETE FROM location_latest WHERE user_id = ?").bind(
@@ -263,8 +416,15 @@ export async function handleDataRoute(
 				env.DB.prepare("DELETE FROM location_visits WHERE user_id = ?").bind(
 					userId,
 				),
+				env.DB.prepare("DELETE FROM environment_daily WHERE user_id = ?").bind(
+					userId,
+				),
 			);
-		} else {
+		} else if (
+			target !== "schedule" &&
+			target !== "alarms" &&
+			target !== "signals"
+		) {
 			stmts.push(
 				env.DB.prepare(
 					"UPDATE users SET data_epoch = data_epoch + 1, updated_at = ? WHERE id = ?",
@@ -298,6 +458,31 @@ export async function handleDataRoute(
 				userId,
 			),
 			env.DB.prepare("DELETE FROM location_latest WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM environment_daily WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM motion_latest WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM medications WHERE user_id = ?").bind(userId),
+			env.DB.prepare("DELETE FROM medication_logs WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM calendar_events WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM reminder_items WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM device_alarms WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM context_signals WHERE user_id = ?").bind(
+				userId,
+			),
+			env.DB.prepare("DELETE FROM device_commands WHERE user_id = ?").bind(
 				userId,
 			),
 			env.DB.prepare("DELETE FROM sync_batches WHERE user_id = ?").bind(userId),

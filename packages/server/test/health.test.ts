@@ -21,7 +21,7 @@ describe("HealthLens Worker routing", () => {
 		assert.deepEqual(assetRequests, []);
 	});
 
-	it("returns 11 canonical categories (10 health + optional location) on GET /api/meta", async () => {
+	it("returns 15 canonical categories (11 health + 4 optional context) on GET /api/meta", async () => {
 		const { fetchWorker } = createTestHarness();
 		const response = await fetchWorker("/api/meta");
 		assert.equal(response.status, 200);
@@ -32,14 +32,23 @@ describe("HealthLens Worker routing", () => {
 				defaultEnabled: boolean;
 			}>;
 		};
-		assert.equal(body.categories.length, 11);
-		assert.equal(
-			body.categories.find((c) => c.id === "cycle")?.sensitive,
-			true,
-		);
-		const loc = body.categories.find((c) => c.id === "location");
-		assert.equal(loc?.sensitive, true);
-		assert.equal(loc?.defaultEnabled, false);
+		assert.equal(body.categories.length, 15);
+		for (const sensitiveId of [
+			"cycle",
+			"location",
+			"medications",
+			"schedule",
+			"alarms",
+			"signals",
+		]) {
+			const meta = body.categories.find((c) => c.id === sensitiveId);
+			assert.equal(meta?.sensitive, true, `${sensitiveId} should be sensitive`);
+			assert.equal(
+				meta?.defaultEnabled,
+				false,
+				`${sensitiveId} should default to disabled`,
+			);
+		}
 	});
 
 	it("returns 404 JSON for unknown API routes without falling back to static assets", async () => {

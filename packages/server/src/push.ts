@@ -24,7 +24,16 @@ export interface AlertPushMessage {
 	ttlSeconds: number;
 }
 
-export type PushMessage = SilentPushMessage | AlertPushMessage;
+export interface CommandPushMessage {
+	kind: "command";
+	commandId: string;
+	category: string;
+	initiator: string;
+	ttlSeconds: number;
+}
+
+export type PushMessage =
+	SilentPushMessage | AlertPushMessage | CommandPushMessage;
 
 export type PushSendOutcome = "ok" | "gone" | "unconfigured" | "failed";
 
@@ -119,6 +128,19 @@ export function buildPushPayload(
 			},
 		};
 	}
+	if (message.kind === "command") {
+		return {
+			aps: {
+				"content-available": 1,
+			},
+			hl: {
+				type: "device_command",
+				commandId: message.commandId,
+				category: message.category,
+				initiator: message.initiator,
+			},
+		};
+	}
 	return {
 		aps: {
 			alert: {
@@ -147,7 +169,14 @@ export function buildApnsRequest(
 			? "api.sandbox.push.apple.com"
 			: "api.push.apple.com";
 	const payload = buildPushPayload(message);
-	const isBackground = message.kind === "background";
+	const isBackground =
+		message.kind === "background" || message.kind === "command";
+	const collapseId =
+		message.kind === "command"
+			? "hl-device-cmd"
+			: message.kind === "background"
+				? "hl-silent-sync"
+				: "hl-unlock-sync";
 	return {
 		url: `https://${host}/3/device/${target.token}`,
 		payload,
@@ -160,7 +189,7 @@ export function buildApnsRequest(
 				"apns-expiration": String(
 					Math.floor(nowMs / 1000) + message.ttlSeconds,
 				),
-				"apns-collapse-id": isBackground ? "hl-silent-sync" : "hl-unlock-sync",
+				"apns-collapse-id": collapseId,
 				"apns-topic": topic,
 				"content-type": "application/json",
 			},

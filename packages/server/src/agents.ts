@@ -23,6 +23,10 @@ function serializeGrant(g: AgentGrantRow) {
 		allowedCategories,
 		canRequestSync: g.can_request_sync === 1,
 		canNotifyUser: g.can_notify_user === 1,
+		canWriteDevice:
+			g.can_write_device === 1 &&
+			(allowedCategories.includes("schedule") ||
+				allowedCategories.includes("alarms")),
 		locationPrecision: sanitizeLocationPrecision(
 			g.location_precision,
 			allowedCategories.includes("location"),
@@ -76,6 +80,11 @@ export async function handleAgentsRoute(
 		const canRequestSync = body.canRequestSync === true ? 1 : 0;
 		const canNotifyUser =
 			canRequestSync === 1 && body.canNotifyUser === true ? 1 : 0;
+		const hasWritableCat =
+			allowedCategories.includes("schedule") ||
+			allowedCategories.includes("alarms");
+		const canWriteDevice =
+			hasWritableCat && body.canWriteDevice === true ? 1 : 0;
 		const locationPrecision = sanitizeLocationPrecision(
 			body.locationPrecision,
 			allowedCategories.includes("location"),
@@ -89,8 +98,8 @@ export async function handleAgentsRoute(
 		await env.DB.prepare(
 			`INSERT INTO agent_grants (
 				id, user_id, kind, token_hash, display_name, source_domain, redirect_host,
-				allowed_categories_json, can_request_sync, can_notify_user, location_precision, created_at
-			) VALUES (?, ?, 'key_url', ?, ?, '专属密钥地址', '', ?, ?, ?, ?, ?)`,
+				allowed_categories_json, can_request_sync, can_notify_user, can_write_device, location_precision, created_at
+			) VALUES (?, ?, 'key_url', ?, ?, '专属密钥地址', '', ?, ?, ?, ?, ?, ?)`,
 		)
 			.bind(
 				id,
@@ -100,6 +109,7 @@ export async function handleAgentsRoute(
 				JSON.stringify(allowedCategories),
 				canRequestSync,
 				canNotifyUser,
+				canWriteDevice,
 				locationPrecision,
 				now,
 			)
@@ -153,10 +163,22 @@ export async function handleAgentsRoute(
 			: body.locationPrecision !== undefined
 				? sanitizeLocationPrecision(body.locationPrecision, true)
 				: sanitizeLocationPrecision(existing.location_precision, true);
+		const hasWritableCat =
+			allowedCategories.includes("schedule") ||
+			allowedCategories.includes("alarms");
+		const canWriteDevice = !hasWritableCat
+			? 0
+			: typeof body.canWriteDevice === "boolean"
+				? body.canWriteDevice
+					? 1
+					: 0
+				: existing.can_write_device === 1
+					? 1
+					: 0;
 
 		await env.DB.prepare(
 			`UPDATE agent_grants
-			 SET display_name = ?, allowed_categories_json = ?, can_request_sync = ?, can_notify_user = ?, location_precision = ?
+			 SET display_name = ?, allowed_categories_json = ?, can_request_sync = ?, can_notify_user = ?, can_write_device = ?, location_precision = ?
 			 WHERE id = ?`,
 		)
 			.bind(
@@ -164,6 +186,7 @@ export async function handleAgentsRoute(
 				JSON.stringify(allowedCategories),
 				canRequestSync,
 				canNotifyUser,
+				canWriteDevice,
 				locationPrecision,
 				existing.id,
 			)

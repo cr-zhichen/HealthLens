@@ -163,11 +163,11 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 8) {
             SectionHeaderLabel(
                 title: "健康分类",
-                trailing: "已选 \(engine.enabledHealthCategories.count) / \(HealthCategory.healthCases.count)"
+                trailing: "已选 \(engine.enabledHealthCategories.count) / \(HealthCategory.healthKitCases.count)"
             )
 
             PanelCard {
-                ForEach(Array(HealthCategory.healthCases.enumerated()), id: \.element.id) { idx, category in
+                ForEach(Array(HealthCategory.healthKitCases.enumerated()), id: \.element.id) { idx, category in
                     let enabled = engine.enabledCategories.contains(category)
                     if idx > 0 {
                         Divider().padding(.leading, 16)
@@ -199,32 +199,37 @@ struct OnboardingView: View {
         }
 
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeaderLabel(title: "位置与停留（可选）")
+            SectionHeaderLabel(title: "位置、日程、闹钟与生活上下文（可选）")
 
             PanelCard {
-                let locEnabled = engine.enabledCategories.contains(.location)
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(HealthCategory.location.displayName)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                        Text("仅同步最新城市与停留地点，不记录历史轨迹 · 默认关闭")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                ForEach(Array(HealthCategory.contextCases.enumerated()), id: \.element.id) { idx, category in
+                    let enabled = engine.enabledCategories.contains(category)
+                    if idx > 0 {
+                        Divider().padding(.leading, 16)
                     }
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(category.displayName)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text("\(category.shortSummary) · 默认关闭")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
 
-                    Spacer(minLength: 10)
+                        Spacer(minLength: 10)
 
-                    Toggle("", isOn: Binding(
-                        get: { locEnabled },
-                        set: { engine.toggleCategory(.location, enabled: $0) }
-                    ))
-                    .labelsHidden()
-                    .tint(QuietPalette.toggleTint)
+                        Toggle("", isOn: Binding(
+                            get: { enabled },
+                            set: { engine.toggleCategory(category, enabled: $0) }
+                        ))
+                        .labelsHidden()
+                        .tint(QuietPalette.toggleTint)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
             }
         }
     }
@@ -322,9 +327,15 @@ struct OnboardingView: View {
         defer { busy = false }
         do {
             #if targetEnvironment(simulator)
-            try await engine.authorizeHealthKit(includeSimulatorWrite: true)
+            try await engine.authorizeHealthKit(
+                includeSimulatorWrite: true,
+                promptPerObject: engine.enabledCategories.contains(.medications)
+            )
             #else
-            try await engine.authorizeHealthKit(includeSimulatorWrite: false)
+            try await engine.authorizeHealthKit(
+                includeSimulatorWrite: false,
+                promptPerObject: engine.enabledCategories.contains(.medications)
+            )
             #endif
             engine.onboardingStep = 3
         } catch {

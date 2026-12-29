@@ -194,3 +194,15 @@ export async function readPossiblyGzippedJson(
 	if (!text.trim()) return {};
 	return JSON.parse(text);
 }
+
+export async function gunzipJson(bytes: ArrayBuffer): Promise<unknown> {
+	const arr = new Uint8Array(bytes);
+	if (arr.length >= 2 && arr[0] === 0x1f && arr[1] === 0x8b) {
+		const stream = new Response(arr).body?.pipeThrough(
+			new DecompressionStream("gzip"),
+		);
+		if (!stream) return null;
+		return JSON.parse(await new Response(stream).text());
+	}
+	return JSON.parse(new TextDecoder().decode(arr));
+}

@@ -2,6 +2,7 @@ import {
 	analyzeSleep,
 	analyzeWorkouts,
 	getHealthOverview,
+	getWorkoutDetail,
 	queryMetricSeries,
 } from "./analytics.ts";
 import { requireSession } from "./auth.ts";
@@ -28,7 +29,7 @@ export async function handleDashboardRoute(
 	const session = await requireSession(request, env.DB);
 	if (session instanceof Response) return session;
 
-	const [section] = parts;
+	const [section, subId] = parts;
 	const url = new URL(request.url);
 
 	if (section === "overview") {
@@ -42,9 +43,22 @@ export async function handleDashboardRoute(
 			CATEGORY_IDS,
 			dateParam ?? undefined,
 			Date.now(),
-			{ locationPrecision: "exact" },
+			{ locationPrecision: "exact", env },
 		);
 		return Response.json(data);
+	}
+
+	if (section === "workouts" && subId) {
+		const detail = await getWorkoutDetail(
+			env.DB,
+			env.STORAGE,
+			session.user,
+			subId,
+		);
+		if (!detail) {
+			return jsonError("运动记录不存在", 404);
+		}
+		return Response.json(detail);
 	}
 
 	if (section === "trends") {

@@ -13,12 +13,14 @@ import {
 } from "./crypto.ts";
 import {
 	clientIp,
+	formatLocalIso,
 	formatRelativeAge,
 	isSameOrigin,
 	jsonError,
 	localDateInTimezone,
 	notFound,
 	readJson,
+	timezoneOffsetMinutes,
 } from "./http.ts";
 import {
 	CATEGORIES,
@@ -58,6 +60,55 @@ export async function authenticateDevice(
 	return { device, user };
 }
 
+const BATTERY_STATES = new Set(["unplugged", "charging", "full", "unknown"]);
+const AUDIO_ROUTES = new Set([
+	"speaker",
+	"headphones",
+	"bluetooth_audio",
+	"car_audio",
+	"other",
+]);
+
+export function buildDeviceRuntimeSummary(
+	d: DeviceRow,
+	userTimezone: string,
+	opts: { includeTimezoneName: boolean; nowMs?: number },
+) {
+	const now = opts.nowMs ?? Date.now();
+	const hasAny =
+		d.device_timezone != null ||
+		d.battery_level != null ||
+		d.battery_state != null ||
+		d.low_power_mode != null ||
+		d.audio_route != null;
+	if (!hasAny) return null;
+
+	const userOffset = timezoneOffsetMinutes(userTimezone, now);
+	const devOffset = timezoneOffsetMinutes(d.device_timezone, now);
+	const utcOffsetDeltaHours =
+		userOffset !== null && devOffset !== null
+			? Math.round(((devOffset - userOffset) / 60) * 2) / 2
+			: null;
+
+	return {
+		...(opts.includeTimezoneName && d.device_timezone
+			? { deviceTimezone: d.device_timezone }
+			: {}),
+		utcOffsetDeltaHours,
+		isTravelingAcrossTimezones:
+			utcOffsetDeltaHours !== null ? Math.abs(utcOffsetDeltaHours) >= 1 : null,
+		batteryLevel: d.battery_level ?? null,
+		batteryState: d.battery_state ?? null,
+		lowPowerMode:
+			d.low_power_mode !== null && d.low_power_mode !== undefined
+				? d.low_power_mode === 1
+				: null,
+		audioRoute: d.audio_route ?? null,
+		updatedAt: d.runtime_updated_at ?? null,
+		updatedLocal: formatLocalIso(d.runtime_updated_at, userTimezone),
+	};
+}
+
 function serializeDevice(
 	d: DeviceRow,
 	nowMs = Date.now(),
@@ -80,6 +131,10 @@ function serializeDevice(
 		lastSyncAt: d.last_sync_at,
 		lastSyncText: formatRelativeAge(d.last_sync_at, nowMs),
 		lastSeenAt: d.last_seen_at,
+		runtime: buildDeviceRuntimeSummary(d, timezone, {
+			includeTimezoneName: true,
+			nowMs,
+		}),
 		createdAt: d.created_at,
 	};
 }
@@ -160,11 +215,71 @@ export async function handleDevicesRoute(
 					: auth.device.backfill_done;
 			const pushCapable = apnsToken ? 1 : 0;
 
+			const clearRuntime = body.clearRuntime === true;
+			const hasRuntimeUpdate =
+				clearRuntime ||
+				body.deviceTimezone !== undefined ||
+				body.batteryLevel !== undefined ||
+				body.batteryState !== undefined ||
+				body.lowPowerMode !== undefined ||
+				body.audioRoute !== undefined;
+
+			const deviceTimezone = clearRuntime
+				? null
+				: body.deviceTimezone === null
+					? null
+					: typeof body.deviceTimezone === "string" &&
+							body.deviceTimezone.trim()
+						? body.deviceTimezone.trim().slice(0, 64)
+						: (auth.device.device_timezone ?? null);
+			const batteryLevel = clearRuntime
+				? null
+				: body.batteryLevel === null
+					? null
+					: typeof body.batteryLevel === "number" &&
+							Number.isFinite(body.batteryLevel) &&
+							body.batteryLevel >= 0 &&
+							body.batteryLevel <= 100
+						? Math.round(body.batteryLevel)
+						: (auth.device.battery_level ?? null);
+			const batteryState = clearRuntime
+				? null
+				: body.batteryState === null
+					? null
+					: typeof body.batteryState === "string" &&
+							BATTERY_STATES.has(body.batteryState)
+						? body.batteryState
+						: (auth.device.battery_state ?? null);
+			const lowPowerMode = clearRuntime
+				? null
+				: body.lowPowerMode === null
+					? null
+					: typeof body.lowPowerMode === "boolean"
+						? body.lowPowerMode
+							? 1
+							: 0
+						: (auth.device.low_power_mode ?? null);
+			const audioRoute = clearRuntime
+				? null
+				: body.audioRoute === null
+					? null
+					: typeof body.audioRoute === "string" &&
+							AUDIO_ROUTES.has(body.audioRoute)
+						? body.audioRoute
+						: (auth.device.audio_route ?? null);
+			const runtimeUpdatedAt = clearRuntime
+				? null
+				: hasRuntimeUpdate
+					? now
+					: (auth.device.runtime_updated_at ?? null);
+
 			await env.DB.prepare(
 				`UPDATE devices
 				 SET name = ?, device_model = ?, system_version = ?, app_version = ?,
 				     apns_token = ?, apns_env = ?, push_capable = ?, notification_auth = ?,
 				     enabled_categories_json = ?, backfill_progress = ?, backfill_done = ?,
+				     device_timezone = ?, battery_level = ?, battery_state = ?,
+				     low_power_mode = ?, audio_route = ?, runtime_updated_at = ?,
 				     last_seen_at = ?
 				 WHERE id = ?`,
 			)
@@ -180,6 +295,12 @@ export async function handleDevicesRoute(
 					enabledCategoriesJson,
 					backfillProgress,
 					backfillDone,
+					deviceTimezone,
+					batteryLevel,
+					batteryState,
+					lowPowerMode,
+					audioRoute,
+					runtimeUpdatedAt,
 					now,
 					auth.device.id,
 				)

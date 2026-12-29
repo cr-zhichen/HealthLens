@@ -48,6 +48,14 @@
 	<string>开启「位置与停留」后，健康透镜会识别所在城市、行政区及常用地点标签，并同步到你自托管的服务器。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>允许「始终」访问位置后，健康透镜可在后台低功耗记录城市变化与停留地点，并在 AI 应用请求时刷新当前位置，不记录连续轨迹。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>开启「日历与提醒事项」后，健康透镜会同步近期日程到你自托管的服务器，并支持已授权的 AI 应用写入日程。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>开启「日历与提醒事项」后，健康透镜会同步待办提醒到你自托管的服务器，并支持已授权的 AI 应用创建或完成提醒事项。</string>
+	<key>NSMotionUsageDescription</key>
+	<string>开启实时动作与锁屏步数后，健康透镜会识别静止久坐、步行或乘车状态，并在锁屏后台刷新今日步数。</string>
+	<key>NSAlarmKitUsageDescription</key>
+	<string>开启「系统闹钟与倒计时」后，健康透镜可为你和已授权的 AI 应用创建穿透静音与专注模式的系统闹钟与倒计时。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>

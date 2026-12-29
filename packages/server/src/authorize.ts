@@ -65,6 +65,10 @@ export async function handleAuthorize(
 			const canRequestSync = form.get("canRequestSync") === "on" ? 1 : 0;
 			const canNotifyUser =
 				canRequestSync === 1 && form.get("canNotifyUser") === "on" ? 1 : 0;
+			const hasWritableCat =
+				selectedCats.includes("schedule") || selectedCats.includes("alarms");
+			const canWriteDevice =
+				hasWritableCat && form.get("canWriteDevice") === "on" ? 1 : 0;
 			const locationPrecision = sanitizeLocationPrecision(
 				form.get("locationPrecision"),
 				selectedCats.includes("location"),
@@ -82,8 +86,8 @@ export async function handleAuthorize(
 			await env.DB.prepare(
 				`INSERT INTO agent_grants (
 					id, user_id, kind, oauth_client_id, display_name, source_domain, redirect_host,
-					allowed_categories_json, can_request_sync, can_notify_user, location_precision, created_at
-				) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					allowed_categories_json, can_request_sync, can_notify_user, can_write_device, location_precision, created_at
+				) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
 				.bind(
 					connectorId,
@@ -95,6 +99,7 @@ export async function handleAuthorize(
 					JSON.stringify(selectedCats),
 					canRequestSync,
 					canNotifyUser,
+					canWriteDevice,
 					locationPrecision,
 					now,
 				)
@@ -331,6 +336,13 @@ function renderConsentHtml(
 				</div>
 				<input type="checkbox" name="canNotifyUser" id="cb-notify" checked>
 			</label>
+			<label class="list-row">
+				<div>
+					<div class="row-title">允许写入日程、待办与系统闹钟</div>
+					<div class="row-desc">勾选「日历与提醒事项」或「系统闹钟与倒计时」后可用。</div>
+				</div>
+				<input type="checkbox" name="canWriteDevice" id="cb-write" disabled>
+			</label>
 		</div>
 		<div class="buttons">
 			<button class="btn" type="submit" name="decision" value="deny">拒绝访问</button>
@@ -348,12 +360,20 @@ function renderConsentHtml(
 	const locPrecisionSel = document.getElementById("sel-loc-precision");
 	const syncCb = document.getElementById("cb-sync");
 	const notifyCb = document.getElementById("cb-notify");
+	const writeCb = document.getElementById("cb-write");
 	const approveBtn = document.getElementById("btn-approve");
 	const toggleBtn = document.getElementById("toggle-regular");
 
 	function update() {
 		const checked = cats.filter(c => c.checked).length;
 		approveBtn.disabled = checked === 0;
+		const hasWritable = cats.some(c => c.checked && (c.value === "schedule" || c.value === "alarms"));
+		if (!hasWritable) {
+			writeCb.checked = false;
+			writeCb.disabled = true;
+		} else {
+			writeCb.disabled = false;
+		}
 		if (!locCb.checked) {
 			locPrecisionSel.value = "area";
 			locPrecisionSel.disabled = true;

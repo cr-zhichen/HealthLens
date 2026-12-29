@@ -3,6 +3,14 @@ import { handleAgentsRoute } from "./agents.ts";
 import { handleAuthRoute, handleNotificationSettings } from "./auth.ts";
 import { handleAuthorize } from "./authorize.ts";
 import { SERVICE_NAME, SERVICE_VERSION } from "./constants.ts";
+import {
+	handleAlarmsSync,
+	handleCommandsRoute,
+	handleContextWebRoute,
+	handleMotionReport,
+	handleScheduleSync,
+	handleSignalsReport,
+} from "./context.ts";
 import { sha256Hex } from "./crypto.ts";
 import { handleDashboardRoute } from "./dashboard.ts";
 import { handleDataRoute, handleDownloadRoute } from "./data.ts";
@@ -134,6 +142,30 @@ const defaultHandler: ExportedHandler<AppEnv> &
 						return handleLocationReport(request, env);
 					}
 					return notFound();
+				case "motion":
+					if (rest[0] === "report") {
+						return handleMotionReport(request, env);
+					}
+					return notFound();
+				case "schedule":
+					if (rest[0] === "sync") {
+						return handleScheduleSync(request, env);
+					}
+					return notFound();
+				case "alarms":
+					if (rest[0] === "sync") {
+						return handleAlarmsSync(request, env);
+					}
+					return notFound();
+				case "signals":
+					if (rest[0] === "report") {
+						return handleSignalsReport(request, env);
+					}
+					return notFound();
+				case "commands":
+					return handleCommandsRoute(request, env, rest);
+				case "context":
+					return handleContextWebRoute(request, env, rest);
 				case "dashboard":
 					return handleDashboardRoute(request, env, rest);
 				case "agents":

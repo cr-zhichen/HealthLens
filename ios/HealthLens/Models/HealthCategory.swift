@@ -13,6 +13,10 @@ enum HealthCategory: String, CaseIterable, Identifiable, Codable, Hashable {
     case mindfulness
     case cycle
     case location
+    case medications
+    case schedule
+    case alarms
+    case signals
 
     var id: String { rawValue }
 
@@ -29,6 +33,10 @@ enum HealthCategory: String, CaseIterable, Identifiable, Codable, Hashable {
         case .mindfulness: return "身心状态与症状"
         case .cycle: return "生理周期"
         case .location: return "位置与停留"
+        case .medications: return "用药与补剂"
+        case .schedule: return "日历与提醒事项"
+        case .alarms: return "系统闹钟与倒计时"
+        case .signals: return "场景信号与随手记"
         }
     }
 
@@ -36,44 +44,71 @@ enum HealthCategory: String, CaseIterable, Identifiable, Codable, Hashable {
         switch self {
         case .activity, .heart, .sleep, .vitals, .workouts, .body:
             return true
-        case .nutrition, .hearingMobility, .mindfulness, .cycle, .location:
+        case .nutrition, .hearingMobility, .mindfulness, .cycle, .location,
+             .medications, .schedule, .alarms, .signals:
             return false
         }
     }
 
     var isSensitive: Bool {
-        self == .cycle || self == .location
+        switch self {
+        case .cycle, .location, .medications, .schedule, .alarms, .signals:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var isHealthKitBacked: Bool {
+        switch self {
+        case .location, .schedule, .alarms, .signals:
+            return false
+        default:
+            return true
+        }
     }
 
     var itemLabels: [String] {
         switch self {
         case .activity:
-            return ["步数", "活动消耗", "静息消耗", "锻炼时长", "站立时长", "步行与跑步距离", "爬楼层数", "日照时长"]
+            return ["步数", "活动消耗", "静息消耗", "锻炼时长", "站立时长", "步行与跑步距离", "爬楼层数", "日照时长", "实时动作与锁屏步数"]
         case .heart:
-            return ["心率", "静息心率", "心率变异性 HRV", "步行平均心率", "1 分钟心率恢复", "心律异常通知"]
+            return ["心率", "静息心率", "心率变异性 HRV", "步行平均心率", "1 分钟心率恢复", "心律异常通知", "心电图记录"]
         case .sleep:
             return ["睡眠阶段（深睡 / REM / 核心 / 清醒）", "在床时长", "夜间手腕温度", "睡眠呼吸紊乱"]
         case .vitals:
             return ["血氧饱和度", "呼吸频率", "体温", "血压（收缩压 / 舒张压）", "血糖"]
         case .workouts:
-            return ["全部运动类型", "时长与消耗", "距离与配速", "运动心率区间"]
+            return ["全部运动类型", "时长与消耗", "距离与爬升", "运动心率区间", "吃力程度与配速功率", "户外路线"]
         case .body:
             return ["体重", "体脂率", "BMI", "去脂体重", "身高", "腰围", "最大摄氧量"]
         case .nutrition:
-            return ["饮水量", "膳食热量", "蛋白质 / 碳水 / 脂肪", "膳食纤维", "咖啡因"]
+            return ["饮水量", "膳食热量", "蛋白质 / 碳水 / 脂肪", "膳食纤维", "咖啡因", "酒精饮品"]
         case .hearingMobility:
-            return ["环境音量", "耳机音量", "步行速度", "步长", "步行稳定性"]
+            return ["环境音量", "耳机音量", "步行速度", "步长", "步行稳定性", "听力图测试", "噪音超标与步态预警"]
         case .mindfulness:
-            return ["正念时长", "每日心情与情绪记录", "身体症状记录"]
+            return ["正念时长", "每日心情与情绪记录", "身体症状记录", "心理量表自评（PHQ-9 / GAD-7）"]
         case .cycle:
             return ["经期记录", "排卵记录"]
         case .location:
-            return ["当前城市与行政区", "停留地点摘要", "自定义地点围栏", "按需刷新当前位置"]
+            return ["当前城市与行政区", "停留地点摘要", "自定义地点围栏", "按需刷新当前位置", "实时天气与空气质量", "每日环境历史快照"]
+        case .medications:
+            return ["在用药物与补剂清单", "每日服用与漏服记录", "剂量与计划时间", "服药依从率统计"]
+        case .schedule:
+            return ["近期与未来日程快照", "未完成与近期已完成待办", "AI 写入日程与系统提醒"]
+        case .alarms:
+            return ["穿透静音与专注模式系统闹钟", "灵动岛与锁屏倒计时", "AI 远程设闹钟与取消"]
+        case .signals:
+            return ["快捷指令自动化状态上报", "专注模式与通勤节点", "Siri 与操作按钮随手记"]
         }
     }
 
-    static var healthCases: [HealthCategory] {
-        allCases.filter { $0 != .location }
+    static var healthKitCases: [HealthCategory] {
+        allCases.filter(\.isHealthKitBacked)
+    }
+
+    static var contextCases: [HealthCategory] {
+        [.location, .schedule, .alarms, .signals]
     }
 
     static var defaultSet: Set<HealthCategory> {
@@ -180,6 +215,7 @@ enum HealthKitCatalog {
                 QuantityMetricSpec(key: "dietary_fat_total", category: .nutrition, identifier: .dietaryFatTotal, unit: .gram(), unitLabel: "g", isCumulative: true),
                 QuantityMetricSpec(key: "dietary_fiber", category: .nutrition, identifier: .dietaryFiber, unit: .gram(), unitLabel: "g", isCumulative: true),
                 QuantityMetricSpec(key: "dietary_caffeine", category: .nutrition, identifier: .dietaryCaffeine, unit: .gramUnit(with: .milli), unitLabel: "mg", isCumulative: true),
+                QuantityMetricSpec(key: "alcoholic_beverages", category: .nutrition, identifier: .numberOfAlcoholicBeverages, unit: .count(), unitLabel: "杯", isCumulative: true),
             ])
         }
 
@@ -207,31 +243,79 @@ enum HealthKitCatalog {
             }
         }
         if categories.contains(.heart) {
-            let ids: [HKCategoryTypeIdentifier] = [.highHeartRateEvent, .lowHeartRateEvent, .irregularHeartRhythmEvent]
+            let ids: [HKCategoryTypeIdentifier] = [
+                .highHeartRateEvent, .lowHeartRateEvent, .irregularHeartRhythmEvent, .lowCardioFitnessEvent,
+            ]
+            for id in ids {
+                if let ct = HKObjectType.categoryType(forIdentifier: id) { types.insert(ct) }
+            }
+            if #available(iOS 26.2, *), let ht = HKObjectType.categoryType(forIdentifier: .hypertensionEvent) {
+                types.insert(ht)
+            }
+            types.insert(HKObjectType.electrocardiogramType())
+        }
+        if categories.contains(.sleep) {
+            if let ct = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { types.insert(ct) }
+            if let rr = HKObjectType.quantityType(forIdentifier: .respiratoryRate) { types.insert(rr) }
+            if #available(iOS 18.0, *), let apnea = HKObjectType.categoryType(forIdentifier: .sleepApneaEvent) {
+                types.insert(apnea)
+            }
+        }
+        if categories.contains(.workouts) {
+            types.insert(HKObjectType.workoutType())
+            types.insert(HKSeriesType.workoutRoute())
+            let workoutQIds: [HKQuantityTypeIdentifier] = [
+                .heartRate, .runningPower, .cyclingPower, .runningStrideLength, .runningSpeed,
+            ]
+            for id in workoutQIds {
+                if let qt = HKObjectType.quantityType(forIdentifier: id) { types.insert(qt) }
+            }
+            if #available(iOS 18.0, *) {
+                if let effort = HKObjectType.quantityType(forIdentifier: .workoutEffortScore) {
+                    types.insert(effort)
+                }
+                if let estEffort = HKObjectType.quantityType(forIdentifier: .estimatedWorkoutEffortScore) {
+                    types.insert(estEffort)
+                }
+            }
+        }
+        if categories.contains(.hearingMobility) {
+            types.insert(HKObjectType.audiogramSampleType())
+            let ids: [HKCategoryTypeIdentifier] = [
+                .environmentalAudioExposureEvent, .headphoneAudioExposureEvent, .appleWalkingSteadinessEvent,
+            ]
             for id in ids {
                 if let ct = HKObjectType.categoryType(forIdentifier: id) { types.insert(ct) }
             }
         }
-        if categories.contains(.sleep) {
-            if let ct = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { types.insert(ct) }
-        }
-        if categories.contains(.workouts) {
-            types.insert(HKObjectType.workoutType())
-            if let hr = HKObjectType.quantityType(forIdentifier: .heartRate) { types.insert(hr) }
-        }
         if categories.contains(.mindfulness) {
-            let ids: [HKCategoryTypeIdentifier] = [.mindfulSession, .fatigue, .headache, .fever, .coughing, .soreThroat, .nausea, .shortnessOfBreath]
+            let ids: [HKCategoryTypeIdentifier] = [
+                .mindfulSession,
+                .fatigue, .headache, .fever, .coughing, .soreThroat, .nausea, .shortnessOfBreath,
+                .rapidPoundingOrFlutteringHeartbeat, .skippedHeartbeat, .chestTightnessOrPain,
+                .dizziness, .abdominalCramps, .bloating, .diarrhea, .constipation, .heartburn,
+                .lowerBackPain, .generalizedBodyAche, .chills, .runnyNose, .sinusCongestion,
+                .sleepChanges, .appetiteChanges, .moodChanges, .nightSweats,
+            ]
             for id in ids {
                 if let ct = HKObjectType.categoryType(forIdentifier: id) { types.insert(ct) }
             }
             if #available(iOS 18.0, *) {
                 types.insert(HKObjectType.stateOfMindType())
+                types.insert(HKScoredAssessmentType(.GAD7))
+                types.insert(HKScoredAssessmentType(.PHQ9))
             }
         }
         if categories.contains(.cycle) {
             let ids: [HKCategoryTypeIdentifier] = [.menstrualFlow, .intermenstrualBleeding, .ovulationTestResult, .cervicalMucusQuality]
             for id in ids {
                 if let ct = HKObjectType.categoryType(forIdentifier: id) { types.insert(ct) }
+            }
+        }
+        if categories.contains(.medications) {
+            if #available(iOS 26.0, *) {
+                types.insert(HKObjectType.medicationDoseEventType())
+                types.insert(HKObjectType.userAnnotatedMedicationType())
             }
         }
         return types
