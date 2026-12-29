@@ -67,7 +67,7 @@ final class SyncEngine: ObservableObject {
     private var apnsToken: String?
     private var apnsEnv: String = "production"
     private var notificationAuth: String = "notDetermined"
-    private var queuedSyncRequest: (id: String?, sourceLabel: String)?
+    private var queuedSyncRequest: (id: String?, sourceLabel: String, daysWindow: Int?, forceWearablePull: Bool)?
     private var pendingCategoryBackfills: Set<HealthCategory> = []
     private var lastUploadedLocation: (lat: Double, lon: Double, label: String?, at: Date)?
     private var observerDebounceTask: Task<Void, Never>?
@@ -278,7 +278,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.1"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -623,7 +623,8 @@ final class SyncEngine: ObservableObject {
 
     func syncWearableManually() async {
         guard !wearableSources.isEmpty else { return }
-        await syncNow(sourceLabel: "手动同步穿戴数据", daysWindow: 7, forceWearablePull: true)
+        try? await wearableWriter.requestWriteAuthorization(for: enabledHealthCategories)
+        await syncNow(sourceLabel: "手动同步穿戴数据", daysWindow: 30, forceWearablePull: true)
     }
 
     func disconnectWearable(providerId: String) async {
@@ -648,8 +649,13 @@ final class SyncEngine: ObservableObject {
             isSyncingWearable = false
             refreshWearableStatuses()
         }
+        if wearableWriter.hasUndeterminedWriteTypes(for: categories),
+           force || UIApplication.shared.applicationState == .active {
+            try? await wearableWriter.requestWriteAuthorization(for: categories)
+        }
         var outputs: [WearableSyncOutput] = []
         for provider in connected {
+            let sourceName = provider.descriptor.displayName
             do {
                 let output = try await provider.pullData(
                     categories: categories,
@@ -657,31 +663,79 @@ final class SyncEngine: ObservableObject {
                     force: force
                 )
                 if output.pathACount > 0 {
-                    _ = await wearableWriter.write(output)
+                    let summary = await wearableWriter.write(output)
+                    if summary.writtenCount > 0 {
+                        let extra = summary.skippedUnauthorizedCount > 0
+                            ? "（另有 \(summary.skippedUnauthorizedCount) 条未获写入授权）"
+                            : ""
+                        appendLog(
+                            source: "\(sourceName) 同步",
+                            detail: "已写入系统「健康」\(summary.writtenCount) 条记录\(extra)",
+                            status: "已完成",
+                            ok: true
+                        )
+                    } else if summary.skippedUnauthorizedCount > 0 {
+                        appendLog(
+                            source: "\(sourceName) 同步",
+                            detail: "拉取到 \(output.pathACount) 条记录，但未获系统「健康」写入权限，请在「设置 → 健康 → 数据访问与设备 → 健康透镜」开启写入",
+                            status: "缺少写权限",
+                            ok: false
+                        )
+                        if force {
+                            showBanner("请先在系统「设置 → 健康 → 数据访问与设备 → 健康透镜」开启写入权限")
+                        }
+                    } else if summary.failedCount > 0 {
+                        appendLog(
+                            source: "\(sourceName) 同步",
+                            detail: "拉取到 \(output.pathACount) 条记录，但写入系统「健康」失败（\(summary.failedCount) 条）",
+                            status: "写入失败",
+                            ok: false
+                        )
+                        if force {
+                            showBanner("写入系统「健康」失败，请稍后重试")
+                        }
+                    }
+                } else if force {
+                    if output.pathBCount > 0 {
+                        appendLog(
+                            source: "\(sourceName) 同步",
+                            detail: "已拉取 \(output.pathBCount) 条第三方补充指标",
+                            status: "已完成",
+                            ok: true
+                        )
+                    } else {
+                        appendLog(
+                            source: "\(sourceName) 同步",
+                            detail: "云端近 \(days) 天暂无可同步记录，请确认已在 OPPO 健康 App 开启云同步",
+                            status: "无新数据",
+                            ok: true
+                        )
+                    }
                 }
                 if output.pathBCount > 0 {
                     outputs.append(output)
                 }
-            } catch WearableProviderError.sessionExpired(let sourceName) {
+            } catch WearableProviderError.sessionExpired(let expiredName) {
                 refreshWearableStatuses()
                 await pushDeviceMetadata()
                 appendLog(
-                    source: "\(sourceName) 同步",
-                    detail: "\(sourceName)登录已过期，请前往设置重新验证",
+                    source: "\(expiredName) 同步",
+                    detail: "\(expiredName)登录已过期，请前往设置重新验证",
                     status: "需重新验证",
                     ok: false
                 )
                 if force {
-                    showBanner("\(sourceName)登录已过期，请前往设置重新验证")
+                    showBanner("\(expiredName)登录已过期，请前往设置重新验证")
                 }
             } catch {
                 if force {
                     appendLog(
-                        source: "\(provider.descriptor.displayName) 同步",
+                        source: "\(sourceName) 同步",
                         detail: error.localizedDescription,
                         status: "拉取失败",
                         ok: false
                     )
+                    showBanner(error.localizedDescription)
                 }
             }
         }
@@ -695,7 +749,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.1",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
@@ -715,7 +769,12 @@ final class SyncEngine: ObservableObject {
 
     func enqueueOrRunSync(syncRequestId: String?, sourceLabel: String) async {
         if isSyncing {
-            queuedSyncRequest = (syncRequestId, sourceLabel)
+            queuedSyncRequest = (
+                id: syncRequestId ?? queuedSyncRequest?.id,
+                sourceLabel: sourceLabel,
+                daysWindow: queuedSyncRequest?.daysWindow,
+                forceWearablePull: queuedSyncRequest?.forceWearablePull ?? false
+            )
             return
         }
         await syncNow(
@@ -752,8 +811,14 @@ final class SyncEngine: ObservableObject {
     ) async {
         guard let credentials else { return }
         if isSyncing {
-            if syncRequestId != nil {
-                queuedSyncRequest = (syncRequestId, sourceLabel)
+            if syncRequestId != nil || forceWearablePull || sourceLabel.contains("手动") || sourceLabel.contains("同步") {
+                let mergedDays = max(daysWindow ?? 0, queuedSyncRequest?.daysWindow ?? 0)
+                queuedSyncRequest = (
+                    id: syncRequestId ?? queuedSyncRequest?.id,
+                    sourceLabel: sourceLabel,
+                    daysWindow: mergedDays > 0 ? mergedDays : nil,
+                    forceWearablePull: forceWearablePull || (queuedSyncRequest?.forceWearablePull ?? false)
+                )
             }
             return
         }
@@ -934,7 +999,12 @@ final class SyncEngine: ObservableObject {
 
         if let pending = queuedSyncRequest {
             queuedSyncRequest = nil
-            await syncNow(syncRequestId: pending.id, sourceLabel: pending.sourceLabel)
+            await syncNow(
+                syncRequestId: pending.id,
+                sourceLabel: pending.sourceLabel,
+                daysWindow: pending.daysWindow,
+                forceWearablePull: pending.forceWearablePull
+            )
         }
     }
 

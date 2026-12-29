@@ -191,8 +191,11 @@ struct OppoLoginSheet: View {
             let outcome = try await authSession.verifyCode(smsCode)
             switch outcome {
             case .completed(let status):
-                await onConnected(status)
                 dismiss()
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    await onConnected(status)
+                }
             case .needsSecondary(let method):
                 secondaryMethod = method
                 secondaryInput = ""
@@ -208,8 +211,11 @@ struct OppoLoginSheet: View {
         defer { isBusy = false }
         do {
             let status = try await authSession.submitSecondaryVerification(secondaryInput)
-            await onConnected(status)
             dismiss()
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                await onConnected(status)
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
