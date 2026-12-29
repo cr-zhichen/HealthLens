@@ -177,20 +177,25 @@ function renderConsentHtml(
 	const publisher = details.clientDomain
 		? `由 <strong>${escapeHtml(details.clientDomain)}</strong> 发布`
 		: "外部客户端应用";
-	const categoryRows = CATEGORIES.filter((c) => c.id !== "location")
+	const contextIds = new Set(["location", "schedule", "alarms", "signals"]);
+	const healthCategoryCells = CATEGORIES.filter((c) => !contextIds.has(c.id))
 		.map((c) => {
 			const checked = c.defaultEnabled ? "checked" : "";
-			const badge = c.sensitive
-				? '<span class="badge warn">需单独勾选</span>'
-				: `<span class="count">${c.items.length} 项</span>`;
-			return `<label class="choice-row">
-			<span class="chk">
-				<input type="checkbox" name="category" value="${c.id}" data-sensitive="${c.sensitive ? "1" : "0"}" ${checked}>
-				<span>${escapeHtml(c.name)}</span>
-			</span>
-			${badge}
+			return `<label class="perm-cell">
+			<input type="checkbox" name="category" value="${c.id}" data-group="health" data-sensitive="${c.sensitive ? "1" : "0"}" ${checked}>
+			<span>${escapeHtml(c.name)}</span>
 		</label>`;
 		})
+		.join("");
+	const contextCells = CATEGORIES.filter(
+		(c) => contextIds.has(c.id) && c.id !== "location",
+	)
+		.map(
+			(c) => `<label class="perm-cell">
+			<input type="checkbox" name="category" value="${c.id}" data-group="context" data-sensitive="1">
+			<span>${escapeHtml(c.name)}</span>
+		</label>`,
+		)
 		.join("");
 
 	return `<!doctype html>
@@ -206,7 +211,6 @@ function renderConsentHtml(
 		--border: #e4e4e7; --border-strong: #d4d4d8;
 		--text: #18181b; --muted: #71717a;
 		--accent: #18181b; --accent-text: #ffffff;
-		--warn-soft: #fffbeb; --warn-text: #92400e; --warn-border: #fde68a;
 	}
 	@media (prefers-color-scheme: dark) {
 		:root {
@@ -214,7 +218,6 @@ function renderConsentHtml(
 			--border: #27272a; --border-strong: #3f3f46;
 			--text: #fafafa; --muted: #a1a1aa;
 			--accent: #fafafa; --accent-text: #18181b;
-			--warn-soft: rgb(245 158 11 / .1); --warn-text: #fbbf24; --warn-border: rgb(245 158 11 / .3);
 		}
 	}
 	* { box-sizing: border-box; }
@@ -224,7 +227,7 @@ function renderConsentHtml(
 		font: 14px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
 	}
 	.card {
-		width: min(440px, 100%); background: var(--surface); border: 1px solid var(--border);
+		width: min(520px, 100%); background: var(--surface); border: 1px solid var(--border);
 		border-radius: 12px; padding: 24px;
 	}
 	.pair { display: flex; align-items: center; justify-content: center; gap: 14px; margin-bottom: 16px; }
@@ -245,31 +248,43 @@ function renderConsentHtml(
 	.label { font-size: 12px; font-weight: 500; color: var(--muted); }
 	.link { border: 0; background: none; color: var(--muted); font-size: 12px; cursor: pointer; text-decoration: none; }
 	.link:hover { color: var(--text); }
-	.choice-box {
-		border: 1px solid var(--border); border-radius: 7px; max-height: 240px; overflow-y: auto; margin-bottom: 16px;
+	.perm-grid {
+		display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 10px 12px; padding: 12px 14px;
+		border: 1px solid var(--border); border-radius: 8px; margin-bottom: 16px;
 	}
-	.choice-row {
-		display: flex; align-items: center; justify-content: space-between; gap: 10px;
-		padding: 9px 12px; font-size: 13px; cursor: pointer;
+	.perm-grid.in-card { border: 0; border-radius: 0; margin-bottom: 0; }
+	.perm-cell {
+		display: inline-flex; align-items: center; gap: 8px; padding: 2px 0;
+		font-size: 13px; cursor: pointer; user-select: none; min-width: 0;
 	}
-	.choice-row + .choice-row { border-top: 1px solid var(--border); }
-	.chk { display: flex; align-items: center; gap: 9px; }
-	.count { font-size: 11.5px; color: var(--muted); }
-	.badge.warn {
-		font-size: 11px; padding: 2px 7px; border-radius: 999px;
-		background: var(--warn-soft); color: var(--warn-text); border: 1px solid var(--warn-border);
-	}
-	.list-card { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin: 6px 0 18px; }
-	.list-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; }
+	.perm-cell input { margin: 0; flex: none; }
+	.perm-cell span { white-space: nowrap; }
+	.list-card { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin: 6px 0 16px; }
+	.list-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; }
 	.list-row + .list-row { border-top: 1px solid var(--border); }
+	.perm-loc-bar {
+		display: flex; justify-content: space-between; align-items: center; gap: 10px;
+		flex-wrap: wrap; padding: 10px 14px; border-top: 1px solid var(--border);
+	}
+	.chk { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; user-select: none; }
+	.chk input { margin: 0; }
+	.seg-loc {
+		display: inline-flex; flex-wrap: wrap; padding: 2px; border-radius: 8px;
+		background: var(--surface-2); border: 1px solid var(--border); gap: 2px; transition: opacity .15s;
+	}
+	.seg-loc.is-disabled { opacity: .42; pointer-events: none; }
+	.seg-opt {
+		position: relative; display: inline-flex; align-items: center; justify-content: center;
+		padding: 4px 9px; border-radius: 6px; font-size: 12px; font-weight: 500;
+		color: var(--muted); cursor: pointer; user-select: none; white-space: nowrap;
+	}
+	.seg-opt input { position: absolute; opacity: 0; pointer-events: none; width: 0; height: 0; }
+	.seg-opt:hover { color: var(--text); }
+	.seg-opt:has(input:checked) { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / .08); }
 	.row-title { font-size: 13px; font-weight: 500; }
 	.row-desc { font-size: 12px; color: var(--muted); }
-	.select {
-		padding: 6px 9px; border-radius: 7px; border: 1px solid var(--border);
-		background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px;
-	}
-	.select:disabled { opacity: .45; cursor: not-allowed; }
-	.buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+	.buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 18px; }
 	.btn {
 		width: 100%; padding: 10px 14px; border-radius: 7px; font-size: 14px; font-weight: 500;
 		border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer;
@@ -277,6 +292,9 @@ function renderConsentHtml(
 	.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 	.btn:disabled { opacity: .45; cursor: not-allowed; }
 	.note { text-align: center; font-size: 12px; color: var(--muted); margin: 12px 0 0; }
+	@media (max-width: 500px) {
+		.perm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+	}
 </style>
 </head>
 <body>
@@ -295,32 +313,26 @@ function renderConsentHtml(
 	<form method="post" action="/authorize" id="consent-form">
 		<input type="hidden" name="handle" value="${escapeHtml(handle)}">
 		<div class="head">
-			<span class="label">允许读取的健康指标</span>
+			<span class="label">允许读取的健康数据</span>
 			<button type="button" class="link" id="toggle-regular">全选常规指标</button>
 		</div>
-		<div class="choice-box">${categoryRows}</div>
-		<span class="label">位置权限（可选）</span>
+		<div class="perm-grid">${healthCategoryCells}</div>
+		<span class="label">生活上下文与位置（可选）</span>
 		<div class="list-card">
-			<label class="list-row">
-				<div>
-					<div class="row-title">允许读取位置与停留</div>
-					<div class="row-desc">读取当前城市、行政区与地点标签，不含历史轨迹。</div>
+			<div class="perm-grid in-card">${contextCells}</div>
+			<div class="perm-loc-bar">
+				<label class="chk">
+					<input type="checkbox" name="category" value="location" id="cb-loc" data-group="context" data-sensitive="1">
+					<span>允许读取位置与停留</span>
+				</label>
+				<div class="seg-loc is-disabled" id="loc-seg-wrap" role="radiogroup" aria-label="位置精度">
+					<label class="seg-opt"><input type="radio" name="locationPrecision" value="area" checked disabled><span>仅城市与区县</span></label>
+					<label class="seg-opt"><input type="radio" name="locationPrecision" value="landmark" disabled><span>街道与附近地标</span></label>
+					<label class="seg-opt"><input type="radio" name="locationPrecision" value="exact" disabled><span>精确坐标与地标</span></label>
 				</div>
-				<input type="checkbox" name="category" value="location" id="cb-loc" data-sensitive="1">
-			</label>
-			<div class="list-row">
-				<div>
-					<div class="row-title">位置精度</div>
-					<div class="row-desc">前两档不返回经纬度。</div>
-				</div>
-				<select name="locationPrecision" id="sel-loc-precision" class="select" disabled>
-					<option value="area" selected>仅城市与区县</option>
-					<option value="landmark">街道与附近地标</option>
-					<option value="exact">精确坐标与地标</option>
-				</select>
 			</div>
 		</div>
-		<span class="label">同步与通知权限</span>
+		<span class="label">同步与写入权限</span>
 		<div class="list-card">
 			<label class="list-row">
 				<div>
@@ -354,10 +366,11 @@ function renderConsentHtml(
 <script>
 	const form = document.getElementById("consent-form");
 	const cats = Array.from(form.querySelectorAll('input[name="category"]'));
-	const healthCats = cats.filter(el => el.value !== "location");
+	const healthCats = cats.filter(el => el.dataset.group === "health");
 	const regular = healthCats.filter(el => el.dataset.sensitive !== "1");
 	const locCb = document.getElementById("cb-loc");
-	const locPrecisionSel = document.getElementById("sel-loc-precision");
+	const locSegWrap = document.getElementById("loc-seg-wrap");
+	const locRadios = Array.from(form.querySelectorAll('input[name="locationPrecision"]'));
 	const syncCb = document.getElementById("cb-sync");
 	const notifyCb = document.getElementById("cb-notify");
 	const writeCb = document.getElementById("cb-write");
@@ -374,11 +387,11 @@ function renderConsentHtml(
 		} else {
 			writeCb.disabled = false;
 		}
-		if (!locCb.checked) {
-			locPrecisionSel.value = "area";
-			locPrecisionSel.disabled = true;
-		} else {
-			locPrecisionSel.disabled = false;
+		const locOn = locCb.checked;
+		locSegWrap.classList.toggle("is-disabled", !locOn);
+		for (const r of locRadios) {
+			r.disabled = !locOn;
+			if (!locOn) r.checked = r.value === "area";
 		}
 		if (!syncCb.checked) {
 			notifyCb.checked = false;
@@ -386,7 +399,7 @@ function renderConsentHtml(
 		} else {
 			notifyCb.disabled = false;
 		}
-		toggleBtn.textContent = regular.every(c => c.checked) ? "清空选择" : "全选常规指标";
+		toggleBtn.textContent = regular.every(c => c.checked) ? "清空常规指标" : "全选常规指标";
 	}
 	toggleBtn.addEventListener("click", () => {
 		const allOn = regular.every(c => c.checked);

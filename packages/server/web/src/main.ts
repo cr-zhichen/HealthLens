@@ -2612,14 +2612,159 @@ async function triggerWebSync(deviceId?: string, categoriesArg?: string[]) {
 	}
 }
 
+const CONTEXT_CATEGORY_IDS = new Set([
+	"location",
+	"schedule",
+	"alarms",
+	"signals",
+]);
+const expandedAgentHealthIds = new Set<string>();
+
+function renderPermissionGrid(
+	list: CategoryMeta[],
+	inputName: string,
+	checkedSet: Set<string>,
+	inCard = false,
+): string {
+	return `<div class="perm-grid${inCard ? " in-card" : ""}">${list
+		.map(
+			(c) => `
+		<label class="perm-cell">
+			<input type="checkbox" name="${inputName}" value="${c.id}" data-group="${CONTEXT_CATEGORY_IDS.has(c.id) ? "context" : "health"}" data-sensitive="${c.sensitive ? "1" : "0"}" ${checkedSet.has(c.id) ? "checked" : ""} />
+			<span>${escapeHtml(c.name)}</span>
+		</label>`,
+		)
+		.join("")}</div>`;
+}
+
+function renderLocationPrecisionSeg(
+	radioName: string,
+	current: LocationPrecision,
+	disabled: boolean,
+	wrapId: string,
+): string {
+	const options: Array<[LocationPrecision, string]> = [
+		["area", "仅城市与区县"],
+		["landmark", "街道与附近地标"],
+		["exact", "精确坐标与地标"],
+	];
+	return `<div class="seg-loc${disabled ? " is-disabled" : ""}" id="${wrapId}" role="radiogroup" aria-label="位置精度">${options
+		.map(
+			([val, label]) =>
+				`<label class="seg-opt"><input type="radio" name="${radioName}" value="${val}" ${current === val ? "checked" : ""} ${disabled ? "disabled" : ""} /><span>${label}</span></label>`,
+		)
+		.join("")}</div>`;
+}
+
+function renderAgentPermissionRows(a: AgentItem): string {
+	const allowedSet = new Set<string>(a.allowedCategories ?? []);
+	const healthCats = categories.filter((c) => !CONTEXT_CATEGORY_IDS.has(c.id));
+	const regularHealthCats = healthCats.filter((c) => !c.sensitive);
+	const sensitiveHealthCats = healthCats.filter((c) => c.sensitive);
+	const nonLocContextCats = categories.filter(
+		(c) => CONTEXT_CATEGORY_IDS.has(c.id) && c.id !== "location",
+	);
+
+	const grantedHealth = healthCats.filter((c) => allowedSet.has(c.id));
+	const grantedSensitiveHealth = sensitiveHealthCats.filter((c) =>
+		allowedSet.has(c.id),
+	);
+	const grantedNonLocContext = nonLocContextCats.filter((c) =>
+		allowedSet.has(c.id),
+	);
+	const hasLocation = allowedSet.has("location");
+	const hasContext = grantedNonLocContext.length > 0 || hasLocation;
+
+	const sep = '<span class="perm-sep" aria-hidden="true">·</span>';
+	const rows: string[] = [];
+
+	if (grantedHealth.length > 0 || !hasContext) {
+		const allRegular =
+			regularHealthCats.length > 0 &&
+			regularHealthCats.every((c) => allowedSet.has(c.id));
+		const isExpanded = expandedAgentHealthIds.has(a.id);
+		let healthValHtml: string;
+		if (grantedHealth.length === 0) {
+			healthValHtml = '<span class="perm-muted">未授权</span>';
+		} else if (allRegular && !isExpanded) {
+			const allHealth =
+				sensitiveHealthCats.length > 0 &&
+				grantedSensitiveHealth.length === sensitiveHealthCats.length;
+			if (allHealth) {
+				healthValHtml = `<span>全部 ${healthCats.length} 类健康指标</span><span class="perm-muted">（含${grantedSensitiveHealth.map((c) => escapeHtml(c.name)).join("、")}）</span><button type="button" class="perm-toggle-btn" data-toggle-agent-health="${escapeHtml(a.id)}">查看明细</button>`;
+			} else {
+				const parts = [
+					`<span>常规 ${regularHealthCats.length} 类健康指标</span>`,
+					...grantedSensitiveHealth.map(
+						(c) => `<span>${escapeHtml(c.name)}</span>`,
+					),
+				];
+				healthValHtml = `${parts.join(sep)}<button type="button" class="perm-toggle-btn" data-toggle-agent-health="${escapeHtml(a.id)}">查看明细</button>`;
+			}
+		} else {
+			const names = grantedHealth
+				.map((c) => `<span>${escapeHtml(c.name)}</span>`)
+				.join(sep);
+			const collapseBtn = allRegular
+				? `<button type="button" class="perm-toggle-btn" data-toggle-agent-health="${escapeHtml(a.id)}">收起</button>`
+				: "";
+			healthValHtml = `${names}${collapseBtn}`;
+		}
+		rows.push(
+			`<div class="agent-perm-k">健康数据</div><div class="agent-perm-v">${healthValHtml}</div>`,
+		);
+	}
+
+	if (hasContext) {
+		const ctxParts: string[] = grantedNonLocContext.map(
+			(c) => `<span>${escapeHtml(c.name)}</span>`,
+		);
+		if (hasLocation) {
+			if (a.locationPrecision === "exact") {
+				ctxParts.push(
+					'<span class="perm-inline-loc"><span>位置与停留</span><span class="badge warn">精确坐标</span></span>',
+				);
+			} else if (a.locationPrecision === "landmark") {
+				ctxParts.push(
+					'<span class="perm-inline-loc"><span>位置与停留</span><span class="badge">街道与地标</span></span>',
+				);
+			} else {
+				ctxParts.push(
+					'<span class="perm-inline-loc"><span>位置与停留</span><span class="badge">仅城市区县</span></span>',
+				);
+			}
+		}
+		rows.push(
+			`<div class="agent-perm-k">生活上下文</div><div class="agent-perm-v">${ctxParts.join(sep)}</div>`,
+		);
+	}
+
+	const capParts: string[] = [];
+	if (a.canRequestSync) capParts.push("<span>主动请求同步</span>");
+	if (a.canNotifyUser) capParts.push("<span>发送解锁通知</span>");
+	if (a.canWriteDevice) {
+		capParts.push('<span class="badge warn">写入日程与闹钟</span>');
+	}
+	rows.push(
+		`<div class="agent-perm-k">操作权限</div><div class="agent-perm-v">${capParts.length ? capParts.join(sep) : '<span class="perm-muted">仅读取已同步数据</span>'}</div>`,
+	);
+
+	return rows.join("");
+}
+
 function renderAgentsTab(el: HTMLElement) {
 	const d = agentsData ?? {
 		mcpUrl: `${window.location.origin}/mcp`,
 		agents: [],
 	};
 	const agents: AgentItem[] = d.agents ?? [];
-	const catName = (id: string) =>
-		categories.find((c) => c.id === id)?.name ?? id;
+	const healthCats = categories.filter((c) => !CONTEXT_CATEGORY_IDS.has(c.id));
+	const nonLocContextCats = categories.filter(
+		(c) => CONTEXT_CATEGORY_IDS.has(c.id) && c.id !== "location",
+	);
+	const defaultCheckedSet = new Set(
+		categories.filter((c) => c.defaultEnabled).map((c) => c.id),
+	);
 
 	el.innerHTML = `
 		<div class="card" style="margin-top:18px">
@@ -2646,36 +2791,48 @@ function renderAgentsTab(el: HTMLElement) {
 			<details class="fold">
 				<summary>客户端不支持 OAuth？生成带密钥的专属地址</summary>
 				<div class="fold-body">
-					<form id="key-url-form" style="display:grid;gap:12px">
+					<form id="key-url-form" style="display:grid;gap:14px">
 						<div style="display:flex;gap:8px;flex-wrap:wrap">
 							<input id="key-agent-name" class="input" style="flex:1;min-width:180px" placeholder="应用名称，例如 OpenClaw" required />
 							<button class="btn primary" type="submit">生成专属地址</button>
 						</div>
-						<div class="choice-box">
-							${categories
-								.filter((c) => c.id !== "location")
-								.map(
-									(c) => `
-								<label class="choice-row">
-									<span class="chk"><input type="checkbox" name="key-cat" value="${c.id}" ${c.defaultEnabled ? "checked" : ""} /><span>${escapeHtml(c.name)}</span></span>
-									${c.sensitive ? '<span class="badge warn">敏感</span>' : ""}
-								</label>`,
-								)
-								.join("")}
+						<div>
+							<div class="perm-section-head">
+								<span class="label">健康数据</span>
+								<button type="button" class="link-btn" style="font-size:12px" id="key-toggle-regular">清空选择</button>
+							</div>
+							${renderPermissionGrid(healthCats, "key-cat", defaultCheckedSet)}
 						</div>
-						<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:13px">
-							<label class="chk"><input type="checkbox" id="key-cat-location" name="key-cat" value="location" /><span>允许读取位置与停留</span></label>
-							<label style="display:inline-flex;align-items:center;gap:6px;font-size:13px">
-								<span style="color:var(--muted)">位置精度</span>
-								<select id="key-loc-precision" class="select" style="width:auto;padding:4px 9px;font-size:12.5px" disabled>
-									<option value="area" selected>仅城市与区县</option>
-									<option value="landmark">街道与附近地标</option>
-									<option value="exact">精确坐标与地标</option>
-								</select>
-							</label>
-							<label class="chk"><input type="checkbox" id="key-can-sync" checked /><span>允许请求同步</span></label>
-							<label class="chk"><input type="checkbox" id="key-can-notify" /><span>允许发送解锁通知</span></label>
-							<label class="chk"><input type="checkbox" id="key-can-write" disabled /><span>允许写入日程、待办与系统闹钟</span></label>
+						<div>
+							<div class="perm-section-head">
+								<span class="label">生活上下文与位置（可选）</span>
+							</div>
+							<div class="list-card">
+								${renderPermissionGrid(nonLocContextCats, "key-cat", defaultCheckedSet, true)}
+								<div class="perm-loc-bar">
+									<label class="chk"><input type="checkbox" id="key-cat-location" name="key-cat" value="location" data-group="context" data-sensitive="1" /><span>允许读取位置与停留</span></label>
+									${renderLocationPrecisionSeg("key-loc-precision", "area", true, "key-loc-seg")}
+								</div>
+							</div>
+						</div>
+						<div>
+							<div class="perm-section-head">
+								<span class="label">同步与写入能力</span>
+							</div>
+							<div class="list-card">
+								<div class="list-row" style="padding:9px 12px">
+									<span style="font-size:13px;font-weight:500">允许请求同步</span>
+									<label class="switch"><input type="checkbox" id="key-can-sync" checked /></label>
+								</div>
+								<div class="list-row" style="padding:9px 12px">
+									<span style="font-size:13px;font-weight:500">允许发送解锁通知</span>
+									<label class="switch"><input type="checkbox" id="key-can-notify" /></label>
+								</div>
+								<div class="list-row" style="padding:9px 12px">
+									<span style="font-size:13px;font-weight:500">允许写入日程、待办与系统闹钟</span>
+									<label class="switch"><input type="checkbox" id="key-can-write" disabled /></label>
+								</div>
+							</div>
 						</div>
 						<div style="font-size:12px;color:var(--muted)">专属地址等同于访问凭证，只显示一次，泄露后请在下方立即撤销。</div>
 					</form>
@@ -2690,37 +2847,18 @@ function renderAgentsTab(el: HTMLElement) {
 					? agents
 							.map(
 								(a) => `
-				<div class="list-row" style="align-items:flex-start;flex-wrap:wrap">
-					<div style="flex:1;min-width:240px">
-						<div style="font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-							<span>${escapeHtml(a.displayName)}</span>
-							<span style="font-size:12px;font-weight:400;color:var(--muted)">${escapeHtml(a.sourceDomain || "OAuth 应用")}</span>
-							${a.canRequestSync ? '<span class="badge ok">允许请求同步</span>' : '<span class="badge">仅读已有数据</span>'}
-							${a.canNotifyUser ? '<span class="badge warn">允许发送解锁通知</span>' : ""}
-							${a.canWriteDevice ? '<span class="badge warn">允许写入日程与闹钟</span>' : ""}
+				<div class="list-row agent-item">
+					<div class="agent-head">
+						<div class="agent-title-group">
+							<span class="agent-name">${escapeHtml(a.displayName)}</span>
+							<span class="agent-meta num">${escapeHtml(a.sourceDomain || "OAuth 应用")} · 最近访问 ${escapeHtml(a.lastUsedText)}</span>
 						</div>
-						<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:8px">
-							${(a.allowedCategories ?? [])
-								.map((cid: string) => {
-									if (cid === "location") {
-										if (a.locationPrecision === "exact") {
-											return '<span class="badge warn">位置与停留（精确坐标与地标）</span>';
-										}
-										if (a.locationPrecision === "landmark") {
-											return '<span class="badge ok">位置与停留（街道与附近地标）</span>';
-										}
-										return '<span class="badge">位置与停留（仅城市与区县）</span>';
-									}
-									return `<span class="badge">${escapeHtml(catName(cid))}</span>`;
-								})
-								.join("")}
+						<div class="agent-actions">
+							<button class="btn small" data-edit-agent="${escapeHtml(a.id)}">修改权限</button>
+							<button class="btn small danger" data-revoke-agent="${escapeHtml(a.id)}" data-agent-name="${escapeHtml(a.displayName)}">撤销授权</button>
 						</div>
-						<div style="font-size:12px;color:var(--muted);margin-top:6px">最近访问：${escapeHtml(a.lastUsedText)}</div>
 					</div>
-					<div style="display:flex;gap:8px">
-						<button class="btn small" data-edit-agent="${escapeHtml(a.id)}">修改权限</button>
-						<button class="btn small danger" data-revoke-agent="${escapeHtml(a.id)}" data-agent-name="${escapeHtml(a.displayName)}">撤销授权</button>
-					</div>
+					<div class="agent-perms">${renderAgentPermissionRows(a)}</div>
 				</div>`,
 							)
 							.join("")
@@ -2728,6 +2866,21 @@ function renderAgentsTab(el: HTMLElement) {
 			}
 		</div>
 	`;
+
+	for (const btn of el.querySelectorAll<HTMLButtonElement>(
+		"[data-toggle-agent-health]",
+	)) {
+		btn.addEventListener("click", () => {
+			const id = btn.dataset.toggleAgentHealth ?? "";
+			if (!id) return;
+			if (expandedAgentHealthIds.has(id)) {
+				expandedAgentHealthIds.delete(id);
+			} else {
+				expandedAgentHealthIds.add(id);
+			}
+			renderAgentsTab(el);
+		});
+	}
 
 	for (const btn of el.querySelectorAll<HTMLButtonElement>("[data-platform]")) {
 		btn.addEventListener("click", () => {
@@ -2742,9 +2895,10 @@ function renderAgentsTab(el: HTMLElement) {
 	const keyLocCb = document.getElementById(
 		"key-cat-location",
 	) as HTMLInputElement | null;
-	const keyLocPrecisionSel = document.getElementById(
-		"key-loc-precision",
-	) as HTMLSelectElement | null;
+	const keyLocSeg = document.getElementById("key-loc-seg");
+	const keyLocRadios = Array.from(
+		el.querySelectorAll<HTMLInputElement>('input[name="key-loc-precision"]'),
+	);
 	const keySyncCb = document.getElementById(
 		"key-can-sync",
 	) as HTMLInputElement | null;
@@ -2754,13 +2908,16 @@ function renderAgentsTab(el: HTMLElement) {
 	const keyWriteCb = document.getElementById(
 		"key-can-write",
 	) as HTMLInputElement | null;
+	const keyToggleRegularBtn = document.getElementById(
+		"key-toggle-regular",
+	) as HTMLButtonElement | null;
 	const syncKeyFormControls = () => {
-		if (keyLocCb && keyLocPrecisionSel) {
-			if (!keyLocCb.checked) {
-				keyLocPrecisionSel.value = "area";
-				keyLocPrecisionSel.disabled = true;
-			} else {
-				keyLocPrecisionSel.disabled = false;
+		if (keyLocCb && keyLocSeg) {
+			const locOn = keyLocCb.checked;
+			keyLocSeg.classList.toggle("is-disabled", !locOn);
+			for (const r of keyLocRadios) {
+				r.disabled = !locOn;
+				if (!locOn) r.checked = r.value === "area";
 			}
 		}
 		if (keySyncCb && keyNotifyCb) {
@@ -2782,7 +2939,31 @@ function renderAgentsTab(el: HTMLElement) {
 				keyWriteCb.disabled = false;
 			}
 		}
+		if (keyToggleRegularBtn) {
+			const regBoxes = Array.from(
+				el.querySelectorAll<HTMLInputElement>(
+					'input[name="key-cat"][data-group="health"][data-sensitive="0"]',
+				),
+			);
+			keyToggleRegularBtn.textContent =
+				regBoxes.length > 0 && regBoxes.every((c) => c.checked)
+					? "清空常规指标"
+					: "全选常规指标";
+		}
 	};
+	keyToggleRegularBtn?.addEventListener("click", () => {
+		const healthBoxes = Array.from(
+			el.querySelectorAll<HTMLInputElement>(
+				'input[name="key-cat"][data-group="health"]',
+			),
+		);
+		const regBoxes = healthBoxes.filter((c) => c.dataset.sensitive === "0");
+		const allOn = regBoxes.length > 0 && regBoxes.every((c) => c.checked);
+		for (const c of healthBoxes) {
+			c.checked = allOn ? false : c.dataset.sensitive === "0";
+		}
+		syncKeyFormControls();
+	});
 	keyLocCb?.addEventListener("change", syncKeyFormControls);
 	keySyncCb?.addEventListener("change", syncKeyFormControls);
 	for (const cb of el.querySelectorAll<HTMLInputElement>(
@@ -2818,8 +2999,9 @@ function renderAgentsTab(el: HTMLElement) {
 			const locationPrecision: LocationPrecision = allowedCategories.includes(
 				"location",
 			)
-				? ((document.getElementById("key-loc-precision") as HTMLSelectElement)
-						.value as LocationPrecision)
+				? ((el.querySelector<HTMLInputElement>(
+						'input[name="key-loc-precision"]:checked',
+					)?.value as LocationPrecision | undefined) ?? "area")
 				: "area";
 			try {
 				const res = await apiFetch<{
@@ -2870,47 +3052,46 @@ function renderAgentsTab(el: HTMLElement) {
 			openModal(`
 				<h3 style="margin:0 0 14px;font-size:17px">修改 AI 应用权限</h3>
 				<form id="edit-agent-form">
-					<div style="margin-bottom:14px">
+					<div class="perm-section">
 						<label class="label" for="ed-name">显示名称（用于锁屏同步通知标题）</label>
 						<input id="ed-name" class="input" value="${escapeHtml(a.displayName)}" required />
 					</div>
-					<label class="label">允许读取的健康指标</label>
-					<div class="choice-box" style="margin-bottom:14px">
-						${categories
-							.filter((c) => c.id !== "location")
-							.map(
-								(c) => `
-							<label class="choice-row">
-								<span class="chk"><input type="checkbox" name="ed-cat" value="${c.id}" ${allowedSet.has(c.id) ? "checked" : ""} /><span>${escapeHtml(c.name)}</span></span>
-								${c.sensitive ? '<span class="badge warn">敏感</span>' : ""}
-							</label>`,
-							)
-							.join("")}
+					<div class="perm-section">
+						<div class="perm-section-head">
+							<span class="label">健康数据</span>
+							<button type="button" class="link-btn" style="font-size:12px" id="ed-toggle-regular">全选常规指标</button>
+						</div>
+						${renderPermissionGrid(healthCats, "ed-cat", allowedSet)}
 					</div>
-					<div class="list-card">
-						<div class="list-row" style="padding:10px 12px">
-							<span style="font-size:13px;font-weight:500">允许读取位置与停留</span>
-							<label class="switch"><input id="ed-loc" type="checkbox" ${allowedSet.has("location") ? "checked" : ""} /></label>
+					<div class="perm-section">
+						<div class="perm-section-head">
+							<span class="label">生活上下文与位置</span>
 						</div>
-						<div class="list-row" style="padding:10px 12px">
-							<span style="font-size:13px;font-weight:500">位置精度</span>
-							<select id="ed-loc-precision" class="select" style="width:auto;padding:5px 10px;font-size:13px" ${allowedSet.has("location") ? "" : "disabled"}>
-								<option value="area" ${(a.locationPrecision ?? "area") === "area" ? "selected" : ""}>仅城市与区县</option>
-								<option value="landmark" ${a.locationPrecision === "landmark" ? "selected" : ""}>街道与附近地标</option>
-								<option value="exact" ${a.locationPrecision === "exact" ? "selected" : ""}>精确坐标与地标</option>
-							</select>
+						<div class="list-card">
+							${renderPermissionGrid(nonLocContextCats, "ed-cat", allowedSet, true)}
+							<div class="perm-loc-bar">
+								<label class="chk"><input id="ed-loc" type="checkbox" ${allowedSet.has("location") ? "checked" : ""} /><span>允许读取位置与停留</span></label>
+								${renderLocationPrecisionSeg("ed-loc-precision", a.locationPrecision ?? "area", !allowedSet.has("location"), "ed-loc-seg")}
+							</div>
 						</div>
-						<div class="list-row" style="padding:10px 12px">
-							<span style="font-size:13px;font-weight:500">允许请求同步</span>
-							<label class="switch"><input id="ed-sync" type="checkbox" ${a.canRequestSync ? "checked" : ""} /></label>
+					</div>
+					<div class="perm-section" style="margin-bottom:0">
+						<div class="perm-section-head">
+							<span class="label">同步与写入能力</span>
 						</div>
-						<div class="list-row" style="padding:10px 12px">
-							<span style="font-size:13px;font-weight:500">允许发送解锁通知</span>
-							<label class="switch"><input id="ed-notify" type="checkbox" ${a.canNotifyUser ? "checked" : ""} ${a.canRequestSync ? "" : "disabled"} /></label>
-						</div>
-						<div class="list-row" style="padding:10px 12px">
-							<span style="font-size:13px;font-weight:500">允许写入日程、待办与系统闹钟</span>
-							<label class="switch"><input id="ed-write" type="checkbox" ${a.canWriteDevice ? "checked" : ""} ${allowedSet.has("schedule") || allowedSet.has("alarms") ? "" : "disabled"} /></label>
+						<div class="list-card">
+							<div class="list-row" style="padding:9px 12px">
+								<span style="font-size:13px;font-weight:500">允许请求同步</span>
+								<label class="switch"><input id="ed-sync" type="checkbox" ${a.canRequestSync ? "checked" : ""} /></label>
+							</div>
+							<div class="list-row" style="padding:9px 12px">
+								<span style="font-size:13px;font-weight:500">允许发送解锁通知</span>
+								<label class="switch"><input id="ed-notify" type="checkbox" ${a.canNotifyUser ? "checked" : ""} ${a.canRequestSync ? "" : "disabled"} /></label>
+							</div>
+							<div class="list-row" style="padding:9px 12px">
+								<span style="font-size:13px;font-weight:500">允许写入日程、待办与系统闹钟</span>
+								<label class="switch"><input id="ed-write" type="checkbox" ${a.canWriteDevice ? "checked" : ""} ${allowedSet.has("schedule") || allowedSet.has("alarms") ? "" : "disabled"} /></label>
+							</div>
 						</div>
 					</div>
 					<div class="modal-actions">
@@ -2920,18 +3101,26 @@ function renderAgentsTab(el: HTMLElement) {
 				</form>
 			`);
 			const edLoc = document.getElementById("ed-loc") as HTMLInputElement;
-			const edLocPrecision = document.getElementById(
-				"ed-loc-precision",
-			) as HTMLSelectElement;
+			const edLocSeg = document.getElementById("ed-loc-seg");
+			const edLocRadios = Array.from(
+				modalRoot.querySelectorAll<HTMLInputElement>(
+					'input[name="ed-loc-precision"]',
+				),
+			);
 			const edSync = document.getElementById("ed-sync") as HTMLInputElement;
 			const edNotify = document.getElementById("ed-notify") as HTMLInputElement;
 			const edWrite = document.getElementById("ed-write") as HTMLInputElement;
+			const edToggleRegular = document.getElementById(
+				"ed-toggle-regular",
+			) as HTMLButtonElement | null;
 			const syncEditModalControls = () => {
-				if (!edLoc.checked) {
-					edLocPrecision.value = "area";
-					edLocPrecision.disabled = true;
-				} else {
-					edLocPrecision.disabled = false;
+				if (edLocSeg) {
+					const locOn = edLoc.checked;
+					edLocSeg.classList.toggle("is-disabled", !locOn);
+					for (const r of edLocRadios) {
+						r.disabled = !locOn;
+						if (!locOn) r.checked = r.value === "area";
+					}
 				}
 				if (!edSync.checked) {
 					edNotify.checked = false;
@@ -2950,7 +3139,31 @@ function renderAgentsTab(el: HTMLElement) {
 				} else {
 					edWrite.disabled = false;
 				}
+				if (edToggleRegular) {
+					const regBoxes = Array.from(
+						modalRoot.querySelectorAll<HTMLInputElement>(
+							'input[name="ed-cat"][data-group="health"][data-sensitive="0"]',
+						),
+					);
+					edToggleRegular.textContent =
+						regBoxes.length > 0 && regBoxes.every((c) => c.checked)
+							? "清空常规指标"
+							: "全选常规指标";
+				}
 			};
+			edToggleRegular?.addEventListener("click", () => {
+				const healthBoxes = Array.from(
+					modalRoot.querySelectorAll<HTMLInputElement>(
+						'input[name="ed-cat"][data-group="health"]',
+					),
+				);
+				const regBoxes = healthBoxes.filter((c) => c.dataset.sensitive === "0");
+				const allOn = regBoxes.length > 0 && regBoxes.every((c) => c.checked);
+				for (const c of healthBoxes) {
+					c.checked = allOn ? false : c.dataset.sensitive === "0";
+				}
+				syncEditModalControls();
+			});
 			edLoc.addEventListener("change", syncEditModalControls);
 			edSync.addEventListener("change", syncEditModalControls);
 			for (const cb of modalRoot.querySelectorAll<HTMLInputElement>(
@@ -2958,6 +3171,7 @@ function renderAgentsTab(el: HTMLElement) {
 			)) {
 				cb.addEventListener("change", syncEditModalControls);
 			}
+			syncEditModalControls();
 			document
 				.getElementById("cancel-ed-agent")
 				?.addEventListener("click", closeModal);
@@ -2974,7 +3188,9 @@ function renderAgentsTab(el: HTMLElement) {
 						allowedCategories.push("location");
 					}
 					const locationPrecision: LocationPrecision = edLoc.checked
-						? (edLocPrecision.value as LocationPrecision)
+						? ((modalRoot.querySelector<HTMLInputElement>(
+								'input[name="ed-loc-precision"]:checked',
+							)?.value as LocationPrecision | undefined) ?? "area")
 						: "area";
 					const canRequestSync = edSync.checked;
 					const canNotifyUser = canRequestSync && edNotify.checked;
