@@ -15,18 +15,23 @@ import {
 import { getLocationContext, type LocationContext } from "./location.ts";
 import {
 	CATEGORY_IDS,
+	formatDataOrigin,
 	METRIC_MAP,
 	metricCategoryOf,
 	parseJsonCategories,
+	parseSupplementOrigins,
+	parseWearableSources,
 } from "./taxonomy.ts";
 import type {
 	AppEnv,
 	CategoryId,
+	DataOrigin,
 	DeviceRow,
 	LocationPrecision,
 	MedicationLogRow,
 	MedicationRow,
 	UserRow,
+	WearableSourceStatus,
 } from "./types.ts";
 import { queryRecentDailyEnvironment } from "./weather.ts";
 
@@ -41,6 +46,8 @@ interface DailyRow {
 	max_value: number | null;
 	latest_value: number | null;
 	sample_count: number;
+	source_provider?: string | null;
+	source_name?: string | null;
 }
 
 interface SleepRow {
@@ -63,6 +70,9 @@ interface SleepRow {
 	respiratory_rate: number | null;
 	breathing_disturbances: number | null;
 	stages_json: string;
+	source_provider?: string | null;
+	source_name?: string | null;
+	supplement_sources_json?: string | null;
 }
 
 interface RawStage {
@@ -81,6 +91,7 @@ interface SleepNapSummary {
 	avgHr: number | null;
 	minHr: number | null;
 	avgHrv: number | null;
+	origin?: DataOrigin;
 }
 
 interface ResolvedSleepNight {
@@ -100,6 +111,8 @@ interface ResolvedSleepNight {
 	wristTempDelta: number | null;
 	respiratoryRate: number | null;
 	breathingDisturbances: number | null;
+	origin: DataOrigin | null;
+	supplementOrigins: Record<string, DataOrigin>;
 	naps: SleepNapSummary[];
 }
 
@@ -153,6 +166,8 @@ function resolveDailySleep(
 		wristTempDelta: number | null;
 		respiratoryRate: number | null;
 		breathingDisturbances: number | null;
+		origin: DataOrigin | null;
+		supplementOrigins: Record<string, DataOrigin>;
 	}
 
 	const byDate = new Map<string, CandidateCluster[]>();
@@ -196,6 +211,10 @@ function resolveDailySleep(
 			clusters.push(cur);
 		}
 
+		const rowOrigin = formatDataOrigin(row.source_provider, row.source_name);
+		const rowSupplementOrigins = parseSupplementOrigins(
+			row.supplement_sources_json,
+		);
 		const list = byDate.get(row.date) ?? [];
 		if (clusters.length > 1) {
 			for (const cluster of clusters) {
@@ -242,6 +261,8 @@ function resolveDailySleep(
 					wristTempDelta: row.wrist_temp_delta,
 					respiratoryRate: row.respiratory_rate,
 					breathingDisturbances: row.breathing_disturbances,
+					origin: rowOrigin,
+					supplementOrigins: rowSupplementOrigins,
 				});
 			}
 		} else {
@@ -264,6 +285,8 @@ function resolveDailySleep(
 				wristTempDelta: row.wrist_temp_delta,
 				respiratoryRate: row.respiratory_rate,
 				breathingDisturbances: row.breathing_disturbances,
+				origin: rowOrigin,
+				supplementOrigins: rowSupplementOrigins,
 			});
 		}
 		byDate.set(row.date, list);
@@ -305,6 +328,7 @@ function resolveDailySleep(
 				avgHr: n.fromRetroactiveSplit ? null : n.avgHr,
 				minHr: n.fromRetroactiveSplit ? null : n.minHr,
 				avgHrv: n.fromRetroactiveSplit ? null : n.avgHrv,
+				...(n.origin ? { origin: n.origin } : {}),
 			}));
 
 		resolved.push({
@@ -324,6 +348,8 @@ function resolveDailySleep(
 			wristTempDelta: primary.wristTempDelta,
 			respiratoryRate: primary.respiratoryRate,
 			breathingDisturbances: primary.breathingDisturbances,
+			origin: primary.origin,
+			supplementOrigins: primary.supplementOrigins,
 			naps,
 		});
 	}
@@ -433,6 +459,8 @@ interface WorkoutRow {
 	hr_zones_json: string;
 	metadata_json: string;
 	detail_r2_key?: string | null;
+	source_provider?: string | null;
+	source_name?: string | null;
 }
 
 interface SampleRow {
@@ -447,7 +475,21 @@ interface SampleRow {
 	value_text: string | null;
 	unit: string;
 	source_name: string;
+	source_provider?: string | null;
 	payload_json: string;
+}
+
+function collectDistinctOrigins(
+	items: ReadonlyArray<DataOrigin | null | undefined>,
+): DataOrigin[] {
+	const seen = new Map<string, DataOrigin>();
+	for (const origin of items) {
+		if (!origin) continue;
+		if (!seen.has(origin.provider)) {
+			seen.set(origin.provider, origin);
+		}
+	}
+	return [...seen.values()];
 }
 
 export function primaryValue(row: DailyRow): number | null {
@@ -539,6 +581,39 @@ export async function getFreshnessInfo(
 				nowMs,
 			})
 		: null;
+	const wearableSourceMap = new Map<string, WearableSourceStatus>();
+	const mappedDevices = devices.map((d) => {
+		const cats = parseJsonCategories(d.enabled_categories_json);
+		const runtime = buildDeviceRuntimeSummary(d, tz, {
+			includeTimezoneName,
+			nowMs,
+		});
+		const wearableSources = parseWearableSources(d.wearable_sources_json);
+		for (const ws of wearableSources) {
+			if (!wearableSourceMap.has(ws.provider)) {
+				wearableSourceMap.set(ws.provider, ws);
+			}
+		}
+		return {
+			id: d.id,
+			name: d.name,
+			systemVersion: d.system_version,
+			pushCapable: d.push_capable === 1,
+			notificationAuth: d.notification_auth,
+			enabledCategories: allowedSet
+				? cats.filter((c) => allowedSet.has(c))
+				: cats,
+			backfillProgress: d.backfill_progress,
+			backfillDone: d.backfill_done === 1,
+			todayUploadedCount: d.today_date === today ? d.today_uploaded_count : 0,
+			lastSyncAt: d.last_sync_at,
+			lastSyncLocal: formatLocalIso(d.last_sync_at, tz),
+			lastSyncText: formatRelativeAge(d.last_sync_at, nowMs),
+			...(runtime ? { runtime } : {}),
+			...(wearableSources.length > 0 ? { wearableSources } : {}),
+		};
+	});
+	const wearableSources = [...wearableSourceMap.values()];
 	return {
 		hasDevice: devices.length > 0,
 		primaryDeviceName: primary?.name ?? null,
@@ -548,30 +623,8 @@ export async function getFreshnessInfo(
 		lastSyncText: formatRelativeAge(lastSyncAt, nowMs),
 		isStale: ageMinutes === null || ageMinutes > 60,
 		...(deviceRuntime ? { deviceRuntime } : {}),
-		devices: devices.map((d) => {
-			const cats = parseJsonCategories(d.enabled_categories_json);
-			const runtime = buildDeviceRuntimeSummary(d, tz, {
-				includeTimezoneName,
-				nowMs,
-			});
-			return {
-				id: d.id,
-				name: d.name,
-				systemVersion: d.system_version,
-				pushCapable: d.push_capable === 1,
-				notificationAuth: d.notification_auth,
-				enabledCategories: allowedSet
-					? cats.filter((c) => allowedSet.has(c))
-					: cats,
-				backfillProgress: d.backfill_progress,
-				backfillDone: d.backfill_done === 1,
-				todayUploadedCount: d.today_date === today ? d.today_uploaded_count : 0,
-				lastSyncAt: d.last_sync_at,
-				lastSyncLocal: formatLocalIso(d.last_sync_at, tz),
-				lastSyncText: formatRelativeAge(d.last_sync_at, nowMs),
-				...(runtime ? { runtime } : {}),
-			};
-		}),
+		...(wearableSources.length > 0 ? { wearableSources } : {}),
+		devices: mappedDevices,
 	};
 }
 
@@ -640,6 +693,10 @@ export async function getHealthOverview(
 				respiratoryRate: latest.respiratoryRate,
 				breathingDisturbances: latest.breathingDisturbances,
 				deltaVs30dMin: deltaMin,
+				...(latest.origin ? { origin: latest.origin } : {}),
+				...(Object.keys(latest.supplementOrigins).length > 0
+					? { supplementOrigins: latest.supplementOrigins }
+					: {}),
 				...(regularity ? { regularity } : {}),
 				...(latest.naps.length > 0 ? { naps: latest.naps } : {}),
 			};
@@ -652,7 +709,7 @@ export async function getHealthOverview(
 		const placeholders = [...allowed].map(() => "?").join(", ");
 		const { results } = await db
 			.prepare(
-				`SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count
+				`SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, source_provider, source_name
 				 FROM metric_daily
 				 WHERE user_id = ? AND date BETWEEN ? AND ? AND category IN (${placeholders})
 				 ORDER BY date ASC`,
@@ -672,9 +729,14 @@ export async function getHealthOverview(
 	const latestMetric = (key: string) => {
 		const list = byMetric.get(key) ?? [];
 		const last = list[list.length - 1];
-		return last
-			? { date: last.date, value: primaryValue(last), unit: last.unit }
-			: null;
+		if (!last) return null;
+		const origin = formatDataOrigin(last.source_provider, last.source_name);
+		return {
+			date: last.date,
+			value: primaryValue(last),
+			unit: last.unit,
+			...(origin ? { origin } : {}),
+		};
 	};
 
 	// Heart & Autonomic
@@ -748,10 +810,14 @@ export async function getHealthOverview(
 			stepsList.find((r) => r.date === today) ??
 			stepsList[stepsList.length - 1];
 		const targetActDate = todaySteps?.date ?? today;
-		const actVal = (key: string) => {
+		const actRow = (key: string) => {
 			const list = byMetric.get(key) ?? [];
-			const row =
-				list.find((r) => r.date === targetActDate) ?? list[list.length - 1];
+			return (
+				list.find((r) => r.date === targetActDate) ?? list[list.length - 1]
+			);
+		};
+		const actVal = (key: string) => {
+			const row = actRow(key);
 			return row ? primaryValue(row) : null;
 		};
 		const days7: Array<{ date: string; steps: number }> = [];
@@ -764,6 +830,12 @@ export async function getHealthOverview(
 			});
 		}
 		const liveMotion = await getMotionLatestView(db, user, nowMs);
+		const actOrigin =
+			[todaySteps, actRow("active_energy"), actRow("distance_walking_running")]
+				.map((r) =>
+					r ? formatDataOrigin(r.source_provider, r.source_name) : null,
+				)
+				.find((o) => o !== null) ?? null;
 		activity = {
 			date: targetActDate,
 			steps: todaySteps ? Math.round(primaryValue(todaySteps) ?? 0) : 0,
@@ -772,6 +844,7 @@ export async function getHealthOverview(
 			standMinutes: actVal("stand_time"),
 			distanceMeters: actVal("distance_walking_running"),
 			series7d: days7,
+			...(actOrigin ? { origin: actOrigin } : {}),
 			...(liveMotion ? { liveMotion } : {}),
 		};
 	}
@@ -788,7 +861,7 @@ export async function getHealthOverview(
 		const bpSample = allowed.has("vitals")
 			? await db
 					.prepare(
-						`SELECT local_date, value_num, value_num2 FROM health_samples
+						`SELECT local_date, value_num, value_num2, source_provider, source_name FROM health_samples
 						 WHERE user_id = ? AND type = 'blood_pressure' AND deleted_at IS NULL AND local_date <= ?
 						 ORDER BY start_at DESC LIMIT 1`,
 					)
@@ -797,7 +870,12 @@ export async function getHealthOverview(
 						local_date: string;
 						value_num: number | null;
 						value_num2: number | null;
+						source_provider: string | null;
+						source_name: string | null;
 					}>()
+			: null;
+		const bpOrigin = bpSample
+			? formatDataOrigin(bpSample.source_provider, bpSample.source_name)
 			: null;
 		bodyAndVitals = {
 			weightKg: allowed.has("body") ? latestMetric("body_mass") : null,
@@ -815,6 +893,7 @@ export async function getHealthOverview(
 						date: bpSample.local_date,
 						systolic: bpSample.value_num,
 						diastolic: bpSample.value_num2,
+						...(bpOrigin ? { origin: bpOrigin } : {}),
 					}
 				: null,
 			bloodGlucose: allowed.has("vitals")
@@ -980,6 +1059,16 @@ export async function getHealthOverview(
 		}
 	}
 
+	let stress: {
+		latest: ReturnType<typeof latestMetric>;
+	} | null = null;
+	if (allowed.has("mindfulness")) {
+		const latestStress = latestMetric("stress_score");
+		if (latestStress) {
+			stress = { latest: latestStress };
+		}
+	}
+
 	return {
 		date: today,
 		timezone: user.timezone,
@@ -991,6 +1080,7 @@ export async function getHealthOverview(
 		workouts,
 		location,
 		...(mood ? { mood } : {}),
+		...(stress ? { stress } : {}),
 		...(medications ? { medications } : {}),
 		...(schedule ? { schedule } : {}),
 		...(alarms ? { alarms } : {}),
@@ -1066,6 +1156,10 @@ function formatWorkout(w: WorkoutRow, timezone = "Asia/Shanghai") {
 			: {}),
 		...(typeof meta.hasRoute === "boolean" ? { hasRoute: meta.hasRoute } : {}),
 		hasDetail: Boolean(w.detail_r2_key),
+		...(() => {
+			const origin = formatDataOrigin(w.source_provider, w.source_name);
+			return origin ? { origin } : {};
+		})(),
 	};
 }
 
@@ -1167,7 +1261,7 @@ export async function queryMetricSeries(
 
 		const { results } = await db
 			.prepare(
-				`SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count
+				`SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, source_provider, source_name
 				 FROM metric_daily
 				 WHERE user_id = ? AND metric = ? AND date BETWEEN ? AND ?
 				 ORDER BY date ASC`,
@@ -1204,6 +1298,9 @@ export async function queryMetricSeries(
 			deltaAbs !== null && prevStats.mean && prevStats.mean !== 0
 				? round((deltaAbs / prevStats.mean) * 100, 1)
 				: null;
+		const seriesOrigins = collectDistinctOrigins(
+			windowRows.map((r) => formatDataOrigin(r.source_provider, r.source_name)),
+		);
 
 		series[metric] = {
 			metric,
@@ -1212,12 +1309,17 @@ export async function queryMetricSeries(
 			granularity: "daily",
 			startDate,
 			endDate,
-			points: windowRows.map((r) => ({
-				date: r.date,
-				value: primaryValue(r),
-				min: r.min_value,
-				max: r.max_value,
-			})),
+			...(seriesOrigins.length > 0 ? { origins: seriesOrigins } : {}),
+			points: windowRows.map((r) => {
+				const origin = formatDataOrigin(r.source_provider, r.source_name);
+				return {
+					date: r.date,
+					value: primaryValue(r),
+					min: r.min_value,
+					max: r.max_value,
+					...(origin ? { origin } : {}),
+				};
+			}),
 			stats,
 			previousMean: prevStats.mean,
 			deltaAbs,
@@ -1271,6 +1373,10 @@ export async function analyzeSleep(
 			: null;
 
 	const regularity = computeSleepRegularity(resolved, user.timezone);
+	const sleepOrigins = collectDistinctOrigins([
+		...resolved.map((s) => s.origin),
+		...resolved.flatMap((s) => Object.values(s.supplementOrigins)),
+	]);
 	return {
 		startDate: start,
 		endDate: end,
@@ -1292,6 +1398,7 @@ export async function analyzeSleep(
 					.filter((v): v is number => v !== null),
 			).mean,
 			...(regularity ? { regularity } : {}),
+			...(sleepOrigins.length > 0 ? { origins: sleepOrigins } : {}),
 		},
 		nights: resolved.map((s) => ({
 			date: s.date,
@@ -1312,6 +1419,10 @@ export async function analyzeSleep(
 			wristTempDelta: s.wristTempDelta,
 			respiratoryRate: s.respiratoryRate,
 			breathingDisturbances: s.breathingDisturbances,
+			...(s.origin ? { origin: s.origin } : {}),
+			...(Object.keys(s.supplementOrigins).length > 0
+				? { supplementOrigins: s.supplementOrigins }
+				: {}),
 			...(s.naps.length > 0 ? { naps: s.naps } : {}),
 		})),
 	};
@@ -1473,7 +1584,7 @@ export async function compareTrendsAndBaseline(
 		if (!meta) continue;
 		const { results } = await db
 			.prepare(
-				`SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count
+				`SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, source_provider, source_name
 				 FROM metric_daily
 				 WHERE user_id = ? AND metric = ? AND date BETWEEN ? AND ?
 				 ORDER BY date ASC`,
@@ -1481,10 +1592,15 @@ export async function compareTrendsAndBaseline(
 			.bind(user.id, metric, earliest, endDate)
 			.all<DailyRow>();
 
-		const curVals = results
-			.filter((r) => r.date >= curStart && r.date <= endDate)
+		const curRows = results.filter(
+			(r) => r.date >= curStart && r.date <= endDate,
+		);
+		const curVals = curRows
 			.map(primaryValue)
 			.filter((v): v is number => v !== null);
+		const curOrigins = collectDistinctOrigins(
+			curRows.map((r) => formatDataOrigin(r.source_provider, r.source_name)),
+		);
 		const prevVals = results
 			.filter((r) => r.date >= prevStart && r.date <= prevEnd)
 			.map(primaryValue)
@@ -1543,6 +1659,7 @@ export async function compareTrendsAndBaseline(
 			},
 			zScore,
 			status,
+			...(curOrigins.length > 0 ? { origins: curOrigins } : {}),
 		});
 	}
 
@@ -1621,6 +1738,7 @@ export async function queryHealthRecords(
 					details = null;
 				}
 			}
+			const origin = formatDataOrigin(r.source_provider, r.source_name || null);
 			return {
 				id: r.id,
 				category: r.category,
@@ -1635,6 +1753,8 @@ export async function queryHealthRecords(
 				label: r.value_text,
 				unit: r.unit,
 				sourceName: r.source_name,
+				isThirdParty: origin !== null,
+				...(origin ? { origin } : {}),
 				...(details ? { details } : {}),
 			};
 		}),

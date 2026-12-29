@@ -807,6 +807,8 @@ private struct SettingsTabView: View {
     @State private var showRenameAlert = false
     @State private var draftName = ""
     @State private var showDisconnectSheet = false
+    @State private var showOppoLoginSheet = false
+    @State private var showDisconnectOppoSheet = false
 
     var body: some View {
         NavigationStack {
@@ -900,6 +902,8 @@ private struct SettingsTabView: View {
                         SectionFooterLabel(text: pushDescription)
                     }
 
+                    wearableSourcesSection
+
                     VStack(alignment: .leading, spacing: 8) {
                         SectionHeaderLabel(title: "数据与设备")
 
@@ -989,7 +993,169 @@ private struct SettingsTabView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
+            .confirmationDialog(
+                "断开后将停止从 OPPO 健康同步数据，已写入系统「健康」与服务器的记录会保留。",
+                isPresented: $showDisconnectOppoSheet,
+                titleVisibility: .visible
+            ) {
+                Button("断开连接", role: .destructive) {
+                    Task { await engine.disconnectWearable(providerId: WearableProviderDescriptor.oppo.id) }
+                }
+                Button("取消", role: .cancel) {}
+            }
+            .sheet(isPresented: $showOppoLoginSheet) {
+                OppoLoginSheet { status in
+                    await engine.handleWearableConnected(status)
+                }
+            }
         }
+    }
+
+    @ViewBuilder
+    private var wearableSourcesSection: some View {
+        let oppoStatus = engine.wearableSources.first { $0.provider == WearableProviderDescriptor.oppo.id }
+
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeaderLabel(title: "第三方穿戴数据源")
+
+            PanelCard {
+                if let status = oppoStatus {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(WearableSourceLabel.deviceSourceText(for: status))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(status.status == "connected" ? "已连接" : (status.status == "expired" ? "需重新验证" : "同步异常"))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(status.status == "connected" ? QuietPalette.statusOnline : QuietPalette.warning)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (status.status == "connected" ? QuietPalette.statusOnline : QuietPalette.warning).opacity(0.12),
+                                    in: Capsule()
+                                )
+                        }
+
+                        Text(WearableSourceLabel.badgeText(for: status.sourceName))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(QuietPalette.warning)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                QuietPalette.warning.opacity(0.12),
+                                in: Capsule()
+                            )
+
+                        Text(wearableSubtitle(for: status))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+
+                    Divider().padding(.leading, 16)
+
+                    if status.status == "expired" {
+                        Button {
+                            showOppoLoginSheet = true
+                        } label: {
+                            HStack {
+                                Text("重新验证账号")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(QuietPalette.warning)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button {
+                            Task { await engine.syncWearableManually() }
+                        } label: {
+                            HStack {
+                                Text(engine.isSyncing || engine.isSyncingWearable ? "正在同步穿戴数据…" : "立即同步穿戴数据")
+                                    .font(.subheadline)
+                                    .foregroundStyle(engine.isSyncing || engine.isSyncingWearable ? .secondary : .primary)
+                                Spacer()
+                                if engine.isSyncing || engine.isSyncingWearable {
+                                    ProgressView()
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .disabled(engine.isSyncing || engine.isSyncingWearable)
+                        .buttonStyle(.plain)
+                    }
+
+                    Divider().padding(.leading, 16)
+
+                    Button {
+                        showDisconnectOppoSheet = true
+                    } label: {
+                        HStack {
+                            Text("断开连接")
+                                .font(.subheadline)
+                                .foregroundStyle(QuietPalette.destructive)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        showOppoLoginSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("连接 OPPO 健康")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text("将 OPPO 手表/手环数据同步到系统「健康」并标注第三方来源")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            SectionFooterLabel(text: "第三方穿戴数据会在本机与网页控制台中统一标注「第三方数据 · 来源：品牌名」，不会覆盖 Apple Watch 已有记录。")
+        }
+    }
+
+    private func wearableSubtitle(for status: WearableSourceStatusPayload) -> String {
+        var parts: [String] = []
+        if let account = status.accountLabel, !account.isEmpty {
+            parts.append("账号 \(account)")
+        }
+        if let lastMs = status.lastSyncAt, lastMs > 0 {
+            let dt = Date(timeIntervalSince1970: Double(lastMs) / 1000.0)
+            let mins = max(0, Int(Date().timeIntervalSince(dt) / 60))
+            if mins < 1 { parts.append("上次同步：刚刚") }
+            else if mins < 60 { parts.append("上次同步：\(mins) 分钟前") }
+            else { parts.append("上次同步：\(mins / 60) 小时前") }
+        } else {
+            parts.append("等待首次同步")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var pushStatusText: String {

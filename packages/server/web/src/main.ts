@@ -22,7 +22,13 @@ const TREND_METRICS = [
 	{ key: "heart_rate", name: "平均心率", color: "var(--heart)" },
 	{ key: "hrv_sdnn", name: "心率变异性 HRV", color: "var(--recovery)" },
 	{ key: "sleep_duration", name: "睡眠时长", color: "var(--sleep-deep)" },
+	{
+		key: "sleeping_wrist_temperature",
+		name: "夜间手腕温度",
+		color: "var(--sleep-rem)",
+	},
 	{ key: "steps", name: "每日步数", color: "var(--text)" },
+	{ key: "stress_score", name: "压力指数", color: "var(--heart)" },
 	{ key: "body_mass", name: "体重", color: "var(--sleep-rem)" },
 ] as const;
 
@@ -149,9 +155,56 @@ interface BaselineRange {
 	high: number;
 }
 
+interface DataOrigin {
+	isThirdParty: true;
+	provider: string;
+	sourceName: string;
+}
+
+interface WearableSourceStatus {
+	provider: string;
+	sourceName: string;
+	accountLabel?: string | null;
+	status: "connected" | "expired" | "error";
+	connectedAt: number;
+	lastSyncAt?: number | null;
+}
+
+function renderThirdPartyBadge(origin?: DataOrigin | null): string {
+	if (!origin?.isThirdParty) return "";
+	return `<span class="badge warn">第三方数据 · 来源：${escapeHtml(origin.sourceName)}</span>`;
+}
+
+function renderThirdPartyBadges(
+	origins?: ReadonlyArray<DataOrigin | null | undefined>,
+): string {
+	if (!origins || origins.length === 0) return "";
+	const seen = new Set<string>();
+	const parts: string[] = [];
+	for (const origin of origins) {
+		if (!origin?.isThirdParty || seen.has(origin.provider)) continue;
+		seen.add(origin.provider);
+		parts.push(renderThirdPartyBadge(origin));
+	}
+	return parts.join("");
+}
+
+function renderWearableSourceBadge(ws: WearableSourceStatus): string {
+	const suffix =
+		ws.status === "expired"
+			? "（登录已过期）"
+			: ws.status === "error"
+				? "（同步异常）"
+				: "";
+	const cls = ws.status === "connected" ? "ok" : "warn";
+	return `<span class="badge ${cls}">第三方数据源 · ${escapeHtml(ws.sourceName)}${suffix}</span>`;
+}
+
 interface MetricReading {
 	value: number;
 	date?: string;
+	unit?: string;
+	origin?: DataOrigin | null;
 }
 
 interface WorkoutItem {
@@ -174,6 +227,7 @@ interface WorkoutItem {
 	weatherHumidityPct?: number | null;
 	hasDetail?: boolean;
 	hrZones?: number[];
+	origin?: DataOrigin | null;
 }
 
 interface WorkoutDetailResponse {
@@ -232,6 +286,8 @@ interface SleepOverview {
 		bedtimeStdDevMin?: number | null;
 		socialJetlagMin?: number | null;
 	} | null;
+	origin?: DataOrigin | null;
+	supplementOrigins?: Record<string, DataOrigin>;
 	naps?: SleepNapItem[];
 }
 
@@ -322,6 +378,7 @@ interface OverviewPayload {
 		primaryDeviceName?: string;
 		lastSyncText?: string;
 		deviceRuntime?: DeviceRuntimeSummary | null;
+		wearableSources?: WearableSourceStatus[];
 	};
 	sleep?: SleepOverview | null;
 	heart?: {
@@ -342,6 +399,7 @@ interface OverviewPayload {
 		exerciseMinutes?: number;
 		standMinutes?: number;
 		series7d?: Array<{ date: string; steps: number }>;
+		origin?: DataOrigin | null;
 		liveMotion?: {
 			currentActivity: string;
 			stationaryMinutes?: number | null;
@@ -359,6 +417,7 @@ interface OverviewPayload {
 			systolic: number;
 			diastolic: number;
 			date: string;
+			origin?: DataOrigin | null;
 		} | null;
 		vo2Max?: MetricReading | null;
 	};
@@ -377,6 +436,9 @@ interface OverviewPayload {
 			labels?: string[];
 			associations?: string[];
 		}>;
+	} | null;
+	stress?: {
+		latest?: MetricReading | null;
 	} | null;
 	medications?: {
 		summary: {
@@ -444,13 +506,20 @@ interface SleepNightItem {
 	asleepMin: number;
 	avgHr?: number | null;
 	minHr?: number | null;
+	origin?: DataOrigin | null;
+	supplementOrigins?: Record<string, DataOrigin>;
 	naps?: SleepNapItem[];
 }
 
 interface TrendsPayload {
 	series?: {
 		unit?: string;
-		points?: Array<{ date: string; value: number | null }>;
+		origins?: DataOrigin[];
+		points?: Array<{
+			date: string;
+			value: number | null;
+			origin?: DataOrigin | null;
+		}>;
 		stats?: { mean?: number | null; min?: number | null; max?: number | null };
 		baseline30d?: BaselineRange | null;
 		deltaPct?: number | null;
@@ -467,6 +536,7 @@ interface DeviceItem {
 	enabledCategories?: string[];
 	lastSyncText: string;
 	runtime?: DeviceRuntimeSummary | null;
+	wearableSources?: WearableSourceStatus[];
 }
 
 interface SyncRequestItem {
@@ -1625,7 +1695,15 @@ function renderOverviewTab(el: HTMLElement) {
 		const meds = d.medications;
 		const sigs = d.signals ?? [];
 		const moods = d.mood?.recentItems ?? [];
-		if (!meds && sigs.length === 0 && moods.length === 0) return "";
+		const latestStress = d.stress?.latest ?? null;
+		if (!meds && sigs.length === 0 && moods.length === 0 && !latestStress)
+			return "";
+		const stressHtml = latestStress
+			? `<div style="margin-bottom:${moods.length || meds || sigs.length ? "10px" : "0"};display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+					<div style="font-size:13px">压力指数 <strong class="num">${Math.round(latestStress.value)}</strong> 分${latestStress.date ? ` <span style="color:var(--muted);font-size:12px">（${escapeHtml(latestStress.date)}）</span>` : ""}</div>
+					${renderThirdPartyBadge(latestStress.origin)}
+				</div>`
+			: "";
 		const moodHtml =
 			moods.length > 0
 				? `<div style="margin-bottom:${meds || sigs.length ? "10px" : "0"}">
@@ -1666,8 +1744,9 @@ function renderOverviewTab(el: HTMLElement) {
 		return `
 			<div class="card span-2">
 				<div class="card-head">
-					<span class="card-title">情绪、用药与场景信号</span>
+					<span class="card-title">身心状态、用药与场景信号</span>
 				</div>
+				${stressHtml}
 				${moodHtml}
 				${medHtml}
 				${sigHtml}
@@ -1822,11 +1901,36 @@ function renderOverviewTab(el: HTMLElement) {
 		heartSecondaryParts.push(`血氧 ${Math.round(heart.latestSpo2.value)}%`);
 	}
 
+	const wearableStripBadges = (freshness.wearableSources ?? [])
+		.map(renderWearableSourceBadge)
+		.join("");
+	const sleepOriginBadges = sleep
+		? renderThirdPartyBadges([
+				sleep.origin,
+				...Object.values(sleep.supplementOrigins ?? {}),
+			])
+		: "";
+	const heartOriginBadges = renderThirdPartyBadges([
+		heart.latestHrv?.origin,
+		heart.latestRestingHr?.origin,
+		heart.latestHeartRate?.origin,
+		heart.latestSpo2?.origin,
+	]);
+	const activityOriginBadge = renderThirdPartyBadge(activity.origin);
+	const bodyVitalsOriginBadges = renderThirdPartyBadges([
+		bodyVitals.weightKg?.origin,
+		bodyVitals.bodyFatPct?.origin,
+		bodyVitals.bmi?.origin,
+		bodyVitals.bloodPressure?.origin,
+		bodyVitals.vo2Max?.origin,
+	]);
+
 	el.innerHTML = `
 		<div class="sync-strip">
-			<div style="display:flex;align-items:center;gap:10px;font-size:13px">
+			<div style="display:flex;align-items:center;gap:10px;font-size:13px;flex-wrap:wrap">
 				<span class="dot ${freshness.hasDevice ? "on" : ""}"></span>
 				<span>${escapeHtml(stripText)}</span>
+				${wearableStripBadges}
 			</div>
 			<div style="display:flex;gap:8px;flex-wrap:wrap">
 				${
@@ -1841,7 +1945,10 @@ function renderOverviewTab(el: HTMLElement) {
 			<div class="card">
 				<div class="card-head">
 					<span class="card-title">昨晚睡眠与恢复</span>
-					${sleep ? `<span class="badge ok">效率 ${sleep.efficiency}%</span>` : '<span class="badge">等待同步</span>'}
+					<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+						${sleepOriginBadges}
+						${sleep ? `<span class="badge ok">效率 ${sleep.efficiency}%</span>` : '<span class="badge">等待同步</span>'}
+					</div>
 				</div>
 				${sleepStageHtml}
 			</div>
@@ -1849,7 +1956,10 @@ function renderOverviewTab(el: HTMLElement) {
 			<div class="card">
 				<div class="card-head">
 					<span class="card-title">心脏与自主神经</span>
-					<span class="badge">${escapeHtml(heartChart.badge)}</span>
+					<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+						${heartOriginBadges}
+						<span class="badge">${escapeHtml(heartChart.badge)}</span>
+					</div>
 				</div>
 				<div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap">
 					<div class="metric-big num">${heartPrimaryHtml}</div>
@@ -1863,7 +1973,10 @@ function renderOverviewTab(el: HTMLElement) {
 			<div class="card">
 				<div class="card-head">
 					<span class="card-title">今日活动</span>
-					<span class="badge num">步行 ${activity.distanceMeters ? (activity.distanceMeters / 1000).toFixed(1) : "0.0"} 公里</span>
+					<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+						${activityOriginBadge}
+						<span class="badge num">步行 ${activity.distanceMeters ? (activity.distanceMeters / 1000).toFixed(1) : "0.0"} 公里</span>
+					</div>
 				</div>
 				<div class="metric-big num">${Number(activity.steps ?? 0).toLocaleString()} <span style="font-size:14px;font-weight:500;color:var(--muted)">步</span></div>
 				<div class="metric-delta num">活动消耗 ${activity.activeEnergyKcal ? Math.round(activity.activeEnergyKcal) : 0} 千卡 · 锻炼 ${activity.exerciseMinutes ? Math.round(activity.exerciseMinutes) : 0} 分钟 · 站立 ${activity.standMinutes ? Math.round(activity.standMinutes) : 0} 分钟</div>
@@ -1882,7 +1995,10 @@ function renderOverviewTab(el: HTMLElement) {
 			<div class="card">
 				<div class="card-head">
 					<span class="card-title">身体测量与关键体征</span>
-					<button class="link-btn" style="font-size:12px" id="btn-view-trends">查看趋势 ▸</button>
+					<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+						${bodyVitalsOriginBadges}
+						<button class="link-btn" style="font-size:12px" id="btn-view-trends">查看趋势 ▸</button>
+					</div>
 				</div>
 				<div class="stat-mini-grid num" style="margin-top:4px">
 					<div class="stat-mini">
@@ -2028,7 +2144,7 @@ function renderWorkoutsTable(items: WorkoutItem[], compact = false) {
 						(w) => `
 					<tr class="clickable" data-workout-id="${escapeHtml(w.id)}">
 						<td>${formatDateTimeShort(w.startAt)}</td>
-						<td style="font-weight:500">${escapeHtml(w.activityLabel)}</td>
+						<td style="font-weight:500"><span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap"><span>${escapeHtml(w.activityLabel)}</span>${renderThirdPartyBadge(w.origin)}</span></td>
 						<td>${w.durationMin} 分钟</td>
 						${compact ? "" : `<td>${w.totalDistanceM ? `${(w.totalDistanceM / 1000).toFixed(2)} 公里` : "—"}</td><td>${w.activeEnergyKcal ? `${w.activeEnergyKcal} 千卡` : "—"}</td>`}
 						<td>${w.avgHr ? `${w.avgHr} bpm` : "—"}</td>
@@ -2054,7 +2170,10 @@ function bindWorkoutRows(container: HTMLElement, items: WorkoutItem[]) {
 			openModal(`
 				<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
 					<div>
-						<h3 style="margin:0;font-size:18px">${escapeHtml(w.activityLabel)}</h3>
+						<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+							<h3 style="margin:0;font-size:18px">${escapeHtml(w.activityLabel)}</h3>
+							${renderThirdPartyBadge(w.origin)}
+						</div>
 						<div style="font-size:12.5px;color:var(--muted);margin-top:2px">${formatDateTimeShort(w.startAt)}</div>
 					</div>
 					<span class="badge">${w.durationMin} 分钟</span>
@@ -2208,7 +2327,10 @@ function renderTrendsTab(el: HTMLElement) {
 		<div class="card" style="margin-top:14px">
 			<div class="card-head">
 				<div class="card-title">${meta.name}</div>
-				<span class="badge">阴影区为个人近 30 天基线范围</span>
+				<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+					${renderThirdPartyBadges(series?.origins)}
+					<span class="badge">阴影区为个人近 30 天基线范围</span>
+				</div>
 			</div>
 			${vals.length ? '<div id="chart-trends-main" class="chart-box" style="height:240px"></div>' : '<div class="empty-box" style="padding:36px 12px">当前区间暂无趋势数据</div>'}
 			<div class="grid-4 num">
@@ -2252,10 +2374,15 @@ function renderTrendsTab(el: HTMLElement) {
 												return `<span class="sleep-nap-chip"><i class="swatch" style="background:var(--sleep-nap)"></i>小睡 ${formatClock(nap.startAt)}→${formatClock(nap.endAt)} · ${nap.asleepMin}m${napHr}</span>`;
 											})
 											.join("");
+										const nightOriginBadges = renderThirdPartyBadges([
+											n.origin,
+											...Object.values(n.supplementOrigins ?? {}),
+										]);
 										return `<div class="sleep-night-row">
 											<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
 												<span style="font-weight:600;min-width:42px">${escapeHtml(n.date.slice(5))}</span>
 												<span style="color:var(--muted)">主睡 ${win} · <strong style="color:var(--text)">${formatShortHmMin(n.asleepMin)}</strong>${mainHr}</span>
+												${nightOriginBadges}
 											</div>
 											${napChips ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${napChips}</div>` : ""}
 										</div>`;
@@ -2355,6 +2482,7 @@ function renderDevicesTab(el: HTMLElement) {
 							<div style="font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
 								<span>${escapeHtml(dev.name)}</span>
 								${dev.pushCapable ? '<span class="badge ok">远程唤醒已就绪</span>' : '<span class="badge">本地主动同步</span>'}
+								${(dev.wearableSources ?? []).map(renderWearableSourceBadge).join("")}
 								${dev.runtime?.lowPowerMode ? '<span class="badge warn">低电量模式</span>' : ""}
 								${dev.runtime?.batteryLevel != null ? `<span class="badge num">电量 ${dev.runtime.batteryLevel}%${dev.runtime.batteryState === "charging" ? " · 充电中" : ""}</span>` : ""}
 								${dev.runtime?.isTravelingAcrossTimezones && dev.runtime.utcOffsetDeltaHours != null ? `<span class="badge warn num">时差 ${dev.runtime.utcOffsetDeltaHours > 0 ? "+" : ""}${dev.runtime.utcOffsetDeltaHours}h</span>` : ""}

@@ -88,6 +88,11 @@ struct PairingExchangeResponse: Codable {
     let serverOrigin: String
 }
 
+struct SupplementSourcePayload: Codable, Equatable, Sendable {
+    let provider: String
+    let sourceName: String
+}
+
 struct DevicePatchPayload: Codable {
     var name: String?
     var deviceModel: String?
@@ -105,6 +110,7 @@ struct DevicePatchPayload: Codable {
     var lowPowerMode: Bool?
     var audioRoute: String?
     var clearRuntime: Bool?
+    var wearableSources: [WearableSourceStatusPayload]?
 }
 
 struct DailyMetricPayload: Codable, Equatable {
@@ -118,6 +124,36 @@ struct DailyMetricPayload: Codable, Equatable {
     let max: Double?
     let latest: Double?
     let sampleCount: Int
+    let sourceProvider: String?
+    let sourceName: String?
+
+    init(
+        date: String,
+        metric: String,
+        category: String,
+        unit: String,
+        sum: Double?,
+        avg: Double?,
+        min: Double?,
+        max: Double?,
+        latest: Double?,
+        sampleCount: Int,
+        sourceProvider: String? = nil,
+        sourceName: String? = nil
+    ) {
+        self.date = date
+        self.metric = metric
+        self.category = category
+        self.unit = unit
+        self.sum = sum
+        self.avg = avg
+        self.min = min
+        self.max = max
+        self.latest = latest
+        self.sampleCount = sampleCount
+        self.sourceProvider = sourceProvider
+        self.sourceName = sourceName
+    }
 }
 
 struct HourlyMetricPayload: Codable, Equatable {
@@ -159,6 +195,57 @@ struct SleepSessionPayload: Codable, Equatable {
     let respiratoryRate: Double?
     let breathingDisturbances: Double?
     let stages: [SleepStageInterval]
+    let sourceProvider: String?
+    let sourceName: String?
+    let supplementSources: [String: SupplementSourcePayload]?
+
+    init(
+        id: String,
+        date: String,
+        isPrimary: Bool,
+        startAt: Int64,
+        endAt: Int64,
+        inBedSec: Int,
+        asleepSec: Int,
+        deepSec: Int,
+        remSec: Int,
+        coreSec: Int,
+        awakeSec: Int,
+        efficiency: Double,
+        avgHr: Double?,
+        minHr: Double?,
+        avgHrv: Double?,
+        wristTempDelta: Double?,
+        respiratoryRate: Double?,
+        breathingDisturbances: Double?,
+        stages: [SleepStageInterval],
+        sourceProvider: String? = nil,
+        sourceName: String? = nil,
+        supplementSources: [String: SupplementSourcePayload]? = nil
+    ) {
+        self.id = id
+        self.date = date
+        self.isPrimary = isPrimary
+        self.startAt = startAt
+        self.endAt = endAt
+        self.inBedSec = inBedSec
+        self.asleepSec = asleepSec
+        self.deepSec = deepSec
+        self.remSec = remSec
+        self.coreSec = coreSec
+        self.awakeSec = awakeSec
+        self.efficiency = efficiency
+        self.avgHr = avgHr
+        self.minHr = minHr
+        self.avgHrv = avgHrv
+        self.wristTempDelta = wristTempDelta
+        self.respiratoryRate = respiratoryRate
+        self.breathingDisturbances = breathingDisturbances
+        self.stages = stages
+        self.sourceProvider = sourceProvider
+        self.sourceName = sourceName
+        self.supplementSources = supplementSources
+    }
 }
 
 struct WorkoutPayload: Codable, Equatable {
@@ -178,6 +265,8 @@ struct WorkoutPayload: Codable, Equatable {
     let avgPowerW: Double?
     let hrZones: [Double]
     let metadata: [String: AnyCodableValue]
+    let sourceProvider: String?
+    let sourceName: String?
 
     init(
         id: String,
@@ -195,7 +284,9 @@ struct WorkoutPayload: Codable, Equatable {
         avgPaceSecPerKm: Double?,
         avgPowerW: Double?,
         hrZones: [Double],
-        metadata: [String: AnyCodableValue] = [:]
+        metadata: [String: AnyCodableValue] = [:],
+        sourceProvider: String? = nil,
+        sourceName: String? = nil
     ) {
         self.id = id
         self.activityType = activityType
@@ -213,6 +304,8 @@ struct WorkoutPayload: Codable, Equatable {
         self.avgPowerW = avgPowerW
         self.hrZones = hrZones
         self.metadata = metadata
+        self.sourceProvider = sourceProvider
+        self.sourceName = sourceName
     }
 }
 
@@ -254,6 +347,7 @@ struct HealthSamplePayload: Codable, Equatable {
     let valueText: String?
     let unit: String
     let sourceName: String
+    let sourceProvider: String?
     let payload: [String: AnyCodableValue]
 
     init(
@@ -268,6 +362,7 @@ struct HealthSamplePayload: Codable, Equatable {
         valueText: String?,
         unit: String,
         sourceName: String,
+        sourceProvider: String? = nil,
         payload: [String: AnyCodableValue] = [:]
     ) {
         self.id = id
@@ -281,6 +376,7 @@ struct HealthSamplePayload: Codable, Equatable {
         self.valueText = valueText
         self.unit = unit
         self.sourceName = sourceName
+        self.sourceProvider = sourceProvider
         self.payload = payload
     }
 }
@@ -629,6 +725,22 @@ struct RawSleepSegment: Equatable {
     let stage: SleepStageKind
     let start: Date
     let end: Date
+    let sourceProvider: String?
+    let sourceName: String?
+
+    init(
+        stage: SleepStageKind,
+        start: Date,
+        end: Date,
+        sourceProvider: String? = nil,
+        sourceName: String? = nil
+    ) {
+        self.stage = stage
+        self.start = start
+        self.end = end
+        self.sourceProvider = sourceProvider
+        self.sourceName = sourceName
+    }
 }
 
 /// 将来自多设备（Apple Watch / iPhone）的重叠睡眠分段按连续簇归并去重，并拆分夜间主睡眠与白天小睡。
@@ -676,6 +788,8 @@ enum SleepStageMerger {
             let awakeSec: Int
             let efficiency: Double
             let intervals: [SleepStageInterval]
+            let sourceProvider: String?
+            let sourceName: String?
         }
 
         // 2. 为每个睡眠簇计算去重时长与归属日期
@@ -712,6 +826,8 @@ enum SleepStageMerger {
                     endAt: Int64($0.end.timeIntervalSince1970 * 1000)
                 )
             }
+            let hasNativeSegment = sorted.contains { $0.sourceProvider == nil }
+            let thirdPartySeg = hasNativeSegment ? nil : sorted.first { $0.sourceProvider != nil }
             byDate[dateKey, default: []].append(RawCluster(
                 dateKey: dateKey,
                 startAt: startAt,
@@ -723,7 +839,9 @@ enum SleepStageMerger {
                 coreSec: coreSec,
                 awakeSec: awakeSec,
                 efficiency: (efficiency * 10).rounded() / 10,
-                intervals: intervals
+                intervals: intervals,
+                sourceProvider: thirdPartySeg?.sourceProvider,
+                sourceName: thirdPartySeg?.sourceName
             ))
         }
 
@@ -764,7 +882,9 @@ enum SleepStageMerger {
                     wristTempDelta: nil,
                     respiratoryRate: nil,
                     breathingDisturbances: nil,
-                    stages: c.intervals
+                    stages: c.intervals,
+                    sourceProvider: c.sourceProvider,
+                    sourceName: c.sourceName
                 ))
             }
         }
@@ -808,7 +928,7 @@ enum SyncAggregateFingerprinter {
     }
 
     static func dailyFingerprint(for item: DailyMetricPayload) -> String {
-        "\(item.unit)|\(fmt(item.sum))|\(fmt(item.avg))|\(fmt(item.min))|\(fmt(item.max))|\(fmt(item.latest))"
+        "\(item.unit)|\(fmt(item.sum))|\(fmt(item.avg))|\(fmt(item.min))|\(fmt(item.max))|\(fmt(item.latest))|\(item.sourceProvider ?? "")"
     }
 
     static func hourlyKey(for item: HourlyMetricPayload) -> String {
@@ -828,7 +948,11 @@ enum SyncAggregateFingerprinter {
             .sorted { $0.id < $1.id }
             .map { s in
                 let stagesSig = s.stages.map { "\($0.stage):\($0.startAt)-\($0.endAt)" }.joined(separator: ",")
-                return "\(s.id)|\(s.isPrimary ? 1 : 0)|\(s.startAt)|\(s.endAt)|\(s.inBedSec)|\(s.asleepSec)|\(s.deepSec)|\(s.remSec)|\(s.coreSec)|\(s.awakeSec)|\(fmt(s.efficiency))|\(fmt(s.avgHr))|\(fmt(s.minHr))|\(fmt(s.avgHrv))|\(fmt(s.wristTempDelta))|\(fmt(s.respiratoryRate))|\(fmt(s.breathingDisturbances))|\(stagesSig)"
+                let suppSig = (s.supplementSources ?? [:])
+                    .keys.sorted()
+                    .map { "\($0):\(s.supplementSources?[$0]?.provider ?? "")" }
+                    .joined(separator: ",")
+                return "\(s.id)|\(s.isPrimary ? 1 : 0)|\(s.startAt)|\(s.endAt)|\(s.inBedSec)|\(s.asleepSec)|\(s.deepSec)|\(s.remSec)|\(s.coreSec)|\(s.awakeSec)|\(fmt(s.efficiency))|\(fmt(s.avgHr))|\(fmt(s.minHr))|\(fmt(s.avgHrv))|\(fmt(s.wristTempDelta))|\(fmt(s.respiratoryRate))|\(fmt(s.breathingDisturbances))|\(s.sourceProvider ?? "")|\(suppSig)|\(stagesSig)"
             }
             .joined(separator: ";")
     }

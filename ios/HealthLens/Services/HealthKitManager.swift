@@ -210,7 +210,7 @@ final class HealthKitManager {
         }
     }
 
-    /// 采集指定时间窗口内的汇总指标、睡眠、运动与离散样本；支持增量 Anchor、本地聚合指纹过滤及删除同步。
+    /// 采集指定时间窗口内的汇总指标、睡眠、运动与离散样本；支持增量 Anchor、本地聚合指纹过滤、删除同步及第三方穿戴来源归属与直传补充合并。
     func collectBatch(
         categories: Set<HealthCategory>,
         startDate: Date,
@@ -222,7 +222,8 @@ final class HealthKitManager {
         reconcileDates: [String] = [],
         backfillProgress: Int? = nil,
         backfillDone: Bool? = nil,
-        filterUnchangedAggregates: Bool = false
+        filterUnchangedAggregates: Bool = false,
+        wearableSupplements: [WearableSyncOutput] = []
     ) async throws -> CollectedHealthBatch {
         guard isAvailable else { throw HealthKitAccessError.unavailable }
         #if targetEnvironment(simulator)
@@ -249,7 +250,11 @@ final class HealthKitManager {
         // 1. HKStatisticsCollectionQuery 日汇总（HealthKit 自动跨 iPhone + Apple Watch 合并去重）
         let specs = HealthKitCatalog.quantitySpecs(for: categories)
         for spec in specs {
-            let daily = try await queryDailyStatistics(spec: spec, startDate: startDate, endDate: endDate)
+            let daily = try await queryDailyStatistics(
+                spec: spec,
+                startDate: startDate,
+                endDate: endDate
+            )
             dailyMetrics.append(contentsOf: daily)
         }
 
@@ -336,6 +341,19 @@ final class HealthKitManager {
             dailyMetrics.append(contentsOf: mindfulDaily)
         }
 
+        // 6. 合并第三方穿戴直传补充数据（Path B：苹果禁写/私有指标，永不覆盖原生 Apple Watch 已有读数）
+        if !wearableSupplements.isEmpty {
+            let merged = Self.mergeWearableSupplements(
+                dailyMetrics: dailyMetrics,
+                sleepSessions: sleepSessions,
+                samples: samples,
+                supplements: wearableSupplements
+            )
+            dailyMetrics = merged.dailyMetrics
+            sleepSessions = merged.sleepSessions
+            samples = merged.samples
+        }
+
         let filtered = SyncAggregateFingerprinter.filter(
             dailyMetrics: dailyMetrics,
             hourlyMetrics: hourlyMetrics,
@@ -368,6 +386,119 @@ final class HealthKitManager {
         )
     }
 
+    static func thirdPartyOrigin(from sample: HKSample) -> (provider: String, sourceName: String)? {
+        guard let provider = sample.metadata?[WearableMetadataKey.providerId] as? String,
+              !provider.isEmpty else {
+            return nil
+        }
+        let name = (sample.metadata?[WearableMetadataKey.providerName] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? provider
+        return (provider, name)
+    }
+
+    /// 合并第三方穿戴 Path B 直传补充数据：原生 Apple Watch / Apple Health 已有值优先，绝不覆盖。
+    static func mergeWearableSupplements(
+        dailyMetrics: [DailyMetricPayload],
+        sleepSessions: [SleepSessionPayload],
+        samples: [HealthSamplePayload],
+        supplements: [WearableSyncOutput]
+    ) -> (
+        dailyMetrics: [DailyMetricPayload],
+        sleepSessions: [SleepSessionPayload],
+        samples: [HealthSamplePayload]
+    ) {
+        var mergedDaily = dailyMetrics
+        var existingDailyKeys = Set(dailyMetrics.map { "\($0.date)::\($0.metric)" })
+
+        var sleepSuppByDate: [String: WearableSleepSupplement] = [:]
+        var mergedSamples = samples
+        var existingSampleIds = Set(samples.map(\.id))
+
+        for supp in supplements {
+            for metric in supp.supplementDailyMetrics {
+                let key = "\(metric.date)::\(metric.metric)"
+                if !existingDailyKeys.contains(key) {
+                    existingDailyKeys.insert(key)
+                    mergedDaily.append(metric)
+                }
+            }
+            for (date, s) in supp.supplementSleepFields {
+                if let prev = sleepSuppByDate[date] {
+                    sleepSuppByDate[date] = WearableSleepSupplement(
+                        date: date,
+                        wristTempDelta: prev.wristTempDelta ?? s.wristTempDelta,
+                        breathingDisturbances: prev.breathingDisturbances ?? s.breathingDisturbances,
+                        provider: prev.provider,
+                        sourceName: prev.sourceName
+                    )
+                } else {
+                    sleepSuppByDate[date] = s
+                }
+            }
+            for sample in supp.supplementSamples {
+                if !existingSampleIds.contains(sample.id) {
+                    existingSampleIds.insert(sample.id)
+                    mergedSamples.append(sample)
+                }
+            }
+        }
+
+        var mergedSleeps = sleepSessions
+        for i in mergedSleeps.indices {
+            let s = mergedSleeps[i]
+            guard s.isPrimary, let supp = sleepSuppByDate[s.date] else { continue }
+            var nextTemp = s.wristTempDelta
+            var nextBreathing = s.breathingDisturbances
+            var suppSources = s.supplementSources ?? [:]
+            var touched = false
+
+            if nextTemp == nil, let suppTemp = supp.wristTempDelta {
+                nextTemp = suppTemp
+                suppSources["wristTempDelta"] = SupplementSourcePayload(
+                    provider: supp.provider,
+                    sourceName: supp.sourceName
+                )
+                touched = true
+            }
+            if nextBreathing == nil, let suppBreathing = supp.breathingDisturbances {
+                nextBreathing = suppBreathing
+                suppSources["breathingDisturbances"] = SupplementSourcePayload(
+                    provider: supp.provider,
+                    sourceName: supp.sourceName
+                )
+                touched = true
+            }
+            if touched {
+                mergedSleeps[i] = SleepSessionPayload(
+                    id: s.id,
+                    date: s.date,
+                    isPrimary: s.isPrimary,
+                    startAt: s.startAt,
+                    endAt: s.endAt,
+                    inBedSec: s.inBedSec,
+                    asleepSec: s.asleepSec,
+                    deepSec: s.deepSec,
+                    remSec: s.remSec,
+                    coreSec: s.coreSec,
+                    awakeSec: s.awakeSec,
+                    efficiency: s.efficiency,
+                    avgHr: s.avgHr,
+                    minHr: s.minHr,
+                    avgHrv: s.avgHrv,
+                    wristTempDelta: nextTemp,
+                    respiratoryRate: s.respiratoryRate,
+                    breathingDisturbances: nextBreathing,
+                    stages: s.stages,
+                    sourceProvider: s.sourceProvider,
+                    sourceName: s.sourceName,
+                    supplementSources: suppSources
+                )
+            }
+        }
+
+        return (mergedDaily, mergedSleeps, mergedSamples)
+    }
+
     private func queryDailyStatistics(
         spec: QuantityMetricSpec,
         startDate: Date,
@@ -379,11 +510,24 @@ final class HealthKitManager {
         let calendar = Calendar.current
         let anchorDate = calendar.startOfDay(for: startDate)
         let options: HKStatisticsOptions = spec.isCumulative
-            ? [.cumulativeSum]
-            : [.discreteAverage, .discreteMin, .discreteMax, .mostRecent]
+            ? [.cumulativeSum, .separateBySource]
+            : [.discreteAverage, .discreteMin, .discreteMax, .mostRecent, .separateBySource]
+        let ownBundleId = Bundle.main.bundleIdentifier
         let predicate = HKQuery.predicateForSamples(withStart: anchorDate, end: endDate, options: .strictStartDate)
 
-        return try await withCheckedThrowingContinuation { continuation in
+        struct RawDayStat {
+            let startDate: Date
+            let endDate: Date
+            let dateKey: String
+            let sum: Double?
+            let avg: Double?
+            let min: Double?
+            let max: Double?
+            let latest: Double?
+            let bridgedOwnSources: [HKSource]?
+        }
+
+        let rawDays: [RawDayStat] = try await withCheckedThrowingContinuation { continuation in
             let query = HKStatisticsCollectionQuery(
                 quantityType: quantityType,
                 quantitySamplePredicate: predicate,
@@ -400,7 +544,7 @@ final class HealthKitManager {
                     continuation.resume(returning: [])
                     return
                 }
-                var out: [DailyMetricPayload] = []
+                var out: [RawDayStat] = []
                 let fmt = Self.ymdFormatter()
                 collection.enumerateStatistics(from: anchorDate, to: endDate) { stats, _ in
                     let sumVal = stats.sumQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
@@ -409,22 +553,99 @@ final class HealthKitManager {
                     let maxVal = stats.maximumQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
                     let latestVal = stats.mostRecentQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
                     guard sumVal != nil || avgVal != nil || latestVal != nil else { return }
-                    out.append(DailyMetricPayload(
-                        date: fmt.string(from: stats.startDate),
-                        metric: spec.key,
-                        category: spec.category.rawValue,
-                        unit: spec.unitLabel,
+
+                    var bridgedOwn: [HKSource]?
+                    if let ownBundleId, let sources = stats.sources, !sources.isEmpty {
+                        let ownSources = sources.filter { $0.bundleIdentifier == ownBundleId }
+                        let hasOtherSource = sources.contains { $0.bundleIdentifier != ownBundleId }
+                        if !ownSources.isEmpty {
+                            if !hasOtherSource {
+                                bridgedOwn = ownSources
+                            } else if spec.isCumulative, let totalSum = sumVal, totalSum > 0 {
+                                let ownSum = ownSources.reduce(0.0) { acc, src in
+                                    acc + (stats.sumQuantity(for: src)?.doubleValue(for: spec.unit).scaled(spec.scale) ?? 0.0)
+                                }
+                                if ownSum / totalSum >= 0.5 {
+                                    bridgedOwn = ownSources
+                                }
+                            }
+                        }
+                    }
+
+                    out.append(RawDayStat(
+                        startDate: stats.startDate,
+                        endDate: stats.endDate,
+                        dateKey: fmt.string(from: stats.startDate),
                         sum: sumVal?.rounded(2),
                         avg: avgVal?.rounded(2),
                         min: minVal?.rounded(2),
                         max: maxVal?.rounded(2),
                         latest: (latestVal ?? avgVal ?? sumVal)?.rounded(2),
-                        sampleCount: 1
+                        bridgedOwnSources: bridgedOwn
                     ))
                 }
                 continuation.resume(returning: out)
             }
             self.store.execute(query)
+        }
+
+        // 仅对含本 App 桥接样本的日期，从真实样本元数据读取 HLThirdPartyProviderId/Name（支持多品牌及过期/断开后持久归属）
+        var payloads: [DailyMetricPayload] = []
+        payloads.reserveCapacity(rawDays.count)
+        for day in rawDays {
+            let origin: (provider: String, sourceName: String)?
+            if let ownSources = day.bridgedOwnSources {
+                origin = await queryThirdPartyOrigin(
+                    for: quantityType,
+                    sources: Set(ownSources),
+                    start: day.startDate,
+                    end: day.endDate
+                )
+            } else {
+                origin = nil
+            }
+            payloads.append(DailyMetricPayload(
+                date: day.dateKey,
+                metric: spec.key,
+                category: spec.category.rawValue,
+                unit: spec.unitLabel,
+                sum: day.sum,
+                avg: day.avg,
+                min: day.min,
+                max: day.max,
+                latest: day.latest,
+                sampleCount: 1,
+                sourceProvider: origin?.provider,
+                sourceName: origin?.sourceName
+            ))
+        }
+        return payloads
+    }
+
+    private func queryThirdPartyOrigin(
+        for sampleType: HKSampleType,
+        sources: Set<HKSource>,
+        start: Date,
+        end: Date
+    ) async -> (provider: String, sourceName: String)? {
+        let timePred = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
+        let srcPred = HKQuery.predicateForObjects(from: sources)
+        let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [timePred, srcPred])
+        let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: false)
+        return await withCheckedContinuation { continuation in
+            let q = HKSampleQuery(
+                sampleType: sampleType,
+                predicate: pred,
+                limit: 1,
+                sortDescriptors: [sort]
+            ) { _, results, _ in
+                guard let sample = results?.first else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: Self.thirdPartyOrigin(from: sample))
+            }
+            self.store.execute(q)
         }
     }
 
@@ -506,7 +727,14 @@ final class HealthKitManager {
 
         let segments: [RawSleepSegment] = samples.compactMap { s in
             guard let kind = Self.mapSleepStage(s.value) else { return nil }
-            return RawSleepSegment(stage: kind, start: s.startDate, end: s.endDate)
+            let origin = Self.thirdPartyOrigin(from: s)
+            return RawSleepSegment(
+                stage: kind,
+                start: s.startDate,
+                end: s.endDate,
+                sourceProvider: origin?.provider,
+                sourceName: origin?.sourceName
+            )
         }
         var sessions = SleepStageMerger.mergeOvernightSessions(segments: segments)
 
@@ -544,7 +772,10 @@ final class HealthKitManager {
                 wristTempDelta: wrist.avg?.rounded(2),
                 respiratoryRate: resp.avg?.rounded(1),
                 breathingDisturbances: disturbances,
-                stages: s.stages
+                stages: s.stages,
+                sourceProvider: s.sourceProvider,
+                sourceName: s.sourceName,
+                supplementSources: s.supplementSources
             )
         }
         return sessions
@@ -650,6 +881,7 @@ final class HealthKitManager {
             }
         }
 
+        let workoutOrigin = Self.thirdPartyOrigin(from: workout)
         let payload = WorkoutPayload(
             id: workout.uuid.uuidString.lowercased(),
             activityType: typeKey,
@@ -666,7 +898,9 @@ final class HealthKitManager {
             avgPaceSecPerKm: paceSecPerKm?.rounded(0),
             avgPowerW: powerStats.avg?.rounded(0),
             hrZones: hrZones,
-            metadata: metadata
+            metadata: metadata,
+            sourceProvider: workoutOrigin?.provider,
+            sourceName: workoutOrigin?.sourceName
         )
         return (payload, detailPayload)
     }
@@ -813,6 +1047,7 @@ final class HealthKitManager {
             for case let corr as HKCorrelation in added {
                 let sys = (corr.objects(for: sysType).first as? HKQuantitySample)?.quantity.doubleValue(for: .millimeterOfMercury())
                 let dia = (corr.objects(for: diaType).first as? HKQuantitySample)?.quantity.doubleValue(for: .millimeterOfMercury())
+                let bpOrigin = Self.thirdPartyOrigin(from: corr)
                 samples.append(HealthSamplePayload(
                     id: corr.uuid.uuidString.lowercased(),
                     category: HealthCategory.vitals.rawValue,
@@ -824,7 +1059,8 @@ final class HealthKitManager {
                     valueNum2: dia?.rounded(0),
                     valueText: nil,
                     unit: "mmHg",
-                    sourceName: corr.sourceRevision.source.name
+                    sourceName: bpOrigin?.sourceName ?? corr.sourceRevision.source.name,
+                    sourceProvider: bpOrigin?.provider
                 ))
             }
         }
@@ -899,6 +1135,7 @@ final class HealthKitManager {
             if let next { anchors[key] = next }
             for case let s as HKCategorySample in added {
                 let durMin = s.endDate.timeIntervalSince(s.startDate) / 60.0
+                let catOrigin = Self.thirdPartyOrigin(from: s)
                 samples.append(HealthSamplePayload(
                     id: s.uuid.uuidString.lowercased(),
                     category: cat.rawValue,
@@ -910,7 +1147,8 @@ final class HealthKitManager {
                     valueNum2: nil,
                     valueText: "\(s.value)",
                     unit: typeName == "mindful_session" ? "min" : "",
-                    sourceName: s.sourceRevision.source.name
+                    sourceName: catOrigin?.sourceName ?? s.sourceRevision.source.name,
+                    sourceProvider: catOrigin?.provider
                 ))
             }
         }

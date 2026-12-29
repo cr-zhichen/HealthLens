@@ -536,6 +536,20 @@ export const MIGRATIONS: readonly Migration[] = [
 			`CREATE INDEX IF NOT EXISTS idx_device_commands_user_status ON device_commands (user_id, status, created_at ASC)`,
 		],
 	},
+	{
+		version: 7,
+		statements: [
+			`ALTER TABLE devices ADD COLUMN wearable_sources_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE metric_daily ADD COLUMN source_provider TEXT`,
+			`ALTER TABLE metric_daily ADD COLUMN source_name TEXT`,
+			`ALTER TABLE sleep_sessions ADD COLUMN source_provider TEXT`,
+			`ALTER TABLE sleep_sessions ADD COLUMN source_name TEXT`,
+			`ALTER TABLE sleep_sessions ADD COLUMN supplement_sources_json TEXT NOT NULL DEFAULT '{}'`,
+			`ALTER TABLE workouts ADD COLUMN source_provider TEXT`,
+			`ALTER TABLE workouts ADD COLUMN source_name TEXT`,
+			`ALTER TABLE health_samples ADD COLUMN source_provider TEXT`,
+		],
+	},
 ];
 
 const initialized = new WeakMap<D1Database, Promise<void>>();

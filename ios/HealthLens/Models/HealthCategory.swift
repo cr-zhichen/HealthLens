@@ -87,7 +87,7 @@ enum HealthCategory: String, CaseIterable, Identifiable, Codable, Hashable {
         case .hearingMobility:
             return ["环境音量", "耳机音量", "步行速度", "步长", "步行稳定性", "听力图测试", "噪音超标与步态预警"]
         case .mindfulness:
-            return ["正念时长", "每日心情与情绪记录", "身体症状记录", "心理量表自评（PHQ-9 / GAD-7）"]
+            return ["正念时长", "每日心情与情绪记录", "身体症状记录", "心理量表自评（PHQ-9 / GAD-7）", "压力指数（第三方穿戴）"]
         case .cycle:
             return ["经期记录", "排卵记录"]
         case .location:
