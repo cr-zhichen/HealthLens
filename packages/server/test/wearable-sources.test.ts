@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { ensureSchema, MIGRATIONS } from "../src/db/schema.ts";
 import {
 	createSignedInUser,
+	createSqliteD1,
 	createTestHarness,
 	parseMcpSseOrJson,
 } from "./helpers.ts";
@@ -543,5 +545,239 @@ describe("Third-party wearable sources & unified attribution", () => {
 		const csvText = await csvRes.text();
 		assert.ok(csvText.includes("source_provider,source_name"));
 		assert.ok(csvText.includes(",oppo,OPPO 健康"));
+	});
+
+	it("migrates legacy third-party hrv_sdnn rows to hrv_rmssd in schema v8 while preserving native hrv_sdnn", async () => {
+		const db = createSqliteD1();
+		await db
+			.prepare(
+				`CREATE TABLE IF NOT EXISTS schema_migrations (
+					version INTEGER PRIMARY KEY,
+					applied_at INTEGER NOT NULL
+				)`,
+			)
+			.run();
+		for (const m of MIGRATIONS) {
+			if (m.version >= 8) continue;
+			await db.batch([
+				...m.statements.map((sql) => db.prepare(sql)),
+				db
+					.prepare(
+						"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+					)
+					.bind(m.version, Date.now()),
+			]);
+		}
+
+		const now = Date.now();
+		await db
+			.prepare(
+				`INSERT INTO users (id, username, password_hash, must_change_password, created_at, updated_at)
+				 VALUES ('u1', 'mig_user', 'hash', 0, ?, ?)`,
+			)
+			.bind(now, now)
+			.run();
+		await db
+			.prepare(
+				`INSERT INTO metric_daily (user_id, date, metric, category, unit, avg_value, latest_value, sample_count, updated_at, source_provider, source_name)
+				 VALUES ('u1', '2026-12-27', 'hrv_sdnn', 'heart', 'ms', 36.5, 36.5, 4, ?, 'oppo', 'OPPO 健康')`,
+			)
+			.bind(now)
+			.run();
+		await db
+			.prepare(
+				`INSERT INTO metric_daily (user_id, date, metric, category, unit, avg_value, latest_value, sample_count, updated_at, source_provider, source_name)
+				 VALUES ('u1', '2026-12-28', 'hrv_sdnn', 'heart', 'ms', 64.2, 64.2, 5, ?, NULL, NULL)`,
+			)
+			.bind(now)
+			.run();
+
+		await ensureSchema(db);
+
+		const rows = (
+			await db
+				.prepare(
+					`SELECT date, metric, avg_value, source_provider, source_name
+					 FROM metric_daily WHERE user_id = 'u1' ORDER BY date ASC`,
+				)
+				.all<{
+					date: string;
+					metric: string;
+					avg_value: number;
+					source_provider: string | null;
+					source_name: string | null;
+				}>()
+		).results;
+
+		assert.equal(rows.length, 2);
+		assert.deepEqual(rows[0], {
+			date: "2026-12-27",
+			metric: "hrv_rmssd",
+			avg_value: 36.5,
+			source_provider: "oppo",
+			source_name: "OPPO 健康",
+		});
+		assert.deepEqual(rows[1], {
+			date: "2026-12-28",
+			metric: "hrv_sdnn",
+			avg_value: 64.2,
+			source_provider: null,
+			source_name: null,
+		});
+	});
+
+	it("keeps Apple Watch SDNN and third-party RMSSD baselines isolated across overview, dashboard trends, and MCP", async () => {
+		const h = createTestHarness();
+		const user = await createSignedInUser(h, "dual_hrv_user");
+		const dev = await pairDevice(h, user.cookie);
+		const fmt = new Intl.DateTimeFormat("en-CA", {
+			timeZone: "Asia/Shanghai",
+		});
+		const days = Array.from({ length: 5 }, (_, i) =>
+			fmt.format(new Date(Date.now() - (4 - i) * 86_400_000)),
+		);
+		const today = days.at(-1) ?? fmt.format(new Date());
+		const nowMs = Date.now();
+
+		const dailyMetrics = [
+			// Apple Watch native SDNN (~62-66 ms)
+			...days.map((date, idx) => ({
+				date,
+				metric: "hrv_sdnn",
+				category: "heart",
+				unit: "ms",
+				avg: 62 + idx,
+				min: 58 + idx,
+				max: 66 + idx,
+				latest: 62 + idx,
+				sampleCount: 5,
+			})),
+			// OPPO RMSSD (~35-39 ms)
+			...days.map((date, idx) => ({
+				date,
+				metric: "hrv_rmssd",
+				category: "heart",
+				unit: "ms",
+				avg: 35 + idx,
+				min: 31 + idx,
+				max: 39 + idx,
+				latest: 35 + idx,
+				sampleCount: 6,
+				sourceProvider: "oppo",
+				sourceName: "OPPO 健康",
+			})),
+		];
+
+		const uploadRes = await h.fetchWorker("/api/sync/upload", {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${dev.deviceToken}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				batchId: "dual-hrv-batch-1",
+				categories: ["heart", "sleep"],
+				dailyMetrics,
+				sleepSessions: [
+					{
+						id: `sleep:${today}:primary`,
+						date: today,
+						isPrimary: true,
+						startAt: nowMs - 8 * 3600_000,
+						endAt: nowMs - 3600_000,
+						inBedSec: 25200,
+						asleepSec: 23400,
+						deepSec: 5400,
+						remSec: 5400,
+						coreSec: 12600,
+						awakeSec: 1800,
+						efficiency: 92.9,
+						avgHrv: 39,
+						supplementSources: {
+							avgHrv: { provider: "oppo", sourceName: "OPPO 健康" },
+						},
+						stages: [],
+					},
+				],
+			}),
+		});
+		assert.equal(uploadRes.status, 200);
+
+		const mcpPath = await createConnector(h, user.cookie, ["heart", "sleep"]);
+
+		// 1. Overview exposes both variants with completely isolated baselines
+		const overview = (await callMcpTool(h, mcpPath, "get_health_overview", {
+			date: today,
+		})) as {
+			heart: {
+				defaultHrvMethod: string;
+				hrvMethod: string;
+				hrvVariants: {
+					sdnn: {
+						latest: { value: number } | null;
+						baseline30d: { mean: number } | null;
+					};
+					rmssd: {
+						latest: {
+							value: number;
+							origin?: { provider: string; sourceName: string };
+						} | null;
+						baseline30d: { mean: number } | null;
+					};
+				};
+			};
+			sleep: {
+				avgHrv: number | null;
+				hrvMethod: string | null;
+			};
+		};
+		assert.equal(overview.heart.defaultHrvMethod, "sdnn");
+		assert.equal(overview.heart.hrvVariants.sdnn.latest?.value, 66);
+		assert.equal(overview.heart.hrvVariants.sdnn.baseline30d?.mean, 64);
+		assert.equal(overview.heart.hrvVariants.rmssd.latest?.value, 39);
+		assert.equal(overview.heart.hrvVariants.rmssd.baseline30d?.mean, 37);
+		assert.equal(
+			overview.heart.hrvVariants.rmssd.latest?.origin?.provider,
+			"oppo",
+		);
+		assert.equal(overview.sleep.avgHrv, 39);
+		assert.equal(overview.sleep.hrvMethod, "RMSSD");
+
+		// 2. Dashboard trends endpoint returns both SDNN & RMSSD variants for metric=hrv
+		const trendRes = await h.fetchWorker(
+			"/api/dashboard/trends?metric=hrv&range=30d",
+			{ headers: { Cookie: user.cookie } },
+		);
+		assert.equal(trendRes.status, 200);
+		const trendJson = (await trendRes.json()) as {
+			hrvVariants?: {
+				sdnn: {
+					points: Array<{ value: number }>;
+					baseline30d?: { mean: number };
+				};
+				rmssd: {
+					points: Array<{ value: number }>;
+					baseline30d?: { mean: number };
+				};
+			};
+		};
+		assert.equal(trendJson.hrvVariants?.sdnn.points.length, 5);
+		assert.equal(trendJson.hrvVariants?.sdnn.baseline30d?.mean, 64);
+		assert.equal(trendJson.hrvVariants?.rmssd.points.length, 5);
+		assert.equal(trendJson.hrvVariants?.rmssd.baseline30d?.mean, 37);
+
+		// 3. MCP compare_trends_and_baseline compares hrv_sdnn & hrv_rmssd independently
+		const cmp = (await callMcpTool(h, mcpPath, "compare_trends_and_baseline", {
+			days: 7,
+		})) as {
+			comparisons: Array<{
+				metric: string;
+				currentMean: number | null;
+			}>;
+		};
+		const sdnnCmp = cmp.comparisons.find((c) => c.metric === "hrv_sdnn");
+		const rmssdCmp = cmp.comparisons.find((c) => c.metric === "hrv_rmssd");
+		assert.equal(sdnnCmp?.currentMean, 64);
+		assert.equal(rmssdCmp?.currentMean, 37);
 	});
 });

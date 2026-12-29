@@ -628,7 +628,7 @@ final class HealthLensCoreTests: XCTestCase {
     func testOppoPayloadParserUnitConversionsExpiryAndUnifiedBadge() {
         XCTAssertEqual(
             WearableSourceLabel.badgeText(for: WearableProviderDescriptor.oppo.displayName),
-            "第三方数据 · 来源：OPPO 健康"
+            "来自 OPPO 健康"
         )
         XCTAssertTrue(OppoPayloadParser.isTokenExpired(response: ["errorCode": 10101]))
         XCTAssertFalse(OppoPayloadParser.isTokenExpired(response: ["errorCode": 0]))
@@ -912,5 +912,215 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertEqual(clamped.start, dayStart)
         XCTAssertEqual(clamped.end, now)
         XCTAssertNil(WearableHealthKitWriter.clampInterval(start: now.addingTimeInterval(120), end: now.addingTimeInterval(3600), now: now))
+    }
+
+    func testOppoHistoricalDeduplicationReportMergingAndSupplementSlicing() throws {
+        // 1. 步数防双计：已被精细步数覆盖的日期跳过日统计，更早历史日期保留日统计兜底
+        let intraday = OppoPayloadParser.parseStepsWithDays([
+            ["date": 20261229, "steps": 6200, "distance": 4300, "calories": 210_000],
+        ], excludingDays: [])
+        XCTAssertEqual(intraday.coveredDays, ["2026-12-29"])
+
+        let statFallback = OppoPayloadParser.parseStepsWithDays([
+            ["date": 20261229, "totalSteps": 6200],
+            ["date": 20250614, "totalSteps": 8450],
+        ], excludingDays: intraday.coveredDays)
+        let fallbackStepValues = statFallback.records.filter { $0.identifier == .stepCount }.map(\.value)
+        XCTAssertEqual(fallbackStepValues, [8450])
+
+        // 2. 睡眠跨分块防重复：已由 sleep_status 覆盖的日期跳过后续日统计兜底
+        let sleepFallback = OppoPayloadParser.parseSleep(
+            statusItems: [],
+            dayStatItems: [
+                ["date": 20261229, "totalSleepTime": 420, "totalDeepSleepTime": 100, "totalREMSleepTime": 90, "totalLightSleepTime": 230],
+                ["date": 20261228, "totalSleepTime": 390, "totalDeepSleepTime": 90, "totalREMSleepTime": 80, "totalLightSleepTime": 220],
+            ],
+            excludingCoveredDays: ["2026-12-29"]
+        )
+        let sleepMinutes = sleepFallback.reduce(0.0) { $0 + $1.end.timeIntervalSince($1.start) / 60.0 }
+        XCTAssertEqual(sleepMinutes, 390, accuracy: 0.1)
+
+        // 3. 历史汇总与增量同步合并：增量同步保留历史最早日期并累加 HRV 计数，重置历史时全新替换
+        let fullRun = WearableSyncReport(
+            providerId: "oppo",
+            sourceName: "OPPO 健康",
+            syncedAtMs: 1_000,
+            historyComplete: true,
+            earliestDate: "2025-06-14",
+            latestDate: "2026-12-29",
+            totalWrittenToHealthKit: 120,
+            totalDirectSupplements: 30,
+            totalUnauthorizedSkipped: 0,
+            lastRunWrittenCount: 120,
+            lastRunSupplementCount: 30,
+            groups: [
+                WearableMetricGroupSummary(
+                    id: WearableMetricGroupId.hrv.rawValue,
+                    title: WearableMetricGroupId.hrv.title,
+                    destination: "healthkit",
+                    fetchedCount: 120,
+                    writtenCount: 120,
+                    unauthorizedCount: 0,
+                    earliestDate: "2025-06-14",
+                    latestDate: "2026-12-29"
+                ),
+            ]
+        )
+        let incrementalRun = WearableSyncReport(
+            providerId: "oppo",
+            sourceName: "OPPO 健康",
+            syncedAtMs: 2_000,
+            historyComplete: true,
+            earliestDate: "2026-12-30",
+            latestDate: "2026-12-30",
+            totalWrittenToHealthKit: 8,
+            totalDirectSupplements: 32,
+            totalUnauthorizedSkipped: 0,
+            lastRunWrittenCount: 8,
+            lastRunSupplementCount: 2,
+            groups: [
+                WearableMetricGroupSummary(
+                    id: WearableMetricGroupId.hrv.rawValue,
+                    title: WearableMetricGroupId.hrv.title,
+                    destination: "healthkit",
+                    fetchedCount: 8,
+                    writtenCount: 8,
+                    unauthorizedCount: 0,
+                    earliestDate: "2026-12-30",
+                    latestDate: "2026-12-30"
+                ),
+            ]
+        )
+        let merged = WearableSyncReport.merging(previous: fullRun, currentRun: incrementalRun, resetHistory: false)
+        XCTAssertEqual(merged.earliestDate, "2025-06-14")
+        XCTAssertEqual(merged.latestDate, "2026-12-30")
+        XCTAssertEqual(merged.totalWrittenToHealthKit, 128)
+        XCTAssertEqual(merged.lastRunWrittenCount, 8)
+        XCTAssertEqual(merged.groups.first?.earliestDate, "2025-06-14")
+        XCTAssertEqual(merged.groups.first?.latestDate, "2026-12-30")
+        XCTAssertEqual(merged.groups.first?.writtenCount, 128)
+
+        let resetMerged = WearableSyncReport.merging(previous: fullRun, currentRun: incrementalRun, resetHistory: true)
+        XCTAssertEqual(resetMerged.earliestDate, "2026-12-30")
+        XCTAssertEqual(resetMerged.totalWrittenToHealthKit, 8)
+
+        // 4. Path B 历史补充缓存按 30 天回填分片精准切片，不泄露窗口外日期
+        let cal = Calendar.current
+        let dOld = cal.date(from: DateComponents(year: 2025, month: 8, day: 10))!
+        let dWinStart = cal.date(from: DateComponents(year: 2025, month: 9, day: 1))!
+        let dWinEnd = cal.date(from: DateComponents(year: 2025, month: 9, day: 30))!
+
+        let cache = WearableCachedSupplements(
+            providerId: "oppo",
+            sourceName: "OPPO 健康",
+            dailyMetrics: [
+                DailyMetricPayload(date: "2025-08-10", metric: "stress_score", category: "mindfulness", unit: "分", sum: nil, avg: 40, min: 30, max: 50, latest: 40, sampleCount: 3, sourceProvider: "oppo", sourceName: "OPPO 健康"),
+                DailyMetricPayload(date: "2025-09-15", metric: "stress_score", category: "mindfulness", unit: "分", sum: nil, avg: 48, min: 35, max: 62, latest: 45, sampleCount: 4, sourceProvider: "oppo", sourceName: "OPPO 健康"),
+            ],
+            sleepFields: [
+                "2025-08-10": WearableSleepSupplement(date: "2025-08-10", wristTempDelta: -0.2, breathingDisturbances: nil, provider: "oppo", sourceName: "OPPO 健康"),
+                "2025-09-15": WearableSleepSupplement(date: "2025-09-15", wristTempDelta: 0.3, breathingDisturbances: 1.5, provider: "oppo", sourceName: "OPPO 健康"),
+            ],
+            samples: [
+                HealthSamplePayload(id: "s-old", category: "mindfulness", type: "stress_reading", startAt: Int64(dOld.timeIntervalSince1970 * 1000), endAt: Int64(dOld.timeIntervalSince1970 * 1000), localDate: "2025-08-10", valueNum: 40, valueNum2: nil, valueText: "正常", unit: "分", sourceName: "OPPO 健康", sourceProvider: "oppo"),
+                HealthSamplePayload(id: "s-in", category: "mindfulness", type: "stress_reading", startAt: Int64(dWinStart.timeIntervalSince1970 * 1000), endAt: Int64(dWinStart.timeIntervalSince1970 * 1000), localDate: "2025-09-15", valueNum: 48, valueNum2: nil, valueText: "正常", unit: "分", sourceName: "OPPO 健康", sourceProvider: "oppo"),
+            ]
+        )
+        let sliced = cache.toSyncOutput(descriptor: .oppo, from: dWinStart, to: dWinEnd)
+        XCTAssertEqual(sliced.supplementDailyMetrics.map(\.date), ["2025-09-15"])
+        XCTAssertEqual(Array(sliced.supplementSleepFields.keys), ["2025-09-15"])
+        XCTAssertEqual(sliced.supplementSamples.map(\.id), ["s-in"])
+    }
+
+    func testHrvMethodologyIsolationSleepUnitFixAndStageOverlapDeduplication() throws {
+        // 1. 默认不向 Apple Health 写入 HRV SDNN，仅在用户开启可选开关时包含
+        let hrvType = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN))
+        let defaultHeartWrites = WearableHealthKitWriter.writeTypes(for: [.heart], includeHrv: false)
+        let bridgedHeartWrites = WearableHealthKitWriter.writeTypes(for: [.heart], includeHrv: true)
+        XCTAssertFalse(defaultHeartWrites.contains(hrvType))
+        XCTAssertTrue(bridgedHeartWrites.contains(hrvType))
+
+        // 2. OPPO RMSSD 独立聚合为 hrv_rmssd，并将 22:00 后及次日 09:30 前读数归入醒来日夜间 HRV
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+        let nightStart = cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 23, minute: 15))!
+        let earlyMorning = cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 4, minute: 30))!
+        let afternoon = cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 15, minute: 0))!
+        let msUnit = HKUnit.secondUnit(with: .milli)
+        let agg = OppoPayloadParser.aggregateDailyHrvRmssd([
+            WearableQuantityRecord(syncIdentifier: "oppo:hrv:1", identifier: .heartRateVariabilitySDNN, value: 36, unit: msUnit, start: nightStart),
+            WearableQuantityRecord(syncIdentifier: "oppo:hrv:2", identifier: .heartRateVariabilitySDNN, value: 44, unit: msUnit, start: earlyMorning),
+            WearableQuantityRecord(syncIdentifier: "oppo:hrv:3", identifier: .heartRateVariabilitySDNN, value: 30, unit: msUnit, start: afternoon),
+        ])
+        let day29 = try XCTUnwrap(agg.daily.first { $0.date == "2026-12-29" })
+        XCTAssertEqual(day29.metric, "hrv_rmssd")
+        XCTAssertEqual(day29.sourceProvider, "oppo")
+        XCTAssertEqual(day29.avg, 37.0) // (44 + 30) / 2
+        XCTAssertEqual(agg.sleepAvgByDate["2026-12-29"], 40.0) // (36 + 44) / 2
+
+        // 3. 睡眠整行秒/分钟识别：totalSleepTime=26040s 与 totalAwakeTime=259s 统一按秒换算（清醒约 4 分钟而非 4 小时 19 分）
+        let sleepStartMs: Int64 = 1_767_000_000_000
+        let sleepEndMs: Int64 = sleepStartMs + (26_040 + 259) * 1000
+        let secSleep = OppoPayloadParser.parseSleep(
+            statusItems: [],
+            dayStatItems: [[
+                "startTimestamp": sleepStartMs,
+                "endTimestamp": sleepEndMs,
+                "totalSleepTime": 26_040,
+                "totalDeepSleepTime": 4_620,
+                "totalREMSleepTime": 4_260,
+                "totalLightSleepTime": 17_160,
+                "totalAwakeTime": 259,
+            ]]
+        )
+        let awakeMins = secSleep
+            .filter { $0.value == HKCategoryValueSleepAnalysis.awake.rawValue }
+            .reduce(0.0) { $0 + $1.end.timeIntervalSince($1.start) / 60.0 }
+        let asleepMins = secSleep
+            .filter { $0.value != HKCategoryValueSleepAnalysis.awake.rawValue }
+            .reduce(0.0) { $0 + $1.end.timeIntervalSince($1.start) / 60.0 }
+        XCTAssertEqual(awakeMins, 4.0, accuracy: 1.0)
+        XCTAssertEqual(asleepMins, 434.0, accuracy: 2.0)
+
+        // 短小睡 22 分钟若字段为秒数 1320（<= 1440），依据起止时间跨度识别为秒，不会放大成 22 小时
+        let napStartMs: Int64 = 1_767_030_000_000
+        let napEndMs: Int64 = napStartMs + 22 * 60 * 1000
+        let napRecs = OppoPayloadParser.parseSleep(
+            statusItems: [],
+            dayStatItems: [[
+                "startTimestamp": napStartMs,
+                "endTimestamp": napEndMs,
+                "totalSleepTime": 1_320,
+                "totalLightSleepTime": 1_320,
+            ]]
+        )
+        let napMins = napRecs.reduce(0.0) { $0 + $1.end.timeIntervalSince($1.start) / 60.0 }
+        XCTAssertEqual(napMins, 22.0, accuracy: 1.0)
+
+        // 4. SleepStageMerger 互斥裁剪重叠阶段，且同夜同时存在原生 Apple Watch 与第三方片段时优先原生不双计
+        let t0 = cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 1, minute: 0))!
+        let t1 = t0.addingTimeInterval(3600) // +1h
+        let t2 = t0.addingTimeInterval(7200) // +2h
+        let t3 = t0.addingTimeInterval(10800) // +3h
+        let mergedOverlap = SleepStageMerger.mergeOvernightSessions(segments: [
+            RawSleepSegment(stage: .core, start: t0, end: t2, sourceProvider: "oppo", sourceName: "OPPO 健康"),
+            RawSleepSegment(stage: .deep, start: t0, end: t1, sourceProvider: "oppo", sourceName: "OPPO 健康"),
+            RawSleepSegment(stage: .rem, start: t1, end: t2, sourceProvider: "oppo", sourceName: "OPPO 健康"),
+        ])
+        XCTAssertEqual(mergedOverlap.count, 1)
+        XCTAssertEqual(mergedOverlap[0].asleepSec, 7200)
+        XCTAssertEqual(mergedOverlap[0].deepSec, 3600)
+        XCTAssertEqual(mergedOverlap[0].remSec, 3600)
+        XCTAssertEqual(mergedOverlap[0].coreSec, 0)
+
+        let mergedMixed = SleepStageMerger.mergeOvernightSessions(segments: [
+            RawSleepSegment(stage: .core, start: t0, end: t2, sourceProvider: nil, sourceName: nil),
+            RawSleepSegment(stage: .deep, start: t0, end: t3, sourceProvider: "oppo", sourceName: "OPPO 健康"),
+        ])
+        XCTAssertEqual(mergedMixed.count, 1)
+        XCTAssertNil(mergedMixed[0].sourceProvider)
+        XCTAssertEqual(mergedMixed[0].asleepSec, 7200)
+        XCTAssertEqual(mergedMixed[0].deepSec, 0)
+        XCTAssertEqual(mergedMixed[0].coreSec, 7200)
     }
 }

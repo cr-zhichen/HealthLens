@@ -550,6 +550,19 @@ export const MIGRATIONS: readonly Migration[] = [
 			`ALTER TABLE health_samples ADD COLUMN source_provider TEXT`,
 		],
 	},
+	{
+		version: 8,
+		statements: [
+			`INSERT OR IGNORE INTO metric_daily (
+				user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, updated_at, source_provider, source_name
+			)
+			SELECT
+				user_id, date, 'hrv_rmssd', category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, updated_at, source_provider, source_name
+			FROM metric_daily
+			WHERE metric = 'hrv_sdnn' AND source_provider IS NOT NULL`,
+			`DELETE FROM metric_daily WHERE metric = 'hrv_sdnn' AND source_provider IS NOT NULL`,
+		],
+	},
 ];
 
 const initialized = new WeakMap<D1Database, Promise<void>>();

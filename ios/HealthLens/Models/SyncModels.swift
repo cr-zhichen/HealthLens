@@ -792,20 +792,32 @@ enum SleepStageMerger {
             let sourceName: String?
         }
 
-        // 2. 为每个睡眠簇计算去重时长与归属日期
+        // 2. 为每个睡眠簇计算去重时长与归属日期（原生 Apple Watch 阶段优先于同夜第三方桥接阶段；按深睡/REM > 核心 > 清醒互斥去重叠）
         var byDate: [String: [RawCluster]] = [:]
         for cluster in clusters {
-            let sorted = cluster.sorted { $0.start < $1.start }
+            let rawSorted = cluster.sorted { $0.start < $1.start }
+            let hasNativeAsleep = rawSorted.contains {
+                $0.sourceProvider == nil && ($0.stage == .deep || $0.stage == .rem || $0.stage == .core || $0.stage == .asleepUnspecified)
+            }
+            let sorted = hasNativeAsleep ? rawSorted.filter { $0.sourceProvider == nil } : rawSorted
             let startAt = sorted.map(\.start).min() ?? Date()
             let endAt = sorted.map(\.end).max() ?? startAt
 
-            let deepSec = unionDuration(sorted.filter { $0.stage == .deep })
-            let remSec = unionDuration(sorted.filter { $0.stage == .rem })
-            let coreSec = unionDuration(sorted.filter { $0.stage == .core || $0.stage == .asleepUnspecified })
-            let awakeSec = unionDuration(sorted.filter { $0.stage == .awake })
-            let asleepUnion = unionDuration(sorted.filter {
-                $0.stage == .deep || $0.stage == .rem || $0.stage == .core || $0.stage == .asleepUnspecified
-            })
+            let deepIntervals = mergedIntervals(sorted.filter { $0.stage == .deep })
+            let remRaw = mergedIntervals(sorted.filter { $0.stage == .rem })
+            let remIntervals = subtractingIntervals(remRaw, removing: deepIntervals)
+            let highPriorityAsleep = mergedDateIntervals(deepIntervals + remIntervals)
+            let coreRaw = mergedIntervals(sorted.filter { $0.stage == .core || $0.stage == .asleepUnspecified })
+            let coreIntervals = subtractingIntervals(coreRaw, removing: highPriorityAsleep)
+            let allAsleepIntervals = mergedDateIntervals(highPriorityAsleep + coreIntervals)
+            let awakeRaw = mergedIntervals(sorted.filter { $0.stage == .awake })
+            let awakeIntervals = subtractingIntervals(awakeRaw, removing: allAsleepIntervals)
+
+            let deepSec = durationOf(deepIntervals)
+            let remSec = durationOf(remIntervals)
+            let coreSec = durationOf(coreIntervals)
+            let awakeSec = durationOf(awakeIntervals)
+            let asleepUnion = durationOf(allAsleepIntervals)
             let inBedUnion = unionDuration(sorted)
             let inBedSec = max(inBedUnion, asleepUnion + awakeSec)
             guard inBedSec > 0 else { continue }
@@ -892,21 +904,64 @@ enum SleepStageMerger {
     }
 
     static func unionDuration(_ segments: [RawSleepSegment]) -> Int {
-        guard !segments.isEmpty else { return 0 }
-        let sorted = segments.sorted { $0.start < $1.start }
-        var total: TimeInterval = 0
-        var curStart = sorted[0].start
-        var curEnd = sorted[0].end
-        for seg in sorted.dropFirst() {
-            if seg.start <= curEnd {
-                if seg.end > curEnd { curEnd = seg.end }
+        durationOf(mergedIntervals(segments))
+    }
+
+    private static func mergedIntervals(_ segments: [RawSleepSegment]) -> [(Date, Date)] {
+        mergedDateIntervals(segments.map { ($0.start, $0.end) })
+    }
+
+    private static func mergedDateIntervals(_ intervals: [(Date, Date)]) -> [(Date, Date)] {
+        let valid = intervals.filter { $0.1 > $0.0 }.sorted { $0.0 < $1.0 }
+        guard !valid.isEmpty else { return [] }
+        var out: [(Date, Date)] = []
+        var curStart = valid[0].0
+        var curEnd = valid[0].1
+        for (s, e) in valid.dropFirst() {
+            if s <= curEnd {
+                if e > curEnd { curEnd = e }
             } else {
-                total += curEnd.timeIntervalSince(curStart)
-                curStart = seg.start
-                curEnd = seg.end
+                out.append((curStart, curEnd))
+                curStart = s
+                curEnd = e
             }
         }
-        total += curEnd.timeIntervalSince(curStart)
+        out.append((curStart, curEnd))
+        return out
+    }
+
+    private static func subtractingIntervals(
+        _ base: [(Date, Date)],
+        removing: [(Date, Date)]
+    ) -> [(Date, Date)] {
+        guard !base.isEmpty, !removing.isEmpty else { return base }
+        var result: [(Date, Date)] = []
+        for (bStart, bEnd) in base {
+            var pieces: [(Date, Date)] = [(bStart, bEnd)]
+            for (rStart, rEnd) in removing {
+                var nextPieces: [(Date, Date)] = []
+                for (pStart, pEnd) in pieces {
+                    if rEnd <= pStart || rStart >= pEnd {
+                        nextPieces.append((pStart, pEnd))
+                    } else {
+                        if rStart > pStart {
+                            nextPieces.append((pStart, rStart))
+                        }
+                        if rEnd < pEnd {
+                            nextPieces.append((rEnd, pEnd))
+                        }
+                    }
+                }
+                pieces = nextPieces
+                if pieces.isEmpty { break }
+            }
+            result.append(contentsOf: pieces)
+        }
+        return result
+    }
+
+    private static func durationOf(_ intervals: [(Date, Date)]) -> Int {
+        let total = intervals.reduce(0.0) { $0 + max(0, $1.1.timeIntervalSince($1.0)) }
         return Int(total.rounded())
     }
 }

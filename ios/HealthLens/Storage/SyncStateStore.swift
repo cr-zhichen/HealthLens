@@ -455,6 +455,88 @@ final class SyncStateStore {
         recentSignalsCache = list
     }
 
+    func loadWearableCursorState(providerId: String) -> WearableDatasetCursorState {
+        guard let data = defaults.data(forKey: prefix + "wearable_cursor_" + providerId),
+              let decoded = try? JSONDecoder().decode(WearableDatasetCursorState.self, from: data) else {
+            return WearableDatasetCursorState()
+        }
+        return decoded
+    }
+
+    func saveWearableCursorState(_ state: WearableDatasetCursorState, providerId: String) {
+        if let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: prefix + "wearable_cursor_" + providerId)
+        }
+    }
+
+    func loadWearableSyncReport(providerId: String) -> WearableSyncReport? {
+        guard let data = defaults.data(forKey: prefix + "wearable_report_" + providerId),
+              let decoded = try? JSONDecoder().decode(WearableSyncReport.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    func saveWearableSyncReport(_ report: WearableSyncReport?, providerId: String) {
+        let key = prefix + "wearable_report_" + providerId
+        if let report, let data = try? JSONEncoder().encode(report) {
+            defaults.set(data, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    func loadWearableCachedSupplements(providerId: String) -> WearableCachedSupplements? {
+        guard let data = defaults.data(forKey: prefix + "wearable_supplements_" + providerId),
+              let decoded = try? JSONDecoder().decode(WearableCachedSupplements.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    func saveWearableCachedSupplements(_ cache: WearableCachedSupplements?, providerId: String) {
+        let key = prefix + "wearable_supplements_" + providerId
+        if let cache, let data = try? JSONEncoder().encode(cache) {
+            defaults.set(data, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    func clearWearableState(providerId: String) {
+        defaults.removeObject(forKey: prefix + "wearable_cursor_" + providerId)
+        defaults.removeObject(forKey: prefix + "wearable_report_" + providerId)
+        defaults.removeObject(forKey: prefix + "wearable_supplements_" + providerId)
+    }
+
+    var bridgeHrvToHealthKit: Bool {
+        get { defaults.bool(forKey: prefix + "bridge_hrv_to_hk") }
+        set { defaults.set(newValue, forKey: prefix + "bridge_hrv_to_hk") }
+    }
+
+    var wearableHrvDefaultCleaned: Bool {
+        get { defaults.bool(forKey: prefix + "wearable_hrv_default_cleaned") }
+        set { defaults.set(newValue, forKey: prefix + "wearable_hrv_default_cleaned") }
+    }
+
+    var wearableSleepUnitsV2Cleaned: Bool {
+        get { defaults.bool(forKey: prefix + "wearable_sleep_v2_cleaned") }
+        set { defaults.set(newValue, forKey: prefix + "wearable_sleep_v2_cleaned") }
+    }
+
+    func clearSleepAndHrvFingerprints() {
+        var fp = aggregateFingerprints
+        let before = fp.count
+        fp = fp.filter { key, _ in
+            if key.hasPrefix("s:") { return false }
+            if key.hasSuffix(":hrv_sdnn") || key.hasSuffix(":hrv_rmssd") { return false }
+            return true
+        }
+        if fp.count != before {
+            aggregateFingerprints = fp
+        }
+    }
+
     func resetAll() {
         for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
             defaults.removeObject(forKey: key)

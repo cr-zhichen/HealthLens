@@ -28,7 +28,7 @@ final class SyncEngine: ObservableObject {
     let scheduleManager = ScheduleManager()
     let alarmManager = AlarmKitManager()
     let motionManager = MotionContextManager()
-    let oppoProvider = OppoHealthProvider()
+    let oppoProvider: OppoHealthProvider
     lazy var wearableWriter = WearableHealthKitWriter(store: healthKit.store)
     private var wearableProviders: [WearableCloudProvider] { [oppoProvider] }
 
@@ -63,11 +63,15 @@ final class SyncEngine: ObservableObject {
     @Published var recentSignals: [ContextSignalPayload] = []
     @Published var wearableSources: [WearableSourceStatusPayload] = []
     @Published var isSyncingWearable: Bool = false
+    @Published var wearableSyncProgress: WearableSyncProgress?
+    @Published var oppoSyncReport: WearableSyncReport?
+    @Published var deniedWearableWriteLabels: [String] = []
+    @Published var bridgeHrvToHealthKit: Bool
 
     private var apnsToken: String?
     private var apnsEnv: String = "production"
     private var notificationAuth: String = "notDetermined"
-    private var queuedSyncRequest: (id: String?, sourceLabel: String, daysWindow: Int?, forceWearablePull: Bool)?
+    private var queuedSyncRequest: (id: String?, sourceLabel: String, daysWindow: Int?, forceWearablePull: Bool, forceFullWearableHistory: Bool)?
     private var pendingCategoryBackfills: Set<HealthCategory> = []
     private var lastUploadedLocation: (lat: Double, lon: Double, label: String?, at: Date)?
     private var observerDebounceTask: Task<Void, Never>?
@@ -78,6 +82,7 @@ final class SyncEngine: ObservableObject {
     }
 
     private init() {
+        self.oppoProvider = OppoHealthProvider(stateStore: stateStore)
         let creds = keychain.load()
         self.credentials = creds
         self.onboardingCompleted = creds != nil && stateStore.onboardingCompleted
@@ -105,6 +110,15 @@ final class SyncEngine: ObservableObject {
         self.availableCalendars = scheduleManager.availableEventCalendars()
         self.activeAlarms = alarmManager.loadCurrentAlarms(stateStore: stateStore)
         self.wearableSources = [oppoProvider].compactMap { $0.currentStatus() }
+        self.oppoSyncReport = stateStore.loadWearableSyncReport(providerId: WearableProviderDescriptor.oppo.id)
+        let savedBridgeHrv = stateStore.bridgeHrvToHealthKit
+        self.bridgeHrvToHealthKit = savedBridgeHrv
+        if oppoProvider.connectionState == .connected {
+            self.deniedWearableWriteLabels = wearableWriter.deniedWriteTypeLabels(
+                for: Set(enabledCategories.filter(\.isHealthKitBacked)),
+                includeHrv: savedBridgeHrv
+            )
+        }
         bindLocationCallbacks()
     }
 
@@ -246,6 +260,7 @@ final class SyncEngine: ObservableObject {
         availableCalendars = scheduleManager.availableEventCalendars()
         activeAlarms = alarmManager.loadCurrentAlarms(stateStore: stateStore)
         recentSignals = stateStore.recentSignalsCache
+        refreshWearableStatuses()
         guard onboardingCompleted, let credentials else { return }
         await flushRetryQueue(credentials: credentials)
         await flushPendingLocationReport(credentials: credentials)
@@ -256,11 +271,14 @@ final class SyncEngine: ObservableObject {
         if !stateStore.sleepSplitV2Migrated && enabledCategories.contains(.sleep) && !isSyncing {
             await refreshRecentSleepSplit(credentials: credentials)
         }
-        // 超过 15 分钟未同步，或尚有未完成的历史数据时自动执行前台同步与续传
+        // 超过 15 分钟未同步，或尚有未完成的历史数据（含穿戴历史回溯）时自动执行前台同步与续传
         let staleSec = lastSyncDate.map { Date().timeIntervalSince($0) } ?? .infinity
-        if (staleSec >= 15 * 60 || !backfillDone) && !isSyncing {
+        let needsWearableHistory = wearableProviders.contains {
+            $0.connectionState == .connected && !$0.isHistorySyncComplete
+        }
+        if (staleSec >= 15 * 60 || !backfillDone || needsWearableHistory) && !isSyncing {
             await syncNow(
-                sourceLabel: !backfillDone ? "自动续传历史数据" : "前台自动同步",
+                sourceLabel: (!backfillDone || needsWearableHistory) ? "自动续传历史数据" : "前台自动同步",
                 daysWindow: dynamicDaysWindow()
             )
         } else {
@@ -278,7 +296,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.1"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.2"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -304,7 +322,12 @@ final class SyncEngine: ObservableObject {
         var shareTypes = Set<HKSampleType>()
         #endif
         if wearableSources.contains(where: { $0.status == "connected" }) {
-            shareTypes.formUnion(WearableHealthKitWriter.writeTypes(for: enabledHealthCategories))
+            shareTypes.formUnion(
+                WearableHealthKitWriter.writeTypes(
+                    for: enabledHealthCategories,
+                    includeHrv: bridgeHrvToHealthKit
+                )
+            )
         }
         if !enabledHealthCategories.isEmpty || !shareTypes.isEmpty {
             try await healthKit.requestReadAuthorization(
@@ -607,113 +630,276 @@ final class SyncEngine: ObservableObject {
 
     func refreshWearableStatuses() {
         wearableSources = wearableProviders.compactMap { $0.currentStatus() }
+        oppoSyncReport = stateStore.loadWearableSyncReport(providerId: WearableProviderDescriptor.oppo.id)
+        if oppoProvider.connectionState == .connected {
+            deniedWearableWriteLabels = wearableWriter.deniedWriteTypeLabels(
+                for: enabledHealthCategories,
+                includeHrv: bridgeHrvToHealthKit
+            )
+        } else {
+            deniedWearableWriteLabels = []
+        }
     }
 
     func handleWearableConnected(_ status: WearableSourceStatusPayload) async {
         refreshWearableStatuses()
         do {
-            try await wearableWriter.requestWriteAuthorization(for: enabledHealthCategories)
+            try await wearableWriter.requestWriteAuthorization(
+                for: enabledHealthCategories,
+                includeHrv: bridgeHrvToHealthKit
+            )
         } catch {
             showBanner(error.localizedDescription)
         }
+        refreshWearableStatuses()
         await pushDeviceMetadata()
-        showBanner("已连接 \(status.sourceName)，正在首次同步近期数据")
-        await syncNow(sourceLabel: "同步\(status.sourceName)", daysWindow: 30, forceWearablePull: true)
+        showBanner("已连接 \(status.sourceName)，正在同步全部云端历史")
+        await syncNow(
+            sourceLabel: "同步\(status.sourceName)全部历史",
+            daysWindow: 30,
+            forceWearablePull: true,
+            forceFullWearableHistory: true
+        )
+    }
+
+    func setBridgeHrvToHealthKit(_ enabled: Bool) {
+        guard bridgeHrvToHealthKit != enabled else { return }
+        bridgeHrvToHealthKit = enabled
+        stateStore.bridgeHrvToHealthKit = enabled
+        Task {
+            oppoProvider.resetHrvCursors()
+            stateStore.clearSleepAndHrvFingerprints()
+            if enabled {
+                try? await wearableWriter.requestWriteAuthorization(
+                    for: enabledHealthCategories,
+                    includeHrv: true
+                )
+            } else {
+                await wearableWriter.removeBridgedHrvSamples()
+                stateStore.wearableHrvDefaultCleaned = true
+            }
+            refreshWearableStatuses()
+            await syncNow(
+                sourceLabel: enabled ? "同步 HRV 至系统「健康」" : "切换 HRV 仅直传健康透镜",
+                daysWindow: 30,
+                forceWearablePull: true,
+                forceFullWearableHistory: false
+            )
+        }
     }
 
     func syncWearableManually() async {
         guard !wearableSources.isEmpty else { return }
-        try? await wearableWriter.requestWriteAuthorization(for: enabledHealthCategories)
-        await syncNow(sourceLabel: "手动同步穿戴数据", daysWindow: 30, forceWearablePull: true)
+        try? await wearableWriter.requestWriteAuthorization(
+            for: enabledHealthCategories,
+            includeHrv: bridgeHrvToHealthKit
+        )
+        refreshWearableStatuses()
+        let label = oppoProvider.isHistorySyncComplete ? "手动增量同步穿戴数据" : "继续同步穿戴全部历史"
+        await syncNow(
+            sourceLabel: label,
+            daysWindow: 30,
+            forceWearablePull: true,
+            forceFullWearableHistory: false
+        )
+    }
+
+    func resyncWearableFullHistory(providerId: String = WearableProviderDescriptor.oppo.id) async {
+        guard let provider = wearableProviders.first(where: { $0.descriptor.id == providerId }) else { return }
+        provider.resetHistoryCursors()
+        stateStore.clearSleepAndHrvFingerprints()
+        if !bridgeHrvToHealthKit {
+            await wearableWriter.removeBridgedHrvSamples(providerId: providerId)
+        }
+        await wearableWriter.removeBridgedSleepSamples(providerId: providerId)
+        oppoSyncReport = nil
+        try? await wearableWriter.requestWriteAuthorization(
+            for: enabledHealthCategories,
+            includeHrv: bridgeHrvToHealthKit
+        )
+        refreshWearableStatuses()
+        await syncNow(
+            sourceLabel: "重新同步\(provider.descriptor.displayName)全部历史",
+            daysWindow: 30,
+            forceWearablePull: true,
+            forceFullWearableHistory: true
+        )
     }
 
     func disconnectWearable(providerId: String) async {
         if let provider = wearableProviders.first(where: { $0.descriptor.id == providerId }) {
             let name = provider.descriptor.displayName
             provider.disconnect()
+            wearableSyncProgress = nil
+            oppoSyncReport = nil
+            deniedWearableWriteLabels = []
             refreshWearableStatuses()
             await pushDeviceMetadata()
             showBanner("已断开 \(name)")
         }
     }
 
+    private func cachedWearableSupplements(from startDate: Date, to endDate: Date) -> [WearableSyncOutput] {
+        var result: [WearableSyncOutput] = []
+        for provider in wearableProviders where provider.connectionState == .connected {
+            if let cached = stateStore.loadWearableCachedSupplements(providerId: provider.descriptor.id) {
+                let sliced = cached.toSyncOutput(descriptor: provider.descriptor, from: startDate, to: endDate)
+                if sliced.pathBCount > 0 {
+                    result.append(sliced)
+                }
+            }
+        }
+        return result
+    }
+
+    private func formatWearableBreakdownSummary(_ report: WearableSyncReport) -> String {
+        let nonZero = report.groups.filter { $0.writtenCount > 0 }
+        guard !nonZero.isEmpty else { return "" }
+        let parts = nonZero.prefix(5).map { group -> String in
+            let shortName: String = switch group.id {
+            case WearableMetricGroupId.activity.rawValue: "步数"
+            case WearableMetricGroupId.heartRate.rawValue: "心率"
+            case WearableMetricGroupId.hrv.rawValue: "HRV"
+            case WearableMetricGroupId.sleep.rawValue: "睡眠"
+            case WearableMetricGroupId.vitals.rawValue: "体征"
+            case WearableMetricGroupId.body.rawValue: "体重"
+            case WearableMetricGroupId.workouts.rawValue: "运动"
+            case WearableMetricGroupId.cycle.rawValue: "周期"
+            case WearableMetricGroupId.supplements.rawValue: "补充"
+            default: group.title
+            }
+            return "\(shortName) \(group.writtenCount)"
+        }
+        return "（\(parts.joined(separator: " · "))）"
+    }
+
     private func pullAndBridgeWearables(
         categories: Set<HealthCategory>,
         days: Int,
-        force: Bool
-    ) async -> [WearableSyncOutput] {
+        force: Bool,
+        forceFullHistory: Bool
+    ) async -> Date? {
         let connected = wearableProviders.filter { $0.connectionState == .connected }
-        guard !connected.isEmpty else { return [] }
+        guard !connected.isEmpty else { return nil }
         isSyncingWearable = true
         defer {
             isSyncingWearable = false
+            wearableSyncProgress = nil
             refreshWearableStatuses()
         }
-        if wearableWriter.hasUndeterminedWriteTypes(for: categories),
+        if wearableWriter.hasUndeterminedWriteTypes(for: categories, includeHrv: bridgeHrvToHealthKit),
            force || UIApplication.shared.applicationState == .active {
-            try? await wearableWriter.requestWriteAuthorization(for: categories)
+            try? await wearableWriter.requestWriteAuthorization(for: categories, includeHrv: bridgeHrvToHealthKit)
         }
-        var outputs: [WearableSyncOutput] = []
+        // 升级一次性清理：默认关闭 HRV 写系统「健康」时移除旧版桥接 HRV，并清理旧版秒/分换算异常的桥接睡眠样本
+        if !bridgeHrvToHealthKit && !stateStore.wearableHrvDefaultCleaned {
+            await wearableWriter.removeBridgedHrvSamples()
+            for provider in connected {
+                provider.resetHrvCursors()
+            }
+            stateStore.clearSleepAndHrvFingerprints()
+            stateStore.wearableHrvDefaultCleaned = true
+        }
+        if !stateStore.wearableSleepUnitsV2Cleaned {
+            await wearableWriter.removeBridgedSleepSamples()
+            for provider in connected {
+                provider.resetSleepCursors()
+            }
+            stateStore.clearSleepAndHrvFingerprints()
+            stateStore.wearableSleepUnitsV2Cleaned = true
+        }
+        deniedWearableWriteLabels = wearableWriter.deniedWriteTypeLabels(
+            for: categories,
+            includeHrv: bridgeHrvToHealthKit
+        )
+
+        var earliestDate: Date?
         for provider in connected {
             let sourceName = provider.descriptor.displayName
+            wearableSyncProgress = WearableSyncProgress(
+                providerId: provider.descriptor.id,
+                sourceName: sourceName,
+                phaseTitle: "正在连接 \(sourceName)…",
+                fractionCompleted: 0.02,
+                fetchedSoFar: 0,
+                writtenSoFar: 0
+            )
             do {
-                let output = try await provider.pullData(
+                let writer = self.wearableWriter
+                let result = try await provider.pullData(
                     categories: categories,
-                    days: days,
-                    force: force
-                )
-                if output.pathACount > 0 {
-                    let summary = await wearableWriter.write(output)
-                    if summary.writtenCount > 0 {
-                        let extra = summary.skippedUnauthorizedCount > 0
-                            ? "（另有 \(summary.skippedUnauthorizedCount) 条未获写入授权）"
-                            : ""
-                        appendLog(
-                            source: "\(sourceName) 同步",
-                            detail: "已写入系统「健康」\(summary.writtenCount) 条记录\(extra)",
-                            status: "已完成",
-                            ok: true
-                        )
-                    } else if summary.skippedUnauthorizedCount > 0 {
-                        appendLog(
-                            source: "\(sourceName) 同步",
-                            detail: "拉取到 \(output.pathACount) 条记录，但未获系统「健康」写入权限，请在「设置 → 健康 → 数据访问与设备 → 健康透镜」开启写入",
-                            status: "缺少写权限",
-                            ok: false
-                        )
-                        if force {
-                            showBanner("请先在系统「设置 → 健康 → 数据访问与设备 → 健康透镜」开启写入权限")
-                        }
-                    } else if summary.failedCount > 0 {
-                        appendLog(
-                            source: "\(sourceName) 同步",
-                            detail: "拉取到 \(output.pathACount) 条记录，但写入系统「健康」失败（\(summary.failedCount) 条）",
-                            status: "写入失败",
-                            ok: false
-                        )
-                        if force {
-                            showBanner("写入系统「健康」失败，请稍后重试")
-                        }
+                    recentDays: days,
+                    force: force,
+                    forceFullHistory: forceFullHistory,
+                    bridgeHrvToHealthKit: bridgeHrvToHealthKit,
+                    onProgress: { [weak self] progress in
+                        self?.wearableSyncProgress = progress
+                    },
+                    onFlushPathA: { chunk in
+                        await writer.write(chunk)
                     }
-                } else if force {
-                    if output.pathBCount > 0 {
-                        appendLog(
-                            source: "\(sourceName) 同步",
-                            detail: "已拉取 \(output.pathBCount) 条第三方补充指标",
-                            status: "已完成",
-                            ok: true
-                        )
+                )
+                let report = result.report
+                oppoSyncReport = report
+                deniedWearableWriteLabels = wearableWriter.deniedWriteTypeLabels(
+                    for: categories,
+                    includeHrv: bridgeHrvToHealthKit
+                )
+                if let d = result.earliestSyncedDate {
+                    if let cur = earliestDate {
+                        if d < cur { earliestDate = d }
                     } else {
-                        appendLog(
-                            source: "\(sourceName) 同步",
-                            detail: "云端近 \(days) 天暂无可同步记录，请确认已在 OPPO 健康 App 开启云同步",
-                            status: "无新数据",
-                            ok: true
-                        )
+                        earliestDate = d
                     }
                 }
-                if output.pathBCount > 0 {
-                    outputs.append(output)
+
+                let spanText: String = {
+                    if let e = report.earliestDate, let l = report.latestDate {
+                        return e == l ? "，日期 \(e)" : "，覆盖 \(e) 至 \(l)"
+                    }
+                    return ""
+                }()
+
+                if report.lastRunWrittenCount > 0 {
+                    let breakdown = formatWearableBreakdownSummary(report)
+                    let unauthNote = report.totalUnauthorizedSkipped > 0
+                        ? "；另有 \(report.totalUnauthorizedSkipped) 条未获写入授权"
+                        : ""
+                    appendLog(
+                        source: "\(sourceName) 同步",
+                        detail: "本次写入系统「健康」\(report.lastRunWrittenCount) 条\(breakdown)\(spanText)\(unauthNote)",
+                        status: report.totalUnauthorizedSkipped > 0 ? "部分未授权" : "已完成",
+                        ok: report.totalUnauthorizedSkipped == 0
+                    )
+                } else if report.totalUnauthorizedSkipped > 0 {
+                    let deniedText = deniedWearableWriteLabels.isEmpty
+                        ? ""
+                        : "（\(deniedWearableWriteLabels.joined(separator: "、"))）"
+                    appendLog(
+                        source: "\(sourceName) 同步",
+                        detail: "拉取到历史记录，但未获系统「健康」写入权限\(deniedText)，请在「设置 → 健康 → 数据访问与设备 → 健康透镜」开启写入",
+                        status: "缺少写权限",
+                        ok: false
+                    )
+                    if force {
+                        showBanner("请先在系统「设置 → 健康 → 数据访问与设备 → 健康透镜」开启写入权限")
+                    }
+                } else if report.lastRunSupplementCount > 0 {
+                    appendLog(
+                        source: "\(sourceName) 同步",
+                        detail: "已同步 \(report.lastRunSupplementCount) 条第三方补充指标\(spanText)",
+                        status: "已完成",
+                        ok: true
+                    )
+                } else if force {
+                    appendLog(
+                        source: "\(sourceName) 同步",
+                        detail: report.historyComplete
+                            ? "云端数据已是最新\(spanText)"
+                            : "云端暂未返回新记录，请确认已在 OPPO 健康 App 开启云同步",
+                        status: "无新数据",
+                        ok: true
+                    )
                 }
             } catch WearableProviderError.sessionExpired(let expiredName) {
                 refreshWearableStatuses()
@@ -739,7 +925,7 @@ final class SyncEngine: ObservableObject {
                 }
             }
         }
-        return outputs
+        return earliestDate
     }
 
     func pushDeviceMetadata() async {
@@ -749,7 +935,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.1",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.2",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
@@ -773,7 +959,8 @@ final class SyncEngine: ObservableObject {
                 id: syncRequestId ?? queuedSyncRequest?.id,
                 sourceLabel: sourceLabel,
                 daysWindow: queuedSyncRequest?.daysWindow,
-                forceWearablePull: queuedSyncRequest?.forceWearablePull ?? false
+                forceWearablePull: queuedSyncRequest?.forceWearablePull ?? false,
+                forceFullWearableHistory: queuedSyncRequest?.forceFullWearableHistory ?? false
             )
             return
         }
@@ -789,7 +976,8 @@ final class SyncEngine: ObservableObject {
         sourceLabel: String = "手动立即同步",
         daysWindow: Int? = nil,
         reconcile: Bool = false,
-        forceWearablePull: Bool = false
+        forceWearablePull: Bool = false,
+        forceFullWearableHistory: Bool = false
     ) async {
         await performSync(
             syncRequestId: syncRequestId,
@@ -797,6 +985,7 @@ final class SyncEngine: ObservableObject {
             daysWindow: daysWindow,
             reconcile: reconcile,
             forceWearablePull: forceWearablePull,
+            forceFullWearableHistory: forceFullWearableHistory,
             allowEpochRecovery: true
         )
     }
@@ -807,17 +996,20 @@ final class SyncEngine: ObservableObject {
         daysWindow: Int?,
         reconcile: Bool,
         forceWearablePull: Bool,
+        forceFullWearableHistory: Bool,
         allowEpochRecovery: Bool
     ) async {
         guard let credentials else { return }
         if isSyncing {
-            if syncRequestId != nil || forceWearablePull || sourceLabel.contains("手动") || sourceLabel.contains("同步") {
+            if syncRequestId != nil || forceWearablePull || forceFullWearableHistory
+                || sourceLabel.contains("手动") || sourceLabel.contains("同步") {
                 let mergedDays = max(daysWindow ?? 0, queuedSyncRequest?.daysWindow ?? 0)
                 queuedSyncRequest = (
                     id: syncRequestId ?? queuedSyncRequest?.id,
                     sourceLabel: sourceLabel,
                     daysWindow: mergedDays > 0 ? mergedDays : nil,
-                    forceWearablePull: forceWearablePull || (queuedSyncRequest?.forceWearablePull ?? false)
+                    forceWearablePull: forceWearablePull || (queuedSyncRequest?.forceWearablePull ?? false),
+                    forceFullWearableHistory: forceFullWearableHistory || (queuedSyncRequest?.forceFullWearableHistory ?? false)
                 )
             }
             return
@@ -879,11 +1071,27 @@ final class SyncEngine: ObservableObject {
 
             var recentSucceeded = false
             do {
-                let wearableSupplements = await pullAndBridgeWearables(
+                let earliestWearableDate = await pullAndBridgeWearables(
                     categories: healthCategories,
                     days: min(window, 30),
-                    force: forceWearablePull || isManualTrigger
+                    force: forceWearablePull || isManualTrigger,
+                    forceFullHistory: forceFullWearableHistory
                 )
+                // 若穿戴历史同步写入了早于当前窗口的数据，自动打开主引擎历史回填覆盖至该最早日期
+                if let earliestWearableDate, earliestWearableDate < start.addingTimeInterval(-60) {
+                    if stateStore.backfillDone {
+                        stateStore.backfillAnchorStartDate = start
+                        stateStore.backfillCursorDate = start
+                        stateStore.backfillEarliestDate = stateStore.backfillEarliestDate.map { min($0, earliestWearableDate) } ?? earliestWearableDate
+                        stateStore.backfillDone = false
+                    } else {
+                        stateStore.backfillEarliestDate = stateStore.backfillEarliestDate.map { min($0, earliestWearableDate) } ?? earliestWearableDate
+                    }
+                    backfillDone = stateStore.backfillDone
+                    backfillEarliestDate = stateStore.backfillEarliestDate
+                    backfillProgress = stateStore.backfillProgress
+                }
+                let wearableSupplements = cachedWearableSupplements(from: start, to: end)
                 let collected = try await healthKit.collectBatch(
                     categories: healthCategories,
                     startDate: start,
@@ -984,6 +1192,7 @@ final class SyncEngine: ObservableObject {
                 daysWindow: max(window, 30),
                 reconcile: false,
                 forceWearablePull: forceWearablePull,
+                forceFullWearableHistory: forceFullWearableHistory,
                 allowEpochRecovery: false
             )
             return
@@ -1003,7 +1212,8 @@ final class SyncEngine: ObservableObject {
                 syncRequestId: pending.id,
                 sourceLabel: pending.sourceLabel,
                 daysWindow: pending.daysWindow,
-                forceWearablePull: pending.forceWearablePull
+                forceWearablePull: pending.forceWearablePull,
+                forceFullWearableHistory: pending.forceFullWearableHistory
             )
         }
     }
@@ -1104,15 +1314,22 @@ final class SyncEngine: ObservableObject {
         }
 
         let window = dynamicDaysWindow(minimum: 3)
-        let start = Calendar.current.date(byAdding: .day, value: -window, to: Date()) ?? Date().addingTimeInterval(-Double(window) * 86400)
+        let now = Date()
+        let start = Calendar.current.date(byAdding: .day, value: -window, to: now) ?? now.addingTimeInterval(-Double(window) * 86400)
         do {
-            let wearableSupplements: [WearableSyncOutput] = UIApplication.shared.isProtectedDataAvailable
-                ? await pullAndBridgeWearables(categories: healthCategories, days: min(window, 30), force: false)
-                : []
+            if UIApplication.shared.isProtectedDataAvailable {
+                _ = await pullAndBridgeWearables(
+                    categories: healthCategories,
+                    days: min(window, 30),
+                    force: false,
+                    forceFullHistory: false
+                )
+            }
+            let wearableSupplements = cachedWearableSupplements(from: start, to: now)
             let collected = try await healthKit.collectBatch(
                 categories: healthCategories,
                 startDate: start,
-                endDate: Date(),
+                endDate: now,
                 stateStore: stateStore,
                 useAnchors: true,
                 syncRequestId: syncRequestId,
@@ -1125,17 +1342,18 @@ final class SyncEngine: ObservableObject {
             let finalFallbackCount: Int
             if epochChanged {
                 // 服务端曾清空数据：已清空本地缓存，当次静默唤醒立即全量补传近 30 天以便 AI 读取最新数据
-                let recoveryStart = Calendar.current.date(byAdding: .day, value: -30, to: Date())
-                    ?? Date().addingTimeInterval(-30 * 86_400)
+                let recoveryStart = Calendar.current.date(byAdding: .day, value: -30, to: now)
+                    ?? now.addingTimeInterval(-30 * 86_400)
+                let recoverySupplements = cachedWearableSupplements(from: recoveryStart, to: now)
                 let recoveryCollected = try await healthKit.collectBatch(
                     categories: healthCategories,
                     startDate: recoveryStart,
-                    endDate: Date(),
+                    endDate: now,
                     stateStore: stateStore,
                     useAnchors: false,
                     syncRequestId: syncRequestId,
                     filterUnchangedAggregates: false,
-                    wearableSupplements: wearableSupplements
+                    wearableSupplements: recoverySupplements
                 )
                 let recoveryRes = try await api.uploadBatch(credentials: credentials, batch: recoveryCollected.batch)
                 for (k, anchor) in recoveryCollected.pendingAnchors {
@@ -1298,6 +1516,7 @@ final class SyncEngine: ObservableObject {
                     return min(99, max(1, Int((covered / total * 100.0).rounded())))
                 }()
 
+                let chunkSupplements = cachedWearableSupplements(from: chunkStart, to: chunkEnd)
                 let collected = try await healthKit.collectBatch(
                     categories: healthCategories,
                     startDate: chunkStart,
@@ -1307,7 +1526,8 @@ final class SyncEngine: ObservableObject {
                     syncRequestId: nil,
                     includeRecentHourly: false,
                     backfillProgress: nextProgress,
-                    backfillDone: isFinalChunk
+                    backfillDone: isFinalChunk,
+                    wearableSupplements: chunkSupplements
                 )
 
                 if collected.batch.totalItemCount == 0 {
