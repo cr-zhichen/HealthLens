@@ -47,7 +47,7 @@ const MCP_INSTRUCTIONS = `健康透镜（HealthLens）是用户的自托管个�
 3. 如果返回的 freshness.isStale 为 true 且需要最新数据，可调用 request_data_sync 请求手机刷新（仅刷新位置传 ["location"]、仅刷新闹钟传 ["alarms"]，锁屏也可后台完成），随后通过 get_sync_status 查询同步或设备写入指令进度。
 4. 查询指标历史用 query_metric_series；深度睡眠与作息规律度用 analyze_sleep；运动列表用 analyze_workouts，单次训练配速分段/心率曲线/轨迹用 get_workout_detail；周期对比与 90 天基线用 compare_trends_and_baseline；离散样本（含心情标签与原因、心电图、听力图、心理量表）用 query_health_records；用药清单与依从率用 query_medications；聚合查询近期日程、待办、场景信号、闹钟与每日环境用 get_daily_context。
 5. 若已获授「允许写入日程、待办与系统闹钟」（canWriteDevice），可用 manage_schedule 写入/修改/完成/删除手机原生「日历」与「提醒事项」，用 manage_alarms 创建/修改/取消穿透静音与专注模式的 iOS AlarmKit 系统闹钟与倒计时（AlarmKit 仅管理健康透镜创建的闹钟）。
-6. 若某条指标、睡眠、运动或离散记录带有 origin 字段（如 { isThirdParty: true, provider: "oppo", sourceName: "OPPO 健康" }）或 supplementOrigins，表示该数据来自第三方穿戴设备同步，解读时可注明数据来源。
+6. 若某条指标、睡眠、运动或离散记录带有 origin 字段（如 { isThirdParty: true, provider: "oppo", sourceName: "OPPO 健康" }）或 supplementOrigins，表示该数据来自第三方穿戴设备同步，解读时可注明数据来源；其中 hrv_sdnn（Apple Watch 等 SDNN 口径）与 hrv_rmssd（OPPO 等第三方穿戴 RMSSD 口径）生理量纲与基线完全独立，切勿跨口径直接横向比较数值大小。
 7. 严格尊重用户的指标授权边界：未授权的分类或写权限不要反复请求。`;
 
 /** 递归移除对象中值为 null / undefined 的空字段，减少大模型读取无数据字段的 Token 消耗。 */
@@ -155,7 +155,7 @@ function buildMcpServer(
 		{
 			title: "查询健康指标历史序列",
 			description:
-				"按天或按小时查询一个或多个健康指标的历史数据与服务端统计摘要（均值、最值、较上周期变化及 30 天个人基线，第三方穿戴来源指标会附带 origin 标注）。常用指标：steps、active_energy、hrv_sdnn、resting_heart_rate、heart_rate、sleep_duration、sleeping_wrist_temperature、oxygen_saturation、body_mass、body_fat_percentage、vo2_max、stress_score。",
+				"按天或按小时查询一个或多个健康指标的历史数据与服务端统计摘要（均值、最值、较上周期变化及 30 天个人基线，第三方穿戴来源指标会附带 origin 标注）。常用指标：steps、active_energy、hrv_sdnn（Apple Watch SDNN）、hrv_rmssd（第三方穿戴 RMSSD）、resting_heart_rate、heart_rate、sleep_duration、sleeping_wrist_temperature、oxygen_saturation、body_mass、body_fat_percentage、vo2_max、stress_score。",
 			inputSchema: z.object({
 				metrics: z
 					.array(z.string().min(1))

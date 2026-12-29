@@ -34,7 +34,7 @@ export const CATEGORIES: readonly CategoryMeta[] = [
 		items: [
 			"心率",
 			"静息心率",
-			"心率变异性 HRV",
+			"心率变异性 HRV（SDNN / RMSSD）",
 			"步行平均心率",
 			"1 分钟心率恢复",
 			"心律异常通知",
@@ -294,7 +294,14 @@ export const METRICS: readonly MetricMeta[] = [
 	{
 		key: "hrv_sdnn",
 		category: "heart",
-		name: "心率变异性 HRV",
+		name: "心率变异性 HRV (SDNN)",
+		unit: "ms",
+		mode: "discrete",
+	},
+	{
+		key: "hrv_rmssd",
+		category: "heart",
+		name: "心率变异性 HRV (RMSSD)",
 		unit: "ms",
 		mode: "discrete",
 	},

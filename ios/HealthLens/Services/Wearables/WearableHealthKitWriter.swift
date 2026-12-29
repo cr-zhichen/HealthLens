@@ -19,7 +19,8 @@ final class WearableHealthKitWriter {
     /// 严格白名单：仅包含经 HealthKit 验证允许第三方写入的 HKSampleType；
     /// 严禁纳入 appleSleepingWristTemperature、electrocardiogramType、appleExerciseTime、
     /// appleStandTime、medicationDoseEventType 或系统事件类目，避免触发运行时异常。
-    static func writeTypes(for categories: Set<HealthCategory>) -> Set<HKSampleType> {
+    /// 默认不申请 heartRateVariabilitySDNN 写权限（避免 RMSSD 与 Apple Watch SDNN 混算），仅在用户显式开启选项时包含。
+    static func writeTypes(for categories: Set<HealthCategory>, includeHrv: Bool = false) -> Set<HKSampleType> {
         var types = Set<HKSampleType>()
 
         if categories.contains(.activity) {
@@ -39,11 +40,14 @@ final class WearableHealthKitWriter {
         }
 
         if categories.contains(.heart) {
-            for id: HKQuantityTypeIdentifier in [
+            var heartIds: [HKQuantityTypeIdentifier] = [
                 .heartRate,
                 .restingHeartRate,
-                .heartRateVariabilitySDNN,
-            ] {
+            ]
+            if includeHrv {
+                heartIds.append(.heartRateVariabilitySDNN)
+            }
+            for id in heartIds {
                 if let qt = HKObjectType.quantityType(forIdentifier: id) {
                     types.insert(qt)
                 }
@@ -108,11 +112,41 @@ final class WearableHealthKitWriter {
         return types
     }
 
-    func hasUndeterminedWriteTypes(for categories: Set<HealthCategory>) -> Bool {
+    func hasUndeterminedWriteTypes(for categories: Set<HealthCategory>, includeHrv: Bool = false) -> Bool {
         guard HKHealthStore.isHealthDataAvailable() else { return false }
-        return Self.writeTypes(for: categories).contains {
+        return Self.writeTypes(for: categories, includeHrv: includeHrv).contains {
             store.authorizationStatus(for: $0) == .notDetermined
         }
+    }
+
+    /// 诊断当前已开启健康分类中哪些系统「健康」写入权限被明确拒绝（仅返回去重后的中文指标名）。
+    func deniedWriteTypeLabels(for categories: Set<HealthCategory>, includeHrv: Bool = false) -> [String] {
+        guard HKHealthStore.isHealthDataAvailable() else { return [] }
+        let checks: [(HKSampleType?, String)] = [
+            (categories.contains(.activity) ? HKObjectType.quantityType(forIdentifier: .stepCount) : nil, "步数与活动"),
+            (categories.contains(.heart) ? HKObjectType.quantityType(forIdentifier: .heartRate) : nil, "心率"),
+            (categories.contains(.heart) ? HKObjectType.quantityType(forIdentifier: .restingHeartRate) : nil, "静息心率"),
+            (includeHrv && categories.contains(.heart) ? HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN) : nil, "心率变异性（HRV）"),
+            (categories.contains(.sleep) ? HKObjectType.categoryType(forIdentifier: .sleepAnalysis) : nil, "睡眠"),
+            (categories.contains(.vitals) ? HKObjectType.quantityType(forIdentifier: .oxygenSaturation) : nil, "血氧"),
+            (categories.contains(.vitals) || categories.contains(.sleep) ? HKObjectType.quantityType(forIdentifier: .respiratoryRate) : nil, "呼吸频率"),
+            (categories.contains(.vitals) ? HKObjectType.quantityType(forIdentifier: .bloodPressureSystolic) : nil, "血压"),
+            (categories.contains(.vitals) ? HKObjectType.quantityType(forIdentifier: .bloodPressureDiastolic) : nil, "血压"),
+            (categories.contains(.vitals) ? HKObjectType.quantityType(forIdentifier: .bloodGlucose) : nil, "血糖"),
+            (categories.contains(.body) ? HKObjectType.quantityType(forIdentifier: .bodyMass) : nil, "体重与体脂"),
+            (categories.contains(.workouts) ? HKObjectType.workoutType() : nil, "运动记录"),
+            (categories.contains(.cycle) ? HKObjectType.categoryType(forIdentifier: .menstrualFlow) : nil, "生理周期"),
+        ]
+        var seen = Set<String>()
+        var labels: [String] = []
+        for (sampleType, label) in checks {
+            guard let sampleType, !seen.contains(label) else { continue }
+            if store.authorizationStatus(for: sampleType) == .sharingDenied {
+                seen.insert(label)
+                labels.append(label)
+            }
+        }
+        return labels
     }
 
     /// 裁剪未来结束时间（如当日 00:00→23:59:59 汇总在下午同步时），避免 HealthKit 拒绝未来时间戳导致整批写入失败。
@@ -125,14 +159,44 @@ final class WearableHealthKitWriter {
         return (clampedStart, clampedEnd)
     }
 
-    func requestWriteAuthorization(for categories: Set<HealthCategory>) async throws {
+    func requestWriteAuthorization(for categories: Set<HealthCategory>, includeHrv: Bool = false) async throws {
         guard HKHealthStore.isHealthDataAvailable() else {
             throw HealthKitAccessError.unavailable
         }
-        let shareTypes = Self.writeTypes(for: categories)
+        let shareTypes = Self.writeTypes(for: categories, includeHrv: includeHrv)
         guard !shareTypes.isEmpty else { return }
         let readTypes = HealthKitCatalog.readTypes(for: categories).filter { !$0.requiresPerObjectAuthorization() }
         try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
+    }
+
+    /// 清理本 App 曾桥接写入系统「健康」的第三方穿戴样本（仅删除带第三方来源元数据且属于本 App 的记录）。
+    func removeThirdPartySamples(of sampleType: HKSampleType, providerId: String? = nil) async {
+        guard HKHealthStore.isHealthDataAvailable() else { return }
+        let sourcePred = HKQuery.predicateForObjects(from: [HKSource.default()])
+        let metaPred: NSPredicate = if let providerId, !providerId.isEmpty {
+            HKQuery.predicateForObjects(
+                withMetadataKey: WearableMetadataKey.providerId,
+                allowedValues: [providerId]
+            )
+        } else {
+            HKQuery.predicateForObjects(withMetadataKey: WearableMetadataKey.providerId)
+        }
+        let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [sourcePred, metaPred])
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            store.deleteObjects(of: sampleType, predicate: pred) { _, _, _ in
+                continuation.resume()
+            }
+        }
+    }
+
+    func removeBridgedHrvSamples(providerId: String? = nil) async {
+        guard let hrvType = HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN) else { return }
+        await removeThirdPartySamples(of: hrvType, providerId: providerId)
+    }
+
+    func removeBridgedSleepSamples(providerId: String? = nil) async {
+        guard let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return }
+        await removeThirdPartySamples(of: sleepType, providerId: providerId)
     }
 
     @discardableResult
@@ -277,6 +341,7 @@ final class WearableHealthKitWriter {
                     continue
                 }
                 if await workoutExists(syncIdentifier: draft.syncIdentifier) {
+                    writtenCount += 1
                     continue
                 }
                 let clampedDraft = WearableWorkoutDraft(

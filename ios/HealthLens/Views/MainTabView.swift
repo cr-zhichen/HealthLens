@@ -41,7 +41,7 @@ private struct SyncTabView: View {
                                 Circle()
                                     .fill(engine.isSyncing ? QuietPalette.warning : QuietPalette.statusOnline)
                                     .frame(width: 6, height: 6)
-                                Text(engine.isSyncing ? "正在同步…" : engine.serverHostLabel)
+                                Text(engine.isSyncing ? (engine.wearableSyncProgress?.phaseTitle ?? "正在同步…") : engine.serverHostLabel)
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
@@ -138,6 +138,74 @@ private struct SyncTabView: View {
                                 }
                                 .padding(14)
                             }
+
+                            if let prog = engine.wearableSyncProgress {
+                                Divider().padding(.leading, 14)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        Text(prog.phaseTitle)
+                                            .font(.footnote.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 8)
+                                        Text("\(Int((prog.fractionCompleted * 100).rounded()))%")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    GeometryReader { geo in
+                                        let ratio = max(0, min(1, CGFloat(prog.fractionCompleted)))
+                                        ZStack(alignment: .leading) {
+                                            RoundedRectangle(cornerRadius: 1.5)
+                                                .fill(Color(.systemFill))
+                                            RoundedRectangle(cornerRadius: 1.5)
+                                                .fill(QuietPalette.statusOnline)
+                                                .frame(width: geo.size.width * ratio)
+                                        }
+                                    }
+                                    .frame(height: 3)
+                                    Text("已从 \(prog.sourceName) 拉取 \(prog.fetchedSoFar) 条 · 已写入系统「健康」 \(prog.writtenSoFar) 条")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(14)
+                            } else if let report = engine.oppoSyncReport {
+                                Divider().padding(.leading, 14)
+                                Button {
+                                    engine.selectedTab = .settings
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("\(report.sourceName)历史数据")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.primary)
+                                            Text(wearableHistoryLine(report))
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 8)
+                                        if !engine.deniedWearableWriteLabels.isEmpty {
+                                            Text("缺少写权限")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(QuietPalette.warning)
+                                        } else if report.historyComplete {
+                                            Text("已同步")
+                                                .font(.footnote)
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            Text("待续传")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(QuietPalette.warning)
+                                        }
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(14)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
 
                         if !engine.backfillDone {
@@ -171,7 +239,7 @@ private struct SyncTabView: View {
                                             Text(log.detail)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
-                                                .lineLimit(2)
+                                                .lineLimit(3)
                                         }
                                         Spacer(minLength: 8)
                                         VStack(alignment: .trailing, spacing: 2) {
@@ -204,6 +272,16 @@ private struct SyncTabView: View {
                 await engine.syncNow(sourceLabel: "下拉立即同步")
             }
         }
+    }
+
+    private func wearableHistoryLine(_ report: WearableSyncReport) -> String {
+        let span: String
+        if let e = report.earliestDate, let l = report.latestDate {
+            span = e == l ? e : "\(e) 至 \(l)"
+        } else {
+            span = "暂无历史记录"
+        }
+        return "\(span) · 已写入 \(report.totalWrittenToHealthKit) 条"
     }
 }
 
@@ -809,6 +887,8 @@ private struct SettingsTabView: View {
     @State private var showDisconnectSheet = false
     @State private var showOppoLoginSheet = false
     @State private var showDisconnectOppoSheet = false
+    @State private var showResyncHistoryConfirm = false
+    @State private var showWearableBreakdown = true
 
     var body: some View {
         NavigationStack {
@@ -1003,6 +1083,16 @@ private struct SettingsTabView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
+            .confirmationDialog(
+                "将从 OPPO 健康重新拉取全部历史记录并补齐写入系统「健康」，已有记录不会重复。",
+                isPresented: $showResyncHistoryConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("重新同步全部历史") {
+                    Task { await engine.resyncWearableFullHistory() }
+                }
+                Button("取消", role: .cancel) {}
+            }
             .sheet(isPresented: $showOppoLoginSheet) {
                 OppoLoginSheet { status in
                     await engine.handleWearableConnected(status)
@@ -1026,26 +1116,20 @@ private struct SettingsTabView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.primary)
                             Spacer()
-                            Text(status.status == "connected" ? "已连接" : (status.status == "expired" ? "需重新验证" : "同步异常"))
+                            let isWorking = engine.isSyncingWearable
+                            let badgeText = isWorking
+                                ? "同步中"
+                                : (status.status == "connected" ? "已连接" : (status.status == "expired" ? "需重新验证" : "同步异常"))
+                            let badgeColor = isWorking
+                                ? QuietPalette.warning
+                                : (status.status == "connected" ? QuietPalette.statusOnline : QuietPalette.warning)
+                            Text(badgeText)
                                 .font(.caption2.weight(.medium))
-                                .foregroundStyle(status.status == "connected" ? QuietPalette.statusOnline : QuietPalette.warning)
+                                .foregroundStyle(badgeColor)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
-                                .background(
-                                    (status.status == "connected" ? QuietPalette.statusOnline : QuietPalette.warning).opacity(0.12),
-                                    in: Capsule()
-                                )
+                                .background(badgeColor.opacity(0.12), in: Capsule())
                         }
-
-                        Text(WearableSourceLabel.badgeText(for: status.sourceName))
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(QuietPalette.warning)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                QuietPalette.warning.opacity(0.12),
-                                in: Capsule()
-                            )
 
                         Text(wearableSubtitle(for: status))
                             .font(.caption)
@@ -1053,6 +1137,145 @@ private struct SettingsTabView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
+
+                    if let prog = engine.wearableSyncProgress {
+                        Divider().padding(.leading, 16)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text(prog.phaseTitle)
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                Text("\(Int((prog.fractionCompleted * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            GeometryReader { geo in
+                                let ratio = max(0, min(1, CGFloat(prog.fractionCompleted)))
+                                ZStack(alignment: .leading) {
+                                    RoundedRectangle(cornerRadius: 1.5)
+                                        .fill(Color(.systemFill))
+                                    RoundedRectangle(cornerRadius: 1.5)
+                                        .fill(QuietPalette.statusOnline)
+                                        .frame(width: geo.size.width * ratio)
+                                }
+                            }
+                            .frame(height: 3)
+                            Text("已拉取 \(prog.fetchedSoFar) 条 · 已写入系统「健康」 \(prog.writtenSoFar) 条")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                    }
+
+                    if !engine.deniedWearableWriteLabels.isEmpty {
+                        Divider().padding(.leading, 16)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("未开启系统「健康」写入权限：\(engine.deniedWearableWriteLabels.joined(separator: "、"))")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(QuietPalette.warning)
+                            Text("请在系统「设置 → 健康 → 数据访问与设备 → 健康透镜」中开启对应写入开关。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
+
+                    if let report = engine.oppoSyncReport {
+                        Divider().padding(.leading, 16)
+                        Button {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                showWearableBreakdown.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(report.historyComplete ? "云端历史已完整同步" : "云端历史待继续同步")
+                                        .font(.footnote.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text(wearableCoverageSubtitle(report))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .rotationEffect(.degrees(showWearableBreakdown ? 90 : 0))
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if showWearableBreakdown && !report.groups.isEmpty {
+                            ForEach(report.groups) { group in
+                                Divider().padding(.leading, 16)
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(group.title)
+                                            .font(.footnote)
+                                            .foregroundStyle(.primary)
+                                        Text(wearableGroupDateLine(group))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(
+                                                group.writtenCount == 0 && group.unauthorizedCount > 0
+                                                    ? QuietPalette.warning
+                                                    : .secondary
+                                            )
+                                    }
+                                    Spacer(minLength: 8)
+                                    if group.writtenCount > 0 {
+                                        VStack(alignment: .trailing, spacing: 1) {
+                                            Text("\(group.writtenCount) 条")
+                                                .font(.footnote.weight(.medium).monospacedDigit())
+                                                .foregroundStyle(.primary)
+                                            Text(group.destination == "healthkit" ? "系统「健康」" : "健康透镜")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    } else if group.unauthorizedCount > 0 {
+                                        Text("缺少写权限")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(QuietPalette.warning)
+                                    } else {
+                                        Text("0 条")
+                                            .font(.footnote.monospacedDigit())
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                            }
+                        }
+                    }
+
+                    Divider().padding(.leading, 16)
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("将心率变异性写入系统「健康」")
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                            Text("OPPO 采用 RMSSD 口径，默认仅同步至健康透镜以避免与 Apple Watch 的 SDNN 混算")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 10)
+                        Toggle("", isOn: Binding(
+                            get: { engine.bridgeHrvToHealthKit },
+                            set: { engine.setBridgeHrvToHealthKit($0) }
+                        ))
+                        .labelsHidden()
+                        .tint(QuietPalette.toggleTint)
+                        .disabled(engine.isSyncing || engine.isSyncingWearable)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
 
                     Divider().padding(.leading, 16)
 
@@ -1079,13 +1302,38 @@ private struct SettingsTabView: View {
                             Task { await engine.syncWearableManually() }
                         } label: {
                             HStack {
-                                Text(engine.isSyncing || engine.isSyncingWearable ? "正在同步穿戴数据…" : "立即同步穿戴数据")
+                                let primaryTitle: String = if engine.isSyncing || engine.isSyncingWearable {
+                                    "正在同步穿戴数据…"
+                                } else if engine.oppoSyncReport?.historyComplete == true {
+                                    "立即增量同步"
+                                } else {
+                                    "继续同步全部历史数据"
+                                }
+                                Text(primaryTitle)
                                     .font(.subheadline)
                                     .foregroundStyle(engine.isSyncing || engine.isSyncingWearable ? .secondary : .primary)
                                 Spacer()
                                 if engine.isSyncing || engine.isSyncingWearable {
                                     ProgressView()
                                 }
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .disabled(engine.isSyncing || engine.isSyncingWearable)
+                        .buttonStyle(.plain)
+
+                        Divider().padding(.leading, 16)
+
+                        Button {
+                            showResyncHistoryConfirm = true
+                        } label: {
+                            HStack {
+                                Text("重新同步全部历史数据")
+                                    .font(.subheadline)
+                                    .foregroundStyle(engine.isSyncing || engine.isSyncingWearable ? .secondary : .primary)
+                                Spacer()
                             }
                             .padding(.horizontal, 16)
                             .frame(minHeight: 44)
@@ -1137,7 +1385,7 @@ private struct SettingsTabView: View {
                 }
             }
 
-            SectionFooterLabel(text: "第三方穿戴数据会在本机与网页控制台中统一标注「第三方数据 · 来源：品牌名」，不会覆盖 Apple Watch 已有记录。")
+            SectionFooterLabel(text: "第三方穿戴数据会在控制台中静默标注来源，且不会覆盖 Apple Watch 已有记录。")
         }
     }
 
@@ -1156,6 +1404,30 @@ private struct SettingsTabView: View {
             parts.append("等待首次同步")
         }
         return parts.joined(separator: " · ")
+    }
+
+    private func wearableCoverageSubtitle(_ report: WearableSyncReport) -> String {
+        var parts: [String] = []
+        if let e = report.earliestDate, let l = report.latestDate {
+            parts.append(e == l ? e : "\(e) 至 \(l)")
+        } else {
+            parts.append("云端暂无历史记录")
+        }
+        parts.append("系统「健康」 \(report.totalWrittenToHealthKit) 条")
+        if report.totalDirectSupplements > 0 {
+            parts.append("补充 \(report.totalDirectSupplements) 条")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func wearableGroupDateLine(_ group: WearableMetricGroupSummary) -> String {
+        if let e = group.earliestDate, let l = group.latestDate {
+            return e == l ? e : "\(e) 至 \(l)"
+        }
+        if group.unauthorizedCount > 0 {
+            return "未开启系统「健康」写入权限"
+        }
+        return "云端暂无记录"
     }
 
     private var pushStatusText: String {

@@ -428,6 +428,7 @@ final class HealthKitManager {
                         date: date,
                         wristTempDelta: prev.wristTempDelta ?? s.wristTempDelta,
                         breathingDisturbances: prev.breathingDisturbances ?? s.breathingDisturbances,
+                        avgHrv: prev.avgHrv ?? s.avgHrv,
                         provider: prev.provider,
                         sourceName: prev.sourceName
                     )
@@ -449,6 +450,7 @@ final class HealthKitManager {
             guard s.isPrimary, let supp = sleepSuppByDate[s.date] else { continue }
             var nextTemp = s.wristTempDelta
             var nextBreathing = s.breathingDisturbances
+            var nextHrv = s.avgHrv
             var suppSources = s.supplementSources ?? [:]
             var touched = false
 
@@ -463,6 +465,14 @@ final class HealthKitManager {
             if nextBreathing == nil, let suppBreathing = supp.breathingDisturbances {
                 nextBreathing = suppBreathing
                 suppSources["breathingDisturbances"] = SupplementSourcePayload(
+                    provider: supp.provider,
+                    sourceName: supp.sourceName
+                )
+                touched = true
+            }
+            if nextHrv == nil, let suppHrv = supp.avgHrv {
+                nextHrv = suppHrv
+                suppSources["avgHrv"] = SupplementSourcePayload(
                     provider: supp.provider,
                     sourceName: supp.sourceName
                 )
@@ -484,7 +494,7 @@ final class HealthKitManager {
                     efficiency: s.efficiency,
                     avgHr: s.avgHr,
                     minHr: s.minHr,
-                    avgHrv: s.avgHrv,
+                    avgHrv: nextHrv,
                     wristTempDelta: nextTemp,
                     respiratoryRate: s.respiratoryRate,
                     breathingDisturbances: nextBreathing,
@@ -547,15 +557,34 @@ final class HealthKitManager {
                 var out: [RawDayStat] = []
                 let fmt = Self.ymdFormatter()
                 collection.enumerateStatistics(from: anchorDate, to: endDate) { stats, _ in
-                    let sumVal = stats.sumQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
-                    let avgVal = stats.averageQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
-                    let minVal = stats.minimumQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
-                    let maxVal = stats.maximumQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
-                    let latestVal = stats.mostRecentQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
+                    var sumVal = stats.sumQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
+                    var avgVal = stats.averageQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
+                    var minVal = stats.minimumQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
+                    var maxVal = stats.maximumQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
+                    var latestVal = stats.mostRecentQuantity()?.doubleValue(for: spec.unit).scaled(spec.scale)
+
+                    // hrv_sdnn 严格排除本 App 桥接写入的第三方 RMSSD 样本（即使开启了可选写入系统「健康」开关），避免与原生 SDNN 混算
+                    if spec.key == "hrv_sdnn", let ownBundleId, let sources = stats.sources, !sources.isEmpty {
+                        let ownSources = sources.filter { $0.bundleIdentifier == ownBundleId }
+                        if !ownSources.isEmpty {
+                            let nativeSources = sources.filter { $0.bundleIdentifier != ownBundleId }
+                            guard !nativeSources.isEmpty else { return }
+                            let avgs = nativeSources.compactMap { stats.averageQuantity(for: $0)?.doubleValue(for: spec.unit).scaled(spec.scale) }
+                            let mins = nativeSources.compactMap { stats.minimumQuantity(for: $0)?.doubleValue(for: spec.unit).scaled(spec.scale) }
+                            let maxs = nativeSources.compactMap { stats.maximumQuantity(for: $0)?.doubleValue(for: spec.unit).scaled(spec.scale) }
+                            let latests = nativeSources.compactMap { stats.mostRecentQuantity(for: $0)?.doubleValue(for: spec.unit).scaled(spec.scale) }
+                            avgVal = avgs.isEmpty ? nil : (avgs.reduce(0, +) / Double(avgs.count))
+                            minVal = mins.min()
+                            maxVal = maxs.max()
+                            latestVal = latests.last ?? avgVal
+                            sumVal = nil
+                        }
+                    }
+
                     guard sumVal != nil || avgVal != nil || latestVal != nil else { return }
 
                     var bridgedOwn: [HKSource]?
-                    if let ownBundleId, let sources = stats.sources, !sources.isEmpty {
+                    if spec.key != "hrv_sdnn", let ownBundleId, let sources = stats.sources, !sources.isEmpty {
                         let ownSources = sources.filter { $0.bundleIdentifier == ownBundleId }
                         let hasOtherSource = sources.contains { $0.bundleIdentifier != ownBundleId }
                         if !ownSources.isEmpty {
@@ -745,7 +774,13 @@ final class HealthKitManager {
             let sStart = Date(timeIntervalSince1970: Double(s.startAt) / 1000.0)
             let sEnd = Date(timeIntervalSince1970: Double(s.endAt) / 1000.0)
             let hr = await queryWindowStats(identifier: .heartRate, unit: perMin, start: sStart, end: sEnd)
-            let hrv = await queryWindowStats(identifier: .heartRateVariabilitySDNN, unit: .secondUnit(with: .milli), start: sStart, end: sEnd)
+            let hrv = await queryWindowStats(
+                identifier: .heartRateVariabilitySDNN,
+                unit: .secondUnit(with: .milli),
+                start: sStart,
+                end: sEnd,
+                excludeOwnAppSource: true
+            )
             let wrist = await queryWindowStats(identifier: .appleSleepingWristTemperature, unit: .degreeCelsius(), start: sStart, end: sEnd)
             let resp = await queryWindowStats(identifier: .respiratoryRate, unit: perMin, start: sStart, end: sEnd)
             var disturbances: Double? = s.breathingDisturbances
@@ -785,14 +820,32 @@ final class HealthKitManager {
         identifier: HKQuantityTypeIdentifier,
         unit: HKUnit,
         start: Date,
-        end: Date
+        end: Date,
+        excludeOwnAppSource: Bool = false
     ) async -> (avg: Double?, min: Double?, max: Double?) {
         guard let qt = HKQuantityType.quantityType(forIdentifier: identifier) else {
             return (nil, nil, nil)
         }
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let ownBundleId = Bundle.main.bundleIdentifier
+        let opts: HKStatisticsOptions = excludeOwnAppSource
+            ? [.discreteAverage, .discreteMin, .discreteMax, .separateBySource]
+            : [.discreteAverage, .discreteMin, .discreteMax]
         return await withCheckedContinuation { continuation in
-            let q = HKStatisticsQuery(quantityType: qt, quantitySamplePredicate: predicate, options: [.discreteAverage, .discreteMin, .discreteMax]) { _, stats, _ in
+            let q = HKStatisticsQuery(quantityType: qt, quantitySamplePredicate: predicate, options: opts) { _, stats, _ in
+                if excludeOwnAppSource, let ownBundleId, let sources = stats?.sources, !sources.isEmpty {
+                    let nativeSources = sources.filter { $0.bundleIdentifier != ownBundleId }
+                    guard !nativeSources.isEmpty else {
+                        continuation.resume(returning: (nil, nil, nil))
+                        return
+                    }
+                    let avgs = nativeSources.compactMap { stats?.averageQuantity(for: $0)?.doubleValue(for: unit) }
+                    let mins = nativeSources.compactMap { stats?.minimumQuantity(for: $0)?.doubleValue(for: unit) }
+                    let maxs = nativeSources.compactMap { stats?.maximumQuantity(for: $0)?.doubleValue(for: unit) }
+                    let avg = avgs.isEmpty ? nil : (avgs.reduce(0, +) / Double(avgs.count))
+                    continuation.resume(returning: (avg, mins.min(), maxs.max()))
+                    return
+                }
                 continuation.resume(returning: (
                     stats?.averageQuantity()?.doubleValue(for: unit),
                     stats?.minimumQuantity()?.doubleValue(for: unit),

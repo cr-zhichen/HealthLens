@@ -62,12 +62,19 @@ export async function handleDashboardRoute(
 	}
 
 	if (section === "trends") {
-		const metric = url.searchParams.get("metric") ?? "hrv_sdnn";
+		const requestedMetric = url.searchParams.get("metric") ?? "hrv";
 		const rangeKey = url.searchParams.get("range") ?? "30d";
 		const days = RANGE_DAYS[rangeKey] ?? 30;
+		const isHrvQuery =
+			requestedMetric === "hrv" ||
+			requestedMetric === "hrv_sdnn" ||
+			requestedMetric === "hrv_rmssd";
+		const queryMetrics = isHrvQuery
+			? ["hrv_sdnn", "hrv_rmssd"]
+			: [requestedMetric];
 		const [seriesResult, sleepData, workoutsData] = await Promise.all([
 			queryMetricSeries(env.DB, session.user, CATEGORY_IDS, {
-				metrics: [metric],
+				metrics: queryMetrics,
 				days,
 			}),
 			analyzeSleep(env.DB, session.user, 7),
@@ -79,10 +86,47 @@ export async function handleDashboardRoute(
 		if (!seriesResult.ok) {
 			return jsonError("不支持的指标名称", 400);
 		}
+		if (isHrvQuery) {
+			const sdnnSeries = seriesResult.series.hrv_sdnn as
+				| { points?: Array<{ date: string; value: number | null }> }
+				| undefined;
+			const rmssdSeries = seriesResult.series.hrv_rmssd as
+				| { points?: Array<{ date: string; value: number | null }> }
+				| undefined;
+			const sdnnPts = (sdnnSeries?.points ?? []).filter(
+				(p) => p.value !== null,
+			);
+			const rmssdPts = (rmssdSeries?.points ?? []).filter(
+				(p) => p.value !== null,
+			);
+			let resolvedMetric: "hrv_sdnn" | "hrv_rmssd" = "hrv_sdnn";
+			if (requestedMetric === "hrv_rmssd" && rmssdPts.length > 0) {
+				resolvedMetric = "hrv_rmssd";
+			} else if (requestedMetric === "hrv_sdnn" && sdnnPts.length > 0) {
+				resolvedMetric = "hrv_sdnn";
+			} else if (sdnnPts.length > 0 && rmssdPts.length > 0) {
+				const lastSdnn = sdnnPts[sdnnPts.length - 1]?.date ?? "";
+				const lastRmssd = rmssdPts[rmssdPts.length - 1]?.date ?? "";
+				resolvedMetric = lastRmssd > lastSdnn ? "hrv_rmssd" : "hrv_sdnn";
+			} else if (rmssdPts.length > 0) {
+				resolvedMetric = "hrv_rmssd";
+			}
+			return Response.json({
+				metric: resolvedMetric,
+				range: rangeKey,
+				series: seriesResult.series[resolvedMetric] ?? null,
+				hrvVariants: {
+					sdnn: sdnnPts.length > 0 ? sdnnSeries : null,
+					rmssd: rmssdPts.length > 0 ? rmssdSeries : null,
+				},
+				recentSleepNights: sleepData.nights,
+				workouts: workoutsData.workouts,
+			});
+		}
 		return Response.json({
-			metric,
+			metric: requestedMetric,
 			range: rangeKey,
-			series: seriesResult.series[metric] ?? null,
+			series: seriesResult.series[requestedMetric] ?? null,
 			recentSleepNights: sleepData.nights,
 			workouts: workoutsData.workouts,
 		});

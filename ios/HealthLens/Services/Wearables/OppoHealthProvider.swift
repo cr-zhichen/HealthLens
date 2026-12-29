@@ -652,6 +652,29 @@ enum OppoPayloadParser {
         return rawVal < 100_000_000_000 ? rawVal * 1000 : rawVal
     }
 
+    static func boolValue(_ raw: Any?) -> Bool {
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.intValue != 0 }
+        if let s = raw as? String {
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low == "true" || low == "1"
+        }
+        return false
+    }
+
+    static func beijingYmd(fromEpochMs ms: Int64) -> String {
+        beijingYmd(from: Date(timeIntervalSince1970: Double(ms) / 1000.0))
+    }
+
+    static func beijingYmd(from date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: date)
+    }
+
     /// 将 YYYYMMDD（数字/字符串）或 YYYY-MM-DD 解析为北京时间当日 00:00:00 毫秒时间戳。
     static func parseYmdStartMs(_ raw: Any?) -> Int64? {
         guard let raw else { return nil }
@@ -683,6 +706,13 @@ enum OppoPayloadParser {
     // MARK: - Path A Parsers
 
     static func parseSteps(_ items: [[String: Any]]) -> [WearableQuantityRecord] {
+        parseStepsWithDays(items, excludingDays: []).records
+    }
+
+    static func parseStepsWithDays(
+        _ items: [[String: Any]],
+        excludingDays: Set<String>
+    ) -> (records: [WearableQuantityRecord], coveredDays: Set<String>) {
         struct BucketKey: Hashable {
             let startMs: Int64
             let endMs: Int64
@@ -694,11 +724,14 @@ enum OppoPayloadParser {
         }
 
         var buckets: [BucketKey: BucketAccum] = [:]
+        var coveredDays = Set<String>()
         for item in items {
             let startMs = normalizeEpochMs(item["startTimestamp"] ?? item["startTime"] ?? item["dataCreatedTimestamp"])
                 ?? parseYmdStartMs(item["date"])
                 ?? 0
             guard startMs > 0 else { continue }
+            let day = beijingYmd(fromEpochMs: startMs)
+            if excludingDays.contains(day) { continue }
             let defaultSpan: Int64 = item["date"] != nil && item["startTimestamp"] == nil ? 86_399_000 : 60_000
             let rawEnd = normalizeEpochMs(item["endTimestamp"] ?? item["endTime"])
             let endMs = max(startMs + 60_000, rawEnd ?? (startMs + defaultSpan))
@@ -707,6 +740,7 @@ enum OppoPayloadParser {
             var acc = buckets[key] ?? BucketAccum()
             if let steps = doubleValue(item["steps"] ?? item["stepCount"] ?? item["step"] ?? item["totalSteps"]), steps > 0 {
                 acc.steps += steps
+                coveredDays.insert(day)
             }
             if let distM = doubleValue(item["distance"] ?? item["totalDistance"]), distM > 0 {
                 acc.distance += distM
@@ -755,7 +789,7 @@ enum OppoPayloadParser {
                 ))
             }
         }
-        return out
+        return (out, coveredDays)
     }
 
     static func parseHeartRates(_ items: [[String: Any]]) -> [WearableQuantityRecord] {
@@ -806,16 +840,24 @@ enum OppoPayloadParser {
     }
 
     static func parseHrv(_ items: [[String: Any]], physicalMentalItems: [[String: Any]] = []) -> [WearableQuantityRecord] {
-        var out: [WearableQuantityRecord] = []
         var seen = Set<Int64>()
+        return parseHrv(items, physicalMentalItems: physicalMentalItems, seenTimestamps: &seen)
+    }
+
+    static func parseHrv(
+        _ items: [[String: Any]],
+        physicalMentalItems: [[String: Any]] = [],
+        seenTimestamps: inout Set<Int64>
+    ) -> [WearableQuantityRecord] {
+        var out: [WearableQuantityRecord] = []
         let unit = HKUnit.secondUnit(with: .milli)
 
         for item in items {
             let tsMs = normalizeEpochMs(item["measurementTime"] ?? item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["timestamp"]) ?? 0
-            guard tsMs > 0, !seen.contains(tsMs) else { continue }
+            guard tsMs > 0, !seenTimestamps.contains(tsMs) else { continue }
             guard let val = doubleValue(item["heartRateVarValue"] ?? item["hrv"] ?? item["sdnn"] ?? item["value"]),
                   val > 0, val < 500 else { continue }
-            seen.insert(tsMs)
+            seenTimestamps.insert(tsMs)
             let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
             out.append(WearableQuantityRecord(
                 syncIdentifier: "oppo:hrv:\(tsMs)",
@@ -834,8 +876,8 @@ enum OppoPayloadParser {
                 guard let val = doubleValue(point["hrv"]), val > 0, val < 500 else { continue }
                 let offsetSec = int64Value(point["startTimeOffset"]) ?? 0
                 let tsMs = baseMs + offsetSec * 1000
-                guard !seen.contains(tsMs) else { continue }
-                seen.insert(tsMs)
+                guard !seenTimestamps.contains(tsMs) else { continue }
+                seenTimestamps.insert(tsMs)
                 let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
                 out.append(WearableQuantityRecord(
                     syncIdentifier: "oppo:hrv:\(tsMs)",
@@ -975,24 +1017,50 @@ enum OppoPayloadParser {
 
     static func parseSleep(
         statusItems: [[String: Any]],
-        dayStatItems: [[String: Any]]
+        dayStatItems: [[String: Any]],
+        excludingCoveredDays: Set<String> = []
     ) -> [WearableCategoryRecord] {
         var out: [WearableCategoryRecord] = []
-        var coveredDays = Set<String>()
+        var coveredDays = excludingCoveredDays
         let fmt = ymdFormatter()
 
         // 优先解析精细睡眠阶段明细
         for item in statusItems {
-            let stages = (item["sleepStatusList"] as? [[String: Any]])
-                ?? (item["detailList"] as? [[String: Any]])
-                ?? (item["dataList"] as? [[String: Any]])
-                ?? (item["recordList"] as? [[String: Any]])
-                ?? [item]
+            var nestedStages: [[String: Any]]?
+            for key in [
+                "sleepStatusList", "statusList", "sleepStageList", "stageList",
+                "detailList", "dataList", "recordList",
+            ] {
+                if let arr = item[key] as? [[String: Any]], !arr.isEmpty {
+                    nestedStages = arr
+                    break
+                }
+            }
+            if nestedStages == nil {
+                for key in item.keys.sorted() {
+                    if let arr = item[key] as? [[String: Any]], !arr.isEmpty {
+                        nestedStages = arr
+                        break
+                    }
+                }
+            }
+            let stages: [[String: Any]]
+            if let nestedStages {
+                stages = nestedStages
+            } else {
+                // 仅当条目显式包含阶段状态字段且非汇总字典时才按单段解析，避免把整晚汇总误转为核心睡眠
+                let hasStageKey = item["sleepStatus"] != nil || item["sleepState"] != nil
+                    || item["status"] != nil || item["stage"] != nil || item["sleepType"] != nil
+                guard hasStageKey, item["totalSleepTime"] == nil else { continue }
+                stages = [item]
+            }
             for seg in stages {
                 let startMs = normalizeEpochMs(seg["startTimestamp"] ?? seg["startTime"] ?? seg["bedTime"] ?? seg["fallAsleepTime"]) ?? 0
                 let endMs = normalizeEpochMs(seg["endTimestamp"] ?? seg["endTime"] ?? seg["wakeTime"] ?? seg["wakeUpTime"]) ?? 0
                 guard startMs > 0, endMs > startMs else { continue }
-                let rawState = intValue(seg["sleepStatus"] ?? seg["sleepState"] ?? seg["status"] ?? seg["type"]) ?? 2
+                guard let rawState = intValue(
+                    seg["sleepStatus"] ?? seg["sleepState"] ?? seg["status"] ?? seg["stage"] ?? seg["sleepType"] ?? seg["type"]
+                ) else { continue }
                 let hkStage = mapOppoSleepStage(rawState)
                 let start = Date(timeIntervalSince1970: Double(startMs) / 1000.0)
                 let end = Date(timeIntervalSince1970: Double(endMs) / 1000.0)
@@ -1021,8 +1089,12 @@ enum OppoPayloadParser {
 
         for stat in dayStatItems {
             let rawTotal = intValue(stat["totalSleepTime"] ?? stat["asleepTime"] ?? stat["sleepDuration"]) ?? 0
-            let totalMin = rawTotal > 1440 ? (rawTotal / 60) : rawTotal
-            guard totalMin > 0 else { continue }
+            guard rawTotal > 0 else { continue }
+
+            let rawDeep = intValue(stat["totalDeepSleepTime"] ?? stat["deepSleepTime"])
+            let rawRem = intValue(stat["totalREMSleepTime"] ?? stat["remSleepTime"])
+            let rawAwake = intValue(stat["totalAwakeTime"] ?? stat["awakeTime"])
+            let rawLight = intValue(stat["totalLightSleepTime"] ?? stat["lightSleepTime"])
 
             let explicitBed = normalizeEpochMs(
                 stat["bedTime"] ?? stat["fallAsleepTime"] ?? stat["sleepStartTime"]
@@ -1033,6 +1105,26 @@ enum OppoPayloadParser {
                     ?? stat["outBedTime"] ?? stat["endTimestamp"]
             )
             let dateStartMs = parseYmdStartMs(stat["date"])
+
+            // 整条记录统一判断秒或分钟单位：避免 totalSleepTime=26040s 被除以 60 而 awakeTime=259s 误当 259 分钟，
+            // 也避免 20 分钟午休（1200s）因 <=1440 被误当 20 小时。
+            let prelimSpanMin: Int = if let b = explicitBed, let w = explicitWake, w > b {
+                Int((w - b) / 60_000)
+            } else {
+                0
+            }
+            let rawStageSum = max(0, rawDeep ?? 0) + max(0, rawRem ?? 0) + max(0, rawLight ?? 0) + max(0, rawAwake ?? 0)
+            let isSeconds = rawTotal > 1440
+                || rawStageSum > 1440
+                || (prelimSpanMin > 0 && Double(max(rawTotal, rawStageSum)) > Double(prelimSpanMin) * 2.5)
+
+            func normMin(_ raw: Int?) -> Int {
+                guard let v = raw, v > 0 else { return 0 }
+                return isSeconds ? Int((Double(v) / 60.0).rounded()) : v
+            }
+
+            let totalMin = normMin(rawTotal)
+            guard totalMin > 0 else { continue }
 
             let bedMs: Int64
             let wakeMs: Int64
@@ -1054,15 +1146,15 @@ enum OppoPayloadParser {
             let dayKey = fmt.string(from: endDate)
             if coveredDays.contains(dayKey) { continue }
 
-            func normMin(_ raw: Int?) -> Int {
-                guard let v = raw, v > 0 else { return 0 }
-                return v > 1440 ? (v / 60) : v
-            }
-            let deepMin = normMin(intValue(stat["totalDeepSleepTime"] ?? stat["deepSleepTime"]))
-            let remMin = normMin(intValue(stat["totalREMSleepTime"] ?? stat["remSleepTime"]))
-            let awakeMin = normMin(intValue(stat["totalAwakeTime"] ?? stat["awakeTime"]))
-            let lightRaw = normMin(intValue(stat["totalLightSleepTime"] ?? stat["lightSleepTime"]))
+            let deepMin = normMin(rawDeep)
+            let remMin = normMin(rawRem)
+            let lightRaw = normMin(rawLight)
             let coreMin = lightRaw > 0 ? lightRaw : max(0, totalMin - deepMin - remMin)
+            var awakeMin = normMin(rawAwake)
+            if explicitBed != nil && explicitWake != nil && prelimSpanMin > 0 {
+                let maxAllowedAwake = max(0, prelimSpanMin - (deepMin + remMin + coreMin) + 5)
+                awakeMin = min(awakeMin, maxAllowedAwake)
+            }
 
             let candidate = SleepDaySummary(
                 dayKey: dayKey,
@@ -1159,6 +1251,71 @@ enum OppoPayloadParser {
     }
 
     // MARK: - Path B Parsers (Direct Supplement for Apple-Locked & Private Metrics)
+
+    /// 按自然日聚合 OPPO RMSSD 心率变异性为独立指标 hrv_rmssd，并计算各醒来日的夜间 HRV 均值。
+    static func aggregateDailyHrvRmssd(
+        _ records: [WearableQuantityRecord]
+    ) -> (daily: [DailyMetricPayload], sleepAvgByDate: [String: Double]) {
+        guard !records.isEmpty else { return ([], [:]) }
+        let fmt = ymdFormatter()
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+
+        var byDay: [String: [(date: Date, val: Double)]] = [:]
+        var overnightByWakeDay: [String: [Double]] = [:]
+
+        for rec in records {
+            let day = fmt.string(from: rec.start)
+            byDay[day, default: []].append((rec.start, rec.value))
+
+            let hour = cal.component(.hour, from: rec.start)
+            let minute = cal.component(.minute, from: rec.start)
+            if hour < 9 || (hour == 9 && minute <= 30) {
+                overnightByWakeDay[day, default: []].append(rec.value)
+            } else if hour >= 22 {
+                if let nextDay = cal.date(byAdding: .day, value: 1, to: rec.start) {
+                    overnightByWakeDay[fmt.string(from: nextDay), default: []].append(rec.value)
+                }
+            }
+        }
+
+        var daily: [DailyMetricPayload] = []
+        var sleepAvgByDate: [String: Double] = [:]
+
+        for day in byDay.keys.sorted() {
+            guard let list = byDay[day], !list.isEmpty else { continue }
+            let sorted = list.sorted { $0.date < $1.date }
+            let vals = sorted.map(\.val)
+            let mean = (vals.reduce(0, +) / Double(vals.count) * 100).rounded() / 100
+            let minVal = ((vals.min() ?? mean) * 10).rounded() / 10
+            let maxVal = ((vals.max() ?? mean) * 10).rounded() / 10
+            let latest = ((sorted.last?.val ?? mean) * 10).rounded() / 10
+
+            daily.append(DailyMetricPayload(
+                date: day,
+                metric: "hrv_rmssd",
+                category: HealthCategory.heart.rawValue,
+                unit: "ms",
+                sum: nil,
+                avg: mean,
+                min: minVal,
+                max: maxVal,
+                latest: latest,
+                sampleCount: vals.count,
+                sourceProvider: providerId,
+                sourceName: sourceName
+            ))
+
+            if let nightVals = overnightByWakeDay[day], !nightVals.isEmpty {
+                let nightMean = (nightVals.reduce(0, +) / Double(nightVals.count)).rounded()
+                sleepAvgByDate[day] = nightMean
+            } else {
+                sleepAvgByDate[day] = mean.rounded()
+            }
+        }
+
+        return (daily, sleepAvgByDate)
+    }
 
     static func parseStress(
         detailItems: [[String: Any]],
@@ -1338,7 +1495,9 @@ enum OppoPayloadParser {
         var supps: [String: WearableSleepSupplement] = [:]
         var samples: [HealthSamplePayload] = []
         for item in items {
-            let tsMs = int64Value(item["startTimestamp"] ?? item["dataCreatedTimestamp"] ?? item["modifiedTimestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["startTimestamp"] ?? item["dataCreatedTimestamp"] ?? item["modifiedTimestamp"])
+                ?? parseYmdStartMs(item["date"])
+                ?? 0
             guard tsMs > 0 else { continue }
             let day = fmt.string(from: Date(timeIntervalSince1970: Double(tsMs) / 1000.0))
             let ahi = doubleValue(item["ahi"] ?? item["osaIndex"] ?? item["apneaIndex"] ?? item["disturbanceIndex"])
@@ -1381,7 +1540,7 @@ enum OppoPayloadParser {
         let fmt = ymdFormatter()
         var out: [HealthSamplePayload] = []
         for item in items {
-            let tsMs = int64Value(item["measurementTime"] ?? item["startTimestamp"] ?? item["dataCreatedTimestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["measurementTime"] ?? item["startTimestamp"] ?? item["dataCreatedTimestamp"]) ?? 0
             guard tsMs > 0 else { continue }
             let avgHr = doubleValue(item["averageHeartRate"] ?? item["avgHeartRate"] ?? item["heartRate"])
             let cls = (item["diagnosisResult"] as? String)
@@ -1413,7 +1572,7 @@ enum OppoPayloadParser {
         let fmt = ymdFormatter()
         var out: [HealthSamplePayload] = []
         for item in hrWarnings {
-            let tsMs = int64Value(item["startTimestamp"] ?? item["dataCreatedTimestamp"] ?? item["timestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["startTimestamp"] ?? item["dataCreatedTimestamp"] ?? item["timestamp"]) ?? 0
             guard tsMs > 0 else { continue }
             let warnType = intValue(item["warningType"] ?? item["type"]) ?? 1
             let hrVal = doubleValue(item["heartRate"] ?? item["value"])
@@ -1434,7 +1593,7 @@ enum OppoPayloadParser {
             ))
         }
         for item in afibWarnings {
-            let tsMs = int64Value(item["startTimestamp"] ?? item["dataCreatedTimestamp"] ?? item["timestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["startTimestamp"] ?? item["dataCreatedTimestamp"] ?? item["timestamp"]) ?? 0
             guard tsMs > 0 else { continue }
             out.append(HealthSamplePayload(
                 id: "oppo_afib_\(tsMs)",
@@ -1458,7 +1617,7 @@ enum OppoPayloadParser {
         let fmt = ymdFormatter()
         var out: [HealthSamplePayload] = []
         for item in items {
-            let tsMs = int64Value(item["tumbleTime"] ?? item["startTimestamp"] ?? item["timestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["tumbleTime"] ?? item["startTimestamp"] ?? item["timestamp"]) ?? 0
             guard tsMs > 0 else { continue }
             out.append(HealthSamplePayload(
                 id: "oppo_fall_\(tsMs)",
@@ -1549,24 +1708,34 @@ enum OppoPayloadParser {
 }
 
 /// OPPO 健康云数据提供方实现（遵循通用 WearableCloudProvider 协议）。
+/// 支持从游标 0 完整拉取全部云端历史、按版本水位断点续传与增量同步，并以受控并发分块写入 HealthKit。
 final class OppoHealthProvider: WearableCloudProvider {
     let descriptor: WearableProviderDescriptor = .oppo
     private let store: OppoKeychainSessionStore
+    private let stateStore: SyncStateStore
     private let urlSession: URLSession
     private var lastAutoPullAt: Date?
-    private var cachedSupplements: WearableSyncOutput?
-    private var pullSuccessfulResponses = 0
-    private var pullLastCloudError: (code: Int, message: String)?
 
-    init(store: OppoKeychainSessionStore = OppoKeychainSessionStore()) {
+    private static let detailChunkSize = 40
+    private static let maxDetailConcurrency = 6
+
+    init(
+        store: OppoKeychainSessionStore = OppoKeychainSessionStore(),
+        stateStore: SyncStateStore = SyncStateStore()
+    ) {
         self.store = store
+        self.stateStore = stateStore
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForRequest = 25
         self.urlSession = URLSession(configuration: config)
     }
 
     var connectionState: WearableConnectionState {
         store.loadSession()?.status ?? .disconnected
+    }
+
+    var isHistorySyncComplete: Bool {
+        stateStore.loadWearableCursorState(providerId: descriptor.id).historyComplete
     }
 
     func currentStatus() -> WearableSourceStatusPayload? {
@@ -1581,397 +1750,1284 @@ final class OppoHealthProvider: WearableCloudProvider {
         )
     }
 
-    func disconnect() {
-        store.clearSession()
+    func resetHistoryCursors() {
+        stateStore.clearWearableState(providerId: descriptor.id)
         lastAutoPullAt = nil
-        cachedSupplements = nil
     }
 
-    /// 执行可选云端接口拉取：忽略单接口瞬态异常，但绝不吞掉 sessionExpired（10101）。
-    private func pullOptional<T>(
-        fallback: T,
-        _ work: () async throws -> T
-    ) async throws -> T {
-        do {
-            return try await work()
-        } catch let err as WearableProviderError {
-            if case .sessionExpired = err {
-                throw err
+    func resetHrvCursors() {
+        var cursorState = stateStore.loadWearableCursorState(providerId: descriptor.id)
+        cursorState.versionWatermarks.removeValue(forKey: "hrv")
+        cursorState.versionWatermarks.removeValue(forKey: "physical_mental_detail")
+        cursorState.completedDatasets.remove("hrv")
+        cursorState.completedDatasets.remove("physical_mental_detail")
+        cursorState.historyComplete = false
+        stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+        lastAutoPullAt = nil
+    }
+
+    func resetSleepCursors() {
+        var cursorState = stateStore.loadWearableCursorState(providerId: descriptor.id)
+        for key in ["sleep_status", "sleep_day_stat", "sleep_stat"] {
+            cursorState.versionWatermarks.removeValue(forKey: key)
+            cursorState.completedDatasets.remove(key)
+        }
+        cursorState.coveredSleepDays.removeAll()
+        cursorState.historyComplete = false
+        stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+        lastAutoPullAt = nil
+    }
+
+    func disconnect() {
+        store.clearSession()
+        resetHistoryCursors()
+    }
+
+    private struct GroupStats {
+        let id: WearableMetricGroupId
+        let destination: String
+        var fetchedCount = 0
+        var writtenCount = 0
+        var unauthorizedCount = 0
+        var earliestDate: String?
+        var latestDate: String?
+
+        mutating func addDates(_ dates: [String]) {
+            for d in dates where !d.isEmpty {
+                if let cur = earliestDate {
+                    if d < cur { earliestDate = d }
+                } else {
+                    earliestDate = d
+                }
+                if let cur = latestDate {
+                    if d > cur { latestDate = d }
+                } else {
+                    latestDate = d
+                }
             }
-            return fallback
-        } catch {
-            return fallback
+        }
+
+        func toSummary() -> WearableMetricGroupSummary {
+            WearableMetricGroupSummary(
+                id: id.rawValue,
+                title: id.title,
+                destination: destination,
+                fetchedCount: fetchedCount,
+                writtenCount: writtenCount,
+                unauthorizedCount: unauthorizedCount,
+                earliestDate: earliestDate,
+                latestDate: latestDate
+            )
         }
     }
 
     func pullData(
         categories: Set<HealthCategory>,
-        days: Int,
-        force: Bool
-    ) async throws -> WearableSyncOutput {
+        recentDays: Int,
+        force: Bool,
+        forceFullHistory: Bool,
+        bridgeHrvToHealthKit: Bool,
+        onProgress: @escaping @Sendable @MainActor (WearableSyncProgress) -> Void,
+        onFlushPathA: @escaping @Sendable (WearableSyncOutput) async -> WearableWriteSummary
+    ) async throws -> WearablePullSessionResult {
         guard var session = store.loadSession() else {
             throw WearableProviderError.notConnected
         }
         if session.status == .expired {
             throw WearableProviderError.sessionExpired(sourceName: descriptor.displayName)
         }
-        if !force, let last = lastAutoPullAt, Date().timeIntervalSince(last) < 10 * 60 {
-            if let cached = cachedSupplements {
-                var replay = WearableSyncOutput.empty(for: descriptor)
-                replay.supplementDailyMetrics = cached.supplementDailyMetrics
-                replay.supplementSleepFields = cached.supplementSleepFields
-                replay.supplementSamples = cached.supplementSamples
-                return replay
-            }
-            return .empty(for: descriptor)
+
+        if forceFullHistory {
+            stateStore.clearWearableState(providerId: descriptor.id)
         }
+        var cursorState = stateStore.loadWearableCursorState(providerId: descriptor.id)
 
-        let clampedDays = max(1, min(30, days))
-        let sinceMs = dayStartMs(daysAgo: clampedDays - 1)
-        var output = WearableSyncOutput.empty(for: descriptor)
-        pullSuccessfulResponses = 0
-        pullLastCloudError = nil
-
-        // 预先拉取 physical_mental_detail（可能同时包含 HRV 与压力数据）
-        var physicalMentalItems: [[String: Any]] = []
-        if categories.contains(.heart) || categories.contains(.mindfulness) {
-            physicalMentalItems = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v4/c2s/health/physical/mental/queryPhysicalMentalHealthDetailVersion",
-                    dataPath: "v5/c2s/health/physical/mental/queryPhysicalMentalHealthDetailData",
-                    sinceMs: sinceMs,
-                    queryFlag: 1,
-                    session: &session
+        // 自动后台增量同步在历史已完成且 10 分钟内已同步过时直接复用缓存，减少重复请求
+        if !force, !forceFullHistory, cursorState.historyComplete,
+           let last = lastAutoPullAt, Date().timeIntervalSince(last) < 10 * 60 {
+            let cached = stateStore.loadWearableCachedSupplements(providerId: descriptor.id)
+            var replay = WearableSyncOutput.empty(for: descriptor)
+            if let cached {
+                replay.supplementDailyMetrics = cached.dailyMetrics
+                replay.supplementSleepFields = cached.sleepFields
+                replay.supplementSamples = cached.samples
+            }
+            let existingReport = stateStore.loadWearableSyncReport(providerId: descriptor.id)
+                ?? WearableSyncReport(
+                    providerId: descriptor.id,
+                    sourceName: descriptor.displayName,
+                    syncedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+                    historyComplete: true,
+                    earliestDate: nil,
+                    latestDate: nil,
+                    totalWrittenToHealthKit: 0,
+                    totalDirectSupplements: replay.pathBCount,
+                    totalUnauthorizedSkipped: 0,
+                    lastRunWrittenCount: 0,
+                    lastRunSupplementCount: 0,
+                    groups: []
                 )
-            }
+            return WearablePullSessionResult(
+                supplementOutput: replay,
+                report: existingReport,
+                earliestSyncedDate: nil
+            )
         }
 
-        // 1. 活动与步数（Path A：优先按日明细，空时回退版本明细与日统计）
-        if categories.contains(.activity) {
-            let stepItems = try await pullOptional(fallback: []) {
-                try await fetchDailyPull(
-                    path: "v5/c2s/sport/steps/pullStepsDetailData",
-                    days: clampedDays,
-                    session: &session
-                )
-            }
-            var parsedSteps = OppoPayloadParser.parseSteps(stepItems)
-            if parsedSteps.isEmpty {
-                let detailItems = try await pullOptional(fallback: []) {
-                    try await fetchVersionedDetails(
-                        versionPath: "v3/c2s/sport/steps/queryStepsDetailVersionList",
-                        dataPath: "v5/c2s/sport/steps/queryStepsDetailData",
-                        sinceMs: sinceMs,
-                        detailField: "modifiedTime",
-                        session: &session
-                    )
-                }
-                parsedSteps = OppoPayloadParser.parseSteps(detailItems)
-            }
-            if parsedSteps.isEmpty {
-                let statItems = try await pullOptional(fallback: []) {
-                    try await fetchVersionedStats(
-                        versionPath: "v2/c2s/sport/steps/queryStepsStatVersionList",
-                        dataPath: "v1/c2s/sport/steps/pullStatVersionPageData",
-                        sinceMs: sinceMs,
-                        session: &session
-                    )
-                }
-                parsedSteps = OppoPayloadParser.parseSteps(statItems)
-            }
-            output.quantityRecords.append(contentsOf: parsedSteps)
-        }
+        let token = session.token
+        let tokenAuthId = session.tokenAuthId
+        let ssoid = session.ssoid
+        let isFullRun = forceFullHistory || !cursorState.historyComplete
+        let liveDays = isFullRun ? max(3, min(7, recentDays)) : (force ? max(2, min(7, recentDays)) : 2)
 
-        // 2. 心脏与心率（Path A + Path B）
+        var supplementOutput = WearableSyncOutput.empty(for: descriptor)
+        var pullOkCount = 0
+        var pullLastCloudError: (code: Int, message: String)?
+        var totalFetchedSoFar = 0
+        var totalWrittenSoFar = 0
+        var earliestYmdInRun: String?
+        var latestYmdInRun: String?
+        var earliestNewlySyncedYmd: String?
+        var deferredPathBWatermarks: [String: Int64] = [:]
+        var deferredPathBCompleted = Set<String>()
+
+        var groupMap: [WearableMetricGroupId: GroupStats] = [:]
+        func ensureGroup(_ id: WearableMetricGroupId) {
+            if groupMap[id] == nil {
+                groupMap[id] = GroupStats(id: id, destination: id.destination(bridgeHrvToHealthKit: bridgeHrvToHealthKit))
+            }
+        }
+        if categories.contains(.activity) { ensureGroup(.activity) }
         if categories.contains(.heart) {
-            let hrItems = try await pullOptional(fallback: []) {
-                try await fetchDailyPull(
-                    path: "v5/c2s/health/heartRate/pullHeartRateDetailData",
-                    days: clampedDays,
-                    session: &session
+            ensureGroup(.heartRate)
+            ensureGroup(.hrv)
+        }
+        if categories.contains(.sleep) { ensureGroup(.sleep) }
+        if categories.contains(.vitals) { ensureGroup(.vitals) }
+        if categories.contains(.body) { ensureGroup(.body) }
+        if categories.contains(.workouts) { ensureGroup(.workouts) }
+        if categories.contains(.cycle) { ensureGroup(.cycle) }
+        if categories.contains(.heart) || categories.contains(.sleep)
+            || categories.contains(.mindfulness) || categories.contains(.hearingMobility) {
+            ensureGroup(.supplements)
+        }
+
+        let enabledPhaseOrder: [HealthCategory] = [
+            .activity, .heart, .vitals, .sleep, .body, .workouts, .mindfulness, .cycle, .hearingMobility,
+        ].filter { categories.contains($0) }
+        let totalPhases = max(1, enabledPhaseOrder.count)
+
+        func emitProgress(phaseIndex: Int, subProgress: Double, title: String) async {
+            let clampedSub = max(0.0, min(1.0, subProgress))
+            let fraction = min(0.99, (Double(phaseIndex) + clampedSub) / Double(totalPhases))
+            await onProgress(WearableSyncProgress(
+                providerId: descriptor.id,
+                sourceName: descriptor.displayName,
+                phaseTitle: title,
+                fractionCompleted: fraction,
+                fetchedSoFar: totalFetchedSoFar,
+                writtenSoFar: totalWrittenSoFar
+            ))
+        }
+
+        func recordDates(_ dates: [String]) {
+            for d in dates where !d.isEmpty {
+                if let cur = earliestYmdInRun {
+                    if d < cur { earliestYmdInRun = d }
+                } else {
+                    earliestYmdInRun = d
+                }
+                if let cur = latestYmdInRun {
+                    if d > cur { latestYmdInRun = d }
+                } else {
+                    latestYmdInRun = d
+                }
+            }
+        }
+
+        func recordNewDates(_ dates: [String]) {
+            for d in dates where !d.isEmpty {
+                if let cur = earliestNewlySyncedYmd {
+                    if d < cur { earliestNewlySyncedYmd = d }
+                } else {
+                    earliestNewlySyncedYmd = d
+                }
+            }
+        }
+
+        func flushAndRecord(
+            group: WearableMetricGroupId,
+            chunk: WearableSyncOutput,
+            recordDatesList: [String],
+            countsAsNewHistory: Bool = true
+        ) async -> WearableWriteSummary {
+            let fetched = chunk.pathACount
+            guard fetched > 0 else {
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
+            }
+            let summary = await onFlushPathA(chunk)
+            totalFetchedSoFar += fetched
+            totalWrittenSoFar += summary.writtenCount
+            ensureGroup(group)
+            groupMap[group]?.fetchedCount += fetched
+            groupMap[group]?.writtenCount += summary.writtenCount
+            groupMap[group]?.unauthorizedCount += summary.skippedUnauthorizedCount
+            groupMap[group]?.addDates(recordDatesList)
+            recordDates(recordDatesList)
+            if countsAsNewHistory && summary.writtenCount > 0 {
+                recordNewDates(recordDatesList)
+            }
+            return summary
+        }
+
+        func handleSessionExpiredIfNeeded(_ error: Error) throws {
+            if let wErr = error as? WearableProviderError, case .sessionExpired = wErr {
+                session.status = .expired
+                try? store.saveSession(session)
+                throw wErr
+            }
+        }
+
+        func effectiveSince(for datasetKey: String) -> Int64 {
+            if forceFullHistory { return 0 }
+            return cursorState.versionWatermarks[datasetKey] ?? 0
+        }
+
+        /// 流式分块并发拉取版本化明细：每 40 个版本一批（并发上限 6），立即解析写入并持久化水位游标。
+        /// 对仅内存累加的 Path B / 统计回退数据集，可开启 deferWatermarkCommit 延后到真正落盘后提交水位，避免中断丢数。
+        @discardableResult
+        func streamVersionedDataset(
+            datasetKey: String,
+            versionPath: String,
+            dataPath: String,
+            versionField: String = "modifiedTimestamp",
+            detailField: String = "modifiedTimestamp",
+            queryFlag: Int? = nil,
+            phaseIndex: Int,
+            phaseBase: Double,
+            phaseSpan: Double,
+            label: String,
+            deferWatermarkCommit: Bool = false,
+            onChunk: ([[String: Any]]) async -> WearableWriteSummary
+        ) async throws -> (maxVersion: Int64?, completed: Bool) {
+            let since = effectiveSince(for: datasetKey)
+            let versions: [Int64]
+            do {
+                let res = try await fetchVersions(
+                    path: versionPath,
+                    sinceMs: since,
+                    field: versionField,
+                    token: token,
+                    tokenAuthId: tokenAuthId
+                )
+                pullOkCount += res.okCount
+                if let err = res.lastError { pullLastCloudError = err }
+                versions = res.versions
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
+                return (nil, false)
+            }
+
+            if versions.isEmpty {
+                if !deferWatermarkCommit {
+                    cursorState.completedDatasets.insert(datasetKey)
+                    stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+                }
+                return (nil, true)
+            }
+
+            let totalChunks = (versions.count + Self.detailChunkSize - 1) / Self.detailChunkSize
+            var datasetUnauthOrFailed = 0
+            var reachedMaxVer: Int64?
+
+            for chunkIdx in 0..<totalChunks {
+                try Task.checkCancellation()
+                let startIdx = chunkIdx * Self.detailChunkSize
+                let endIdx = min(versions.count, startIdx + Self.detailChunkSize)
+                let slice = Array(versions[startIdx..<endIdx])
+
+                let sub = phaseBase + phaseSpan * (Double(chunkIdx) / Double(max(1, totalChunks)))
+                let batchHint = totalChunks > 1 ? "（第 \(chunkIdx + 1) / \(totalChunks) 批）" : ""
+                await emitProgress(
+                    phaseIndex: phaseIndex,
+                    subProgress: sub,
+                    title: "正在同步\(label)\(batchHint)"
+                )
+
+                let fetched: (items: [[String: Any]], okCount: Int, lastError: (Int, String)?)
+                do {
+                    fetched = try await fetchVersionBatchConcurrently(
+                        dataPath: dataPath,
+                        versions: slice,
+                        detailField: detailField,
+                        queryFlag: queryFlag,
+                        token: token,
+                        tokenAuthId: tokenAuthId,
+                        maxConcurrency: Self.maxDetailConcurrency
+                    )
+                } catch {
+                    try handleSessionExpiredIfNeeded(error)
+                    datasetUnauthOrFailed += 1
+                    break
+                }
+
+                pullOkCount += fetched.okCount
+                if let err = fetched.lastError { pullLastCloudError = err }
+
+                let summary = await onChunk(fetched.items)
+                if summary.skippedUnauthorizedCount == 0 && summary.failedCount == 0 {
+                    if let maxVer = slice.last {
+                        reachedMaxVer = max(reachedMaxVer ?? 0, maxVer)
+                        if !deferWatermarkCommit {
+                            cursorState.versionWatermarks[datasetKey] = max(
+                                cursorState.versionWatermarks[datasetKey] ?? 0,
+                                maxVer
+                            )
+                            stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+                        }
+                    }
+                } else {
+                    datasetUnauthOrFailed += summary.skippedUnauthorizedCount + summary.failedCount
+                }
+            }
+
+            let allDone = datasetUnauthOrFailed == 0
+            if allDone && !deferWatermarkCommit {
+                cursorState.completedDatasets.insert(datasetKey)
+                stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+            }
+            return (reachedMaxVer, allDone)
+        }
+
+        func recordDeferredPathB(datasetKey: String, result: (maxVersion: Int64?, completed: Bool)) {
+            if let maxVer = result.maxVersion {
+                deferredPathBWatermarks[datasetKey] = max(deferredPathBWatermarks[datasetKey] ?? 0, maxVer)
+            }
+            if result.completed {
+                deferredPathBCompleted.insert(datasetKey)
+            }
+        }
+
+        // 用于复用 physical_mental_detail 中的嵌入式压力记录（同时包含 HRV 与压力）
+        var accumulatedPhysicalMentalItems: [[String: Any]] = []
+        var physicalMentalFetched = false
+        var seenHrvTimestamps = Set<Int64>()
+        var allHrvRecords: [WearableQuantityRecord] = []
+
+        func handleHrvChunk(_ hrvRecs: [WearableQuantityRecord]) async -> WearableWriteSummary {
+            guard !hrvRecs.isEmpty else {
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
+            }
+            allHrvRecords.append(contentsOf: hrvRecs)
+            if bridgeHrvToHealthKit {
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = hrvRecs
+                return await flushAndRecord(
+                    group: .hrv,
+                    chunk: out,
+                    recordDatesList: hrvRecs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
                 )
             }
-            var parsedHr = OppoPayloadParser.parseHeartRates(hrItems)
-            if parsedHr.isEmpty {
-                let hrDetail = try await pullOptional(fallback: []) {
-                    try await fetchVersionedDetails(
-                        versionPath: "v3/c2s/health/heartRate/queryHeartRateDetailVersionList",
-                        dataPath: "v5/c2s/health/heartRate/queryHeartRateDetailData",
-                        sinceMs: sinceMs,
-                        session: &session
-                    )
-                }
-                parsedHr = OppoPayloadParser.parseHeartRates(hrDetail)
-            }
-            output.quantityRecords.append(contentsOf: parsedHr)
+            totalFetchedSoFar += hrvRecs.count
+            let dates = hrvRecs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
+            recordDates(dates)
+            recordNewDates(dates)
+            return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
+        }
 
-            let hrStats = try await pullOptional(fallback: []) {
-                try await fetchVersionedStats(
+        func runPhysicalMentalIfNeeded(phaseIndex: Int, phaseBase: Double, phaseSpan: Double) async throws {
+            guard !physicalMentalFetched else { return }
+            physicalMentalFetched = true
+            let deferCommit = !bridgeHrvToHealthKit || categories.contains(.mindfulness)
+            let res = try await streamVersionedDataset(
+                datasetKey: "physical_mental_detail",
+                versionPath: "v4/c2s/health/physical/mental/queryPhysicalMentalHealthDetailVersion",
+                dataPath: "v5/c2s/health/physical/mental/queryPhysicalMentalHealthDetailData",
+                queryFlag: 1,
+                phaseIndex: phaseIndex,
+                phaseBase: phaseBase,
+                phaseSpan: phaseSpan,
+                label: "心率变异性与身心明细",
+                deferWatermarkCommit: deferCommit
+            ) { chunkItems in
+                if categories.contains(.mindfulness) {
+                    accumulatedPhysicalMentalItems.append(contentsOf: chunkItems)
+                }
+                guard categories.contains(.heart) else {
+                    return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
+                }
+                let hrvRecs = OppoPayloadParser.parseHrv([], physicalMentalItems: chunkItems, seenTimestamps: &seenHrvTimestamps)
+                return await handleHrvChunk(hrvRecs)
+            }
+            if deferCommit {
+                recordDeferredPathB(datasetKey: "physical_mental_detail", result: res)
+            }
+        }
+
+        var requiredDatasets = Set<String>()
+        var phaseCursor = 0
+
+        // 1. 活动与步数（近数日实时明细 + 全量版本明细 + 历史日统计兜底，按北京时间日期去重防双计）
+        if categories.contains(.activity) {
+            let pIdx = phaseCursor
+            phaseCursor += 1
+            requiredDatasets.formUnion(["steps_detail", "steps_stat"])
+            await emitProgress(phaseIndex: pIdx, subProgress: 0.05, title: "正在同步步数与活动")
+
+            var liveStepDays = Set<String>()
+            var coveredStepDays = cursorState.coveredStepDays
+            do {
+                let liveRes = try await fetchDailyPull(
+                    path: "v5/c2s/sport/steps/pullStepsDetailData",
+                    days: liveDays,
+                    token: token,
+                    tokenAuthId: tokenAuthId
+                )
+                pullOkCount += liveRes.okCount
+                if let err = liveRes.lastError { pullLastCloudError = err }
+                let parsed = OppoPayloadParser.parseStepsWithDays(liveRes.items, excludingDays: [])
+                liveStepDays.formUnion(parsed.coveredDays)
+                coveredStepDays.formUnion(parsed.coveredDays)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = parsed.records
+                _ = await flushAndRecord(
+                    group: .activity,
+                    chunk: out,
+                    recordDatesList: parsed.records.map { OppoPayloadParser.beijingYmd(from: $0.start) }
+                )
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
+            }
+
+            let excludedFromLive = liveStepDays
+            try await streamVersionedDataset(
+                datasetKey: "steps_detail",
+                versionPath: "v3/c2s/sport/steps/queryStepsDetailVersionList",
+                dataPath: "v5/c2s/sport/steps/queryStepsDetailData",
+                detailField: "modifiedTime",
+                phaseIndex: pIdx,
+                phaseBase: 0.15,
+                phaseSpan: 0.65,
+                label: "步数历史明细"
+            ) { chunkItems in
+                let parsed = OppoPayloadParser.parseStepsWithDays(chunkItems, excludingDays: excludedFromLive)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = parsed.records
+                let summary = await flushAndRecord(
+                    group: .activity,
+                    chunk: out,
+                    recordDatesList: parsed.records.map { OppoPayloadParser.beijingYmd(from: $0.start) }
+                )
+                if summary.skippedUnauthorizedCount == 0 && summary.failedCount == 0 {
+                    coveredStepDays.formUnion(parsed.coveredDays)
+                    cursorState.coveredStepDays.formUnion(parsed.coveredDays)
+                }
+                return summary
+            }
+
+            await emitProgress(phaseIndex: pIdx, subProgress: 0.85, title: "正在补齐步数历史日统计")
+            do {
+                let statSince = effectiveSince(for: "steps_stat")
+                let statRes = try await fetchVersionedStats(
+                    versionPath: "v2/c2s/sport/steps/queryStepsStatVersionList",
+                    dataPath: "v1/c2s/sport/steps/pullStatVersionPageData",
+                    sinceMs: statSince,
+                    token: token,
+                    tokenAuthId: tokenAuthId
+                )
+                pullOkCount += statRes.okCount
+                if let err = statRes.lastError { pullLastCloudError = err }
+                let parsed = OppoPayloadParser.parseStepsWithDays(statRes.items, excludingDays: coveredStepDays)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = parsed.records
+                let summary = await flushAndRecord(
+                    group: .activity,
+                    chunk: out,
+                    recordDatesList: parsed.records.map { OppoPayloadParser.beijingYmd(from: $0.start) }
+                )
+                if summary.skippedUnauthorizedCount == 0 && summary.failedCount == 0 {
+                    if let maxVer = statRes.maxVersion {
+                        cursorState.versionWatermarks["steps_stat"] = max(
+                            cursorState.versionWatermarks["steps_stat"] ?? 0,
+                            maxVer
+                        )
+                    }
+                    cursorState.completedDatasets.insert("steps_stat")
+                    stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+                }
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
+            }
+        }
+
+        // 2. 心脏、心率、心率变异性（HRV）与心电预警
+        if categories.contains(.heart) {
+            let pIdx = phaseCursor
+            phaseCursor += 1
+            requiredDatasets.formUnion([
+                "heart_rate_detail", "heart_rate_stat", "hrv",
+                "physical_mental_detail", "ecg", "heart_rate_warning", "atrial_fibril_warning",
+            ])
+            await emitProgress(phaseIndex: pIdx, subProgress: 0.04, title: "正在同步心率与静息心率")
+
+            do {
+                let liveHr = try await fetchDailyPull(
+                    path: "v5/c2s/health/heartRate/pullHeartRateDetailData",
+                    days: liveDays,
+                    token: token,
+                    tokenAuthId: tokenAuthId
+                )
+                pullOkCount += liveHr.okCount
+                if let err = liveHr.lastError { pullLastCloudError = err }
+                let recs = OppoPayloadParser.parseHeartRates(liveHr.items)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = recs
+                _ = await flushAndRecord(
+                    group: .heartRate,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
+                )
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
+            }
+
+            try await streamVersionedDataset(
+                datasetKey: "heart_rate_detail",
+                versionPath: "v3/c2s/health/heartRate/queryHeartRateDetailVersionList",
+                dataPath: "v5/c2s/health/heartRate/queryHeartRateDetailData",
+                phaseIndex: pIdx,
+                phaseBase: 0.10,
+                phaseSpan: 0.30,
+                label: "心率历史明细"
+            ) { chunkItems in
+                let recs = OppoPayloadParser.parseHeartRates(chunkItems)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = recs
+                return await flushAndRecord(
+                    group: .heartRate,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
+                )
+            }
+
+            do {
+                let rhrSince = effectiveSince(for: "heart_rate_stat")
+                let rhrRes = try await fetchVersionedStats(
                     versionPath: "v3/c2s/health/heartRate/queryHeartRateStatVersionList",
                     dataPath: "v5/c2s/health/heartRate/pullStatVersionPageData",
-                    sinceMs: sinceMs,
-                    session: &session
+                    sinceMs: rhrSince,
+                    token: token,
+                    tokenAuthId: tokenAuthId
                 )
-            }
-            output.quantityRecords.append(contentsOf: OppoPayloadParser.parseRestingHeartRateStats(hrStats))
-
-            let hrvItems = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v2/c2s/health/heartRateVar/queryHeartRateVarDetailVersion",
-                    dataPath: "v5/c2s/health/heartRateVar/queryHeartRateVarDetailData",
-                    sinceMs: sinceMs,
-                    session: &session
+                pullOkCount += rhrRes.okCount
+                if let err = rhrRes.lastError { pullLastCloudError = err }
+                let recs = OppoPayloadParser.parseRestingHeartRateStats(rhrRes.items)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = recs
+                let summary = await flushAndRecord(
+                    group: .heartRate,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
                 )
-            }
-            output.quantityRecords.append(contentsOf: OppoPayloadParser.parseHrv(hrvItems, physicalMentalItems: physicalMentalItems))
-
-            // Path B: 心电图摘要与心率/房颤预警
-            let ecgItems = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v2/c2s/health/cardiogram/queryCardiogramDataVersion",
-                    dataPath: "v3/c2s/health/cardiogram/queryCardiogramData",
-                    sinceMs: sinceMs,
-                    session: &session
-                )
-            }
-            output.supplementSamples.append(contentsOf: OppoPayloadParser.parseEcg(ecgItems))
-
-            let hrWarns = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v3/c2s/health/heartRate/queryHeartRateWarningDetailVersionList",
-                    dataPath: "v5/c2s/health/heartRate/queryHeartRateWarningDetailData",
-                    sinceMs: sinceMs,
-                    session: &session
-                )
-            }
-            let afibWarns = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v1/c2s/health/atrialFibril/queryAtrialWarningDetailVersion",
-                    dataPath: "v5/c2s/health/atrialFibril/queryAtrialWarningDetailData",
-                    sinceMs: sinceMs,
-                    session: &session
-                )
-            }
-            output.supplementSamples.append(contentsOf: OppoPayloadParser.parseHeartWarnings(hrWarnings: hrWarns, afibWarnings: afibWarns))
-        }
-
-        // 3. 生命体征（Path A）
-        if categories.contains(.vitals) {
-            let spo2Items = try await pullOptional(fallback: []) {
-                try await fetchDailyPull(
-                    path: "v5/c2s/health/bloodOxygen/pullBloodOxygenDetailData",
-                    days: clampedDays,
-                    session: &session
-                )
-            }
-            var parsedSpo2 = OppoPayloadParser.parseBloodOxygen(spo2Items)
-            if parsedSpo2.isEmpty {
-                let spo2Detail = try await pullOptional(fallback: []) {
-                    try await fetchVersionedDetails(
-                        versionPath: "v3/c2s/health/bloodOxygen/queryBloodOxygenDetailVersionList",
-                        dataPath: "v5/c2s/health/bloodOxygen/queryBloodOxygenDetailData",
-                        sinceMs: sinceMs,
-                        session: &session
-                    )
+                if summary.skippedUnauthorizedCount == 0 && summary.failedCount == 0 {
+                    if let maxVer = rhrRes.maxVersion {
+                        cursorState.versionWatermarks["heart_rate_stat"] = max(
+                            cursorState.versionWatermarks["heart_rate_stat"] ?? 0,
+                            maxVer
+                        )
+                    }
+                    cursorState.completedDatasets.insert("heart_rate_stat")
+                    stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
                 }
-                parsedSpo2 = OppoPayloadParser.parseBloodOxygen(spo2Detail)
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
             }
-            output.quantityRecords.append(contentsOf: parsedSpo2)
 
-            let rrItems = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v3/c2s/health/breathRate/queryBreathRateDetailVersion",
-                    dataPath: "v5/c2s/health/breathRate/queryBreathRateDetailData",
-                    sinceMs: sinceMs,
-                    session: &session
-                )
+            let hrvRes = try await streamVersionedDataset(
+                datasetKey: "hrv",
+                versionPath: "v2/c2s/health/heartRateVar/queryHeartRateVarDetailVersion",
+                dataPath: "v5/c2s/health/heartRateVar/queryHeartRateVarDetailData",
+                phaseIndex: pIdx,
+                phaseBase: 0.45,
+                phaseSpan: 0.20,
+                label: "心率变异性（HRV）",
+                deferWatermarkCommit: !bridgeHrvToHealthKit
+            ) { chunkItems in
+                let recs = OppoPayloadParser.parseHrv(chunkItems, physicalMentalItems: [], seenTimestamps: &seenHrvTimestamps)
+                return await handleHrvChunk(recs)
             }
-            output.quantityRecords.append(contentsOf: OppoPayloadParser.parseBreathRate(rrItems))
+            if !bridgeHrvToHealthKit {
+                recordDeferredPathB(datasetKey: "hrv", result: hrvRes)
+            }
 
-            let bpItems = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v1/c2s/health/bloodPressure/queryBloodPressureDetailVersion",
-                    dataPath: "v5/c2s/health/bloodPressure/queryBloodPressureDetailData",
-                    sinceMs: sinceMs,
-                    session: &session
-                )
-            }
-            output.bloodPressureRecords.append(contentsOf: OppoPayloadParser.parseBloodPressure(bpItems))
+            try await runPhysicalMentalIfNeeded(phaseIndex: pIdx, phaseBase: 0.65, phaseSpan: 0.25)
 
-            let bgItems = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v4/c2s/health/glucose/queryGlucoseDetailVersion",
-                    dataPath: "v5/c2s/health/glucose/queryGlucoseDetail",
-                    sinceMs: sinceMs,
-                    session: &session
-                )
+            // Path B: 心电图与心率/房颤预警
+            let ecgRes = try await streamVersionedDataset(
+                datasetKey: "ecg",
+                versionPath: "v2/c2s/health/cardiogram/queryCardiogramDataVersion",
+                dataPath: "v3/c2s/health/cardiogram/queryCardiogramData",
+                phaseIndex: pIdx,
+                phaseBase: 0.90,
+                phaseSpan: 0.04,
+                label: "心电图记录",
+                deferWatermarkCommit: true
+            ) { chunkItems in
+                let parsed = OppoPayloadParser.parseEcg(chunkItems)
+                supplementOutput.supplementSamples.append(contentsOf: parsed)
+                recordNewDates(parsed.map(\.localDate))
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
             }
-            output.quantityRecords.append(contentsOf: OppoPayloadParser.parseBloodGlucose(bgItems))
+            recordDeferredPathB(datasetKey: "ecg", result: ecgRes)
+
+            let hrWarnRes = try await streamVersionedDataset(
+                datasetKey: "heart_rate_warning",
+                versionPath: "v3/c2s/health/heartRate/queryHeartRateWarningDetailVersionList",
+                dataPath: "v5/c2s/health/heartRate/queryHeartRateWarningDetailData",
+                phaseIndex: pIdx,
+                phaseBase: 0.94,
+                phaseSpan: 0.03,
+                label: "心率预警记录",
+                deferWatermarkCommit: true
+            ) { chunkItems in
+                let parsed = OppoPayloadParser.parseHeartWarnings(hrWarnings: chunkItems, afibWarnings: [])
+                supplementOutput.supplementSamples.append(contentsOf: parsed)
+                recordNewDates(parsed.map(\.localDate))
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
+            }
+            recordDeferredPathB(datasetKey: "heart_rate_warning", result: hrWarnRes)
+
+            let afibRes = try await streamVersionedDataset(
+                datasetKey: "atrial_fibril_warning",
+                versionPath: "v1/c2s/health/atrialFibril/queryAtrialWarningDetailVersion",
+                dataPath: "v5/c2s/health/atrialFibril/queryAtrialWarningDetailData",
+                phaseIndex: pIdx,
+                phaseBase: 0.97,
+                phaseSpan: 0.03,
+                label: "房颤预警记录",
+                deferWatermarkCommit: true
+            ) { chunkItems in
+                let parsed = OppoPayloadParser.parseHeartWarnings(hrWarnings: [], afibWarnings: chunkItems)
+                supplementOutput.supplementSamples.append(contentsOf: parsed)
+                recordNewDates(parsed.map(\.localDate))
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
+            }
+            recordDeferredPathB(datasetKey: "atrial_fibril_warning", result: afibRes)
         }
 
-        // 4. 睡眠与恢复（Path A 阶段/日统计/睡眠统计 + Path B 腕温与鼾声/OSA）
-        if categories.contains(.sleep) {
-            let statusItems = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v3/c2s/health/sleep/querySleepStatusVersionList",
-                    dataPath: "v5/c2s/health/sleep/querySleepStatusData",
-                    sinceMs: sinceMs,
-                    session: &session
+        // 3. 生命体征（血氧 / 呼吸频率 / 血压 / 血糖）
+        if categories.contains(.vitals) {
+            let pIdx = phaseCursor
+            phaseCursor += 1
+            requiredDatasets.formUnion(["blood_oxygen_detail", "breath_rate", "blood_pressure", "blood_sugar"])
+            await emitProgress(phaseIndex: pIdx, subProgress: 0.05, title: "正在同步血氧与生命体征")
+
+            do {
+                let liveSpo2 = try await fetchDailyPull(
+                    path: "v5/c2s/health/bloodOxygen/pullBloodOxygenDetailData",
+                    days: liveDays,
+                    token: token,
+                    tokenAuthId: tokenAuthId
+                )
+                pullOkCount += liveSpo2.okCount
+                if let err = liveSpo2.lastError { pullLastCloudError = err }
+                let recs = OppoPayloadParser.parseBloodOxygen(liveSpo2.items)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = recs
+                _ = await flushAndRecord(
+                    group: .vitals,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
+                )
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
+            }
+
+            try await streamVersionedDataset(
+                datasetKey: "blood_oxygen_detail",
+                versionPath: "v3/c2s/health/bloodOxygen/queryBloodOxygenDetailVersionList",
+                dataPath: "v5/c2s/health/bloodOxygen/queryBloodOxygenDetailData",
+                phaseIndex: pIdx,
+                phaseBase: 0.15,
+                phaseSpan: 0.45,
+                label: "血氧历史明细"
+            ) { chunkItems in
+                let recs = OppoPayloadParser.parseBloodOxygen(chunkItems)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = recs
+                return await flushAndRecord(
+                    group: .vitals,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
                 )
             }
-            let dayStatItems = try await pullOptional(fallback: []) {
-                try await fetchSleepDayStats(sinceMs: sinceMs, session: &session)
+
+            try await streamVersionedDataset(
+                datasetKey: "breath_rate",
+                versionPath: "v3/c2s/health/breathRate/queryBreathRateDetailVersion",
+                dataPath: "v5/c2s/health/breathRate/queryBreathRateDetailData",
+                phaseIndex: pIdx,
+                phaseBase: 0.60,
+                phaseSpan: 0.15,
+                label: "呼吸频率"
+            ) { chunkItems in
+                let recs = OppoPayloadParser.parseBreathRate(chunkItems)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = recs
+                return await flushAndRecord(
+                    group: .vitals,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
+                )
             }
-            let sleepStatItems = try await pullOptional(fallback: []) {
-                try await fetchVersionedStats(
+
+            try await streamVersionedDataset(
+                datasetKey: "blood_pressure",
+                versionPath: "v1/c2s/health/bloodPressure/queryBloodPressureDetailVersion",
+                dataPath: "v5/c2s/health/bloodPressure/queryBloodPressureDetailData",
+                phaseIndex: pIdx,
+                phaseBase: 0.75,
+                phaseSpan: 0.13,
+                label: "血压记录"
+            ) { chunkItems in
+                let recs = OppoPayloadParser.parseBloodPressure(chunkItems)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.bloodPressureRecords = recs
+                return await flushAndRecord(
+                    group: .vitals,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.date) }
+                )
+            }
+
+            try await streamVersionedDataset(
+                datasetKey: "blood_sugar",
+                versionPath: "v4/c2s/health/glucose/queryGlucoseDetailVersion",
+                dataPath: "v5/c2s/health/glucose/queryGlucoseDetail",
+                phaseIndex: pIdx,
+                phaseBase: 0.88,
+                phaseSpan: 0.12,
+                label: "血糖记录"
+            ) { chunkItems in
+                let recs = OppoPayloadParser.parseBloodGlucose(chunkItems)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = recs
+                return await flushAndRecord(
+                    group: .vitals,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
+                )
+            }
+        }
+
+        // 4. 睡眠阶段、睡眠历史日统计 + 腕温与鼾声/OSA
+        if categories.contains(.sleep) {
+            let pIdx = phaseCursor
+            phaseCursor += 1
+            requiredDatasets.formUnion([
+                "sleep_status", "sleep_day_stat", "sleep_stat",
+                "wrist_temperature", "snore_osa_sum", "snore_stat", "sensor_osa",
+            ])
+            await emitProgress(phaseIndex: pIdx, subProgress: 0.05, title: "正在同步睡眠历史数据")
+
+            var coveredSleepDays = cursorState.coveredSleepDays
+            let localYmd = HealthKitManager.ymdFormatter()
+
+            try await streamVersionedDataset(
+                datasetKey: "sleep_status",
+                versionPath: "v3/c2s/health/sleep/querySleepStatusVersionList",
+                dataPath: "v5/c2s/health/sleep/querySleepStatusData",
+                phaseIndex: pIdx,
+                phaseBase: 0.05,
+                phaseSpan: 0.35,
+                label: "睡眠阶段明细"
+            ) { chunkItems in
+                let recs = OppoPayloadParser.parseSleep(statusItems: chunkItems, dayStatItems: [])
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.categoryRecords = recs
+                let summary = await flushAndRecord(
+                    group: .sleep,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.end) }
+                )
+                if summary.skippedUnauthorizedCount == 0 && summary.failedCount == 0 {
+                    for rec in recs {
+                        let wakeDay = localYmd.string(from: rec.end)
+                        coveredSleepDays.insert(wakeDay)
+                        cursorState.coveredSleepDays.insert(wakeDay)
+                    }
+                }
+                return summary
+            }
+
+            var accumulatedSleepDayStats: [[String: Any]] = []
+            var sleepStatMaxVer: Int64?
+            let sleepDayStatRes = try await streamVersionedDataset(
+                datasetKey: "sleep_day_stat",
+                versionPath: "v3/c2s/health/sleep/querySleepDayStatVersion",
+                dataPath: "v5/c2s/health/sleep/querySleepDayStatData",
+                queryFlag: 1,
+                phaseIndex: pIdx,
+                phaseBase: 0.40,
+                phaseSpan: 0.25,
+                label: "睡眠历史日统计",
+                deferWatermarkCommit: true
+            ) { chunkItems in
+                accumulatedSleepDayStats.append(contentsOf: chunkItems)
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
+            }
+
+            var sleepStatItems: [[String: Any]] = []
+            do {
+                let statSince = effectiveSince(for: "sleep_stat")
+                let statRes = try await fetchVersionedStats(
                     versionPath: "v3/c2s/health/sleep/querySleepStatVersionList",
                     dataPath: "v5/c2s/health/sleep/pullStatVersionPageData",
+                    sinceMs: statSince,
+                    token: token,
+                    tokenAuthId: tokenAuthId
+                )
+                pullOkCount += statRes.okCount
+                if let err = statRes.lastError { pullLastCloudError = err }
+                sleepStatItems = statRes.items
+                sleepStatMaxVer = statRes.maxVersion
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
+            }
+
+            let fallbackSleepRecs = OppoPayloadParser.parseSleep(
+                statusItems: [],
+                dayStatItems: accumulatedSleepDayStats + sleepStatItems,
+                excludingCoveredDays: coveredSleepDays
+            )
+            var sleepFallbackOut = WearableSyncOutput.empty(for: descriptor)
+            sleepFallbackOut.categoryRecords = fallbackSleepRecs
+            let sleepSummary = await flushAndRecord(
+                group: .sleep,
+                chunk: sleepFallbackOut,
+                recordDatesList: fallbackSleepRecs.map { OppoPayloadParser.beijingYmd(from: $0.end) }
+            )
+            if sleepSummary.skippedUnauthorizedCount == 0 && sleepSummary.failedCount == 0 {
+                if let maxVer = sleepDayStatRes.maxVersion {
+                    cursorState.versionWatermarks["sleep_day_stat"] = max(
+                        cursorState.versionWatermarks["sleep_day_stat"] ?? 0,
+                        maxVer
+                    )
+                }
+                if sleepDayStatRes.completed {
+                    cursorState.completedDatasets.insert("sleep_day_stat")
+                }
+                if let maxVer = sleepStatMaxVer {
+                    cursorState.versionWatermarks["sleep_stat"] = max(
+                        cursorState.versionWatermarks["sleep_stat"] ?? 0,
+                        maxVer
+                    )
+                }
+                cursorState.completedDatasets.insert("sleep_stat")
+                stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+            }
+
+            // 睡眠腕温（全量分页查询以保证相对个人均值基线稳定）
+            await emitProgress(phaseIndex: pIdx, subProgress: 0.72, title: "正在同步睡眠腕温与鼾声数据")
+            do {
+                var wristRes = try await fetchVersionedStats(
+                    versionPath: "v4/c2s/health/wrist/temperature/queryWristTemperatureStatVersion",
+                    dataPath: "v5/c2s/health/wrist/temperature/pullStatVersionPageData",
                     sinceMs: 0,
-                    session: &session
+                    includeQueryFlag: false,
+                    token: token,
+                    tokenAuthId: tokenAuthId
                 )
+                pullOkCount += wristRes.okCount
+                if let err = wristRes.lastError { pullLastCloudError = err }
+                if wristRes.items.isEmpty {
+                    let detailVersions = try await fetchVersions(
+                        path: "v4/c2s/health/wrist/temperature/queryWristTemperatureDetailVersion",
+                        sinceMs: 0,
+                        token: token,
+                        tokenAuthId: tokenAuthId
+                    )
+                    pullOkCount += detailVersions.okCount
+                    if !detailVersions.versions.isEmpty {
+                        let detailBatch = try await fetchVersionBatchConcurrently(
+                            dataPath: "v5/c2s/health/wrist/temperature/queryWristTemperatureDetailData",
+                            versions: detailVersions.versions,
+                            detailField: "modifiedTimestamp",
+                            queryFlag: nil,
+                            token: token,
+                            tokenAuthId: tokenAuthId,
+                            maxConcurrency: Self.maxDetailConcurrency
+                        )
+                        pullOkCount += detailBatch.okCount
+                        wristRes = (detailBatch.items, detailVersions.versions.max(), detailBatch.okCount, detailBatch.lastError)
+                    }
+                }
+                let parsedWrist = OppoPayloadParser.parseWristTemperature(wristRes.items)
+                supplementOutput.supplementDailyMetrics.append(contentsOf: parsedWrist.daily)
+                for (date, supp) in parsedWrist.sleepSupplements {
+                    supplementOutput.supplementSleepFields[date] = mergeSleepSupplement(
+                        supplementOutput.supplementSleepFields[date],
+                        supp
+                    )
+                }
+                if isFullRun || forceFullHistory {
+                    recordNewDates(parsedWrist.daily.map(\.date))
+                }
+                deferredPathBCompleted.insert("wrist_temperature")
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
             }
-            output.categoryRecords.append(contentsOf: OppoPayloadParser.parseSleep(
-                statusItems: statusItems,
-                dayStatItems: dayStatItems + sleepStatItems
-            ))
 
-            let wristItems = try await pullOptional(fallback: []) {
-                try await fetchWristTemperatureStats(session: &session)
+            var osaItems: [[String: Any]] = []
+            let osaSumRes = try await streamVersionedDataset(
+                datasetKey: "snore_osa_sum",
+                versionPath: "v3/c2s/health/snore/queryOsaModelSumVersion",
+                dataPath: "v5/c2s/health/snore/queryOsaModelSumData",
+                phaseIndex: pIdx,
+                phaseBase: 0.80,
+                phaseSpan: 0.07,
+                label: "睡眠呼吸评估",
+                deferWatermarkCommit: true
+            ) { chunkItems in
+                osaItems.append(contentsOf: chunkItems)
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
             }
-            let parsedWrist = OppoPayloadParser.parseWristTemperature(wristItems)
-            output.supplementDailyMetrics.append(contentsOf: parsedWrist.daily)
-            for (date, supp) in parsedWrist.sleepSupplements {
-                output.supplementSleepFields[date] = mergeSleepSupplement(output.supplementSleepFields[date], supp)
+            recordDeferredPathB(datasetKey: "snore_osa_sum", result: osaSumRes)
+            let snoreStatRes = try await streamVersionedDataset(
+                datasetKey: "snore_stat",
+                versionPath: "v2/c2s/health/snore/querySnoreStatVersion",
+                dataPath: "v5/c2s/health/snore/querySnoreStatData",
+                phaseIndex: pIdx,
+                phaseBase: 0.87,
+                phaseSpan: 0.06,
+                label: "鼾声统计",
+                deferWatermarkCommit: true
+            ) { chunkItems in
+                osaItems.append(contentsOf: chunkItems)
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
             }
-
-            let osaSum = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v3/c2s/health/snore/queryOsaModelSumVersion",
-                    dataPath: "v5/c2s/health/snore/queryOsaModelSumData",
-                    sinceMs: sinceMs,
-                    session: &session
-                )
+            recordDeferredPathB(datasetKey: "snore_stat", result: snoreStatRes)
+            let sensorOsaRes = try await streamVersionedDataset(
+                datasetKey: "sensor_osa",
+                versionPath: "v3/c2s/health/SensorOSA/querySensorOSADetailVersion",
+                dataPath: "v5/c2s/health/SensorOSA/querySensorOSADetailData",
+                phaseIndex: pIdx,
+                phaseBase: 0.93,
+                phaseSpan: 0.07,
+                label: "呼吸暂停评估",
+                deferWatermarkCommit: true
+            ) { chunkItems in
+                osaItems.append(contentsOf: chunkItems)
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
             }
-            let snoreStat = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v2/c2s/health/snore/querySnoreStatVersion",
-                    dataPath: "v5/c2s/health/snore/querySnoreStatData",
-                    sinceMs: sinceMs,
-                    session: &session
-                )
-            }
-            let sensorOsa = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v3/c2s/health/SensorOSA/querySensorOSADetailVersion",
-                    dataPath: "v5/c2s/health/SensorOSA/querySensorOSADetailData",
-                    sinceMs: sinceMs,
-                    session: &session
-                )
-            }
-            let parsedOsa = OppoPayloadParser.parseSnoreAndOsa(osaSum + snoreStat + sensorOsa)
-            output.supplementSamples.append(contentsOf: parsedOsa.samples)
+            recordDeferredPathB(datasetKey: "sensor_osa", result: sensorOsaRes)
+            let parsedOsa = OppoPayloadParser.parseSnoreAndOsa(osaItems)
+            supplementOutput.supplementSamples.append(contentsOf: parsedOsa.samples)
             for (date, supp) in parsedOsa.sleepSupplements {
-                output.supplementSleepFields[date] = mergeSleepSupplement(output.supplementSleepFields[date], supp)
+                supplementOutput.supplementSleepFields[date] = mergeSleepSupplement(
+                    supplementOutput.supplementSleepFields[date],
+                    supp
+                )
             }
+            recordNewDates(parsedOsa.samples.map(\.localDate) + Array(parsedOsa.sleepSupplements.keys))
         }
 
-        // 5. 身体测量（Path A）
+        // 5. 身体测量（分页拉取全部体重/体脂/BMI 记录）
         if categories.contains(.body) {
-            let weightResp = try await pullOptional(fallback: [:]) {
-                try await postCloud(
-                    path: "v1/c2s/health/weight/querySignedWeight",
-                    body: [
-                        "userTagId": session.ssoid,
-                        "pageSize": 100,
-                        "modifiedTime": 0,
-                        "order": 1,
-                    ],
-                    session: &session
+            let pIdx = phaseCursor
+            phaseCursor += 1
+            requiredDatasets.insert("weight")
+            await emitProgress(phaseIndex: pIdx, subProgress: 0.2, title: "正在同步体重与体脂历史")
+
+            do {
+                let weightRes = try await fetchSignedWeights(ssoid: ssoid, token: token, tokenAuthId: tokenAuthId)
+                pullOkCount += weightRes.okCount
+                if let err = weightRes.lastError { pullLastCloudError = err }
+                let recs = OppoPayloadParser.parseWeight(weightRes.items)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.quantityRecords = recs
+                let summary = await flushAndRecord(
+                    group: .body,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.start) },
+                    countsAsNewHistory: isFullRun || forceFullHistory
                 )
+                if summary.skippedUnauthorizedCount == 0 && summary.failedCount == 0 {
+                    cursorState.completedDatasets.insert("weight")
+                    stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+                }
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
             }
-            let items = OppoPayloadParser.extractRecords(from: weightResp["body"])
-            output.quantityRecords.append(contentsOf: OppoPayloadParser.parseWeight(items))
         }
 
-        // 6. 运动记录（Path A 摘要）
+        // 6. 运动记录（全量历史版本，不截断）
         if categories.contains(.workouts) {
-            let sportItems = try await pullOptional(fallback: []) {
-                try await fetchSportStats(sinceMs: sinceMs, session: &session)
-            }
-            output.workoutDrafts.append(contentsOf: OppoPayloadParser.parseWorkouts(sportItems))
-        }
-
-        // 7. 身心状态：压力指数（Path B）
-        if categories.contains(.mindfulness) {
-            let stressDetails = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v2/c2s/health/stress/queryStressDetailVersion",
-                    dataPath: "v5/c2s/health/stress/queryStressDetailData",
-                    sinceMs: sinceMs,
-                    queryFlag: 1,
-                    session: &session
+            let pIdx = phaseCursor
+            phaseCursor += 1
+            requiredDatasets.insert("sport_stat")
+            try await streamVersionedDataset(
+                datasetKey: "sport_stat",
+                versionPath: "v3/c2s/sport/data/querySportStatVersion",
+                dataPath: "v3/c2s/sport/data/querySportStatData",
+                versionField: "modifiedTime",
+                detailField: "modifiedTime",
+                phaseIndex: pIdx,
+                phaseBase: 0.0,
+                phaseSpan: 1.0,
+                label: "运动历史记录"
+            ) { chunkItems in
+                let drafts = OppoPayloadParser.parseWorkouts(chunkItems)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.workoutDrafts = drafts
+                return await flushAndRecord(
+                    group: .workouts,
+                    chunk: out,
+                    recordDatesList: drafts.map { OppoPayloadParser.beijingYmd(from: $0.start) }
                 )
             }
-            let stressStats = try await pullOptional(fallback: []) {
-                try await fetchVersionedStats(
+        }
+
+        // 7. 身心状态：压力指数（全量版本明细 + 分页日统计 + 身心明细兜底）
+        if categories.contains(.mindfulness) {
+            let pIdx = phaseCursor
+            phaseCursor += 1
+            requiredDatasets.formUnion(["stress_detail", "stress_stat", "physical_mental_detail"])
+
+            if !physicalMentalFetched {
+                try await runPhysicalMentalIfNeeded(phaseIndex: pIdx, phaseBase: 0.0, phaseSpan: 0.45)
+            }
+
+            var stressDetails: [[String: Any]] = []
+            let stressDetailRes = try await streamVersionedDataset(
+                datasetKey: "stress_detail",
+                versionPath: "v2/c2s/health/stress/queryStressDetailVersion",
+                dataPath: "v5/c2s/health/stress/queryStressDetailData",
+                queryFlag: 1,
+                phaseIndex: pIdx,
+                phaseBase: 0.45,
+                phaseSpan: 0.35,
+                label: "压力历史明细",
+                deferWatermarkCommit: true
+            ) { chunkItems in
+                stressDetails.append(contentsOf: chunkItems)
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
+            }
+            recordDeferredPathB(datasetKey: "stress_detail", result: stressDetailRes)
+
+            var stressStats: [[String: Any]] = []
+            do {
+                let statSince = effectiveSince(for: "stress_stat")
+                let statRes = try await fetchVersionedStats(
                     versionPath: "v2/c2s/health/stress/queryStressStatVersion",
                     dataPath: "v5/c2s/health/stress/pullStatVersionPageData",
-                    sinceMs: sinceMs,
-                    session: &session
+                    sinceMs: statSince,
+                    token: token,
+                    tokenAuthId: tokenAuthId
                 )
+                pullOkCount += statRes.okCount
+                if let err = statRes.lastError { pullLastCloudError = err }
+                stressStats = statRes.items
+                recordDeferredPathB(datasetKey: "stress_stat", result: (statRes.maxVersion, true))
+            } catch {
+                try handleSessionExpiredIfNeeded(error)
             }
+
             let parsedStress = OppoPayloadParser.parseStress(
                 detailItems: stressDetails,
                 statItems: stressStats,
-                physicalMentalItems: physicalMentalItems
+                physicalMentalItems: accumulatedPhysicalMentalItems
             )
-            output.supplementDailyMetrics.append(contentsOf: parsedStress.daily)
-            output.supplementSamples.append(contentsOf: parsedStress.samples)
+            supplementOutput.supplementDailyMetrics.append(contentsOf: parsedStress.daily)
+            supplementOutput.supplementSamples.append(contentsOf: parsedStress.samples)
+            recordNewDates(parsedStress.daily.map(\.date) + parsedStress.samples.map(\.localDate))
         }
 
-        // 8. 生理周期（Path A）
+        // 8. 生理周期
         if categories.contains(.cycle) {
-            let cycleItems = try await pullOptional(fallback: []) {
-                try await fetchVersionedDetails(
-                    versionPath: "v4/c2s/health/physiological/queryPhysiologicalCycleVersion",
-                    dataPath: "v5/c2s/health/physiological/pullPhysiologicalCycleData",
-                    sinceMs: sinceMs,
-                    session: &session
+            let pIdx = phaseCursor
+            phaseCursor += 1
+            requiredDatasets.insert("physiological_cycle")
+            try await streamVersionedDataset(
+                datasetKey: "physiological_cycle",
+                versionPath: "v4/c2s/health/physiological/queryPhysiologicalCycleVersion",
+                dataPath: "v5/c2s/health/physiological/pullPhysiologicalCycleData",
+                phaseIndex: pIdx,
+                phaseBase: 0.0,
+                phaseSpan: 1.0,
+                label: "生理周期历史"
+            ) { chunkItems in
+                let recs = OppoPayloadParser.parseCycle(chunkItems)
+                var out = WearableSyncOutput.empty(for: descriptor)
+                out.categoryRecords = recs
+                return await flushAndRecord(
+                    group: .cycle,
+                    chunk: out,
+                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.start) }
                 )
             }
-            output.categoryRecords.append(contentsOf: OppoPayloadParser.parseCycle(cycleItems))
         }
 
-        // 9. 听力与步态：跌倒检测事件（Path B）
+        // 9. 听力与步态：近期跌倒检测事件（无版本列表接口，按近 30 / 7 天查询）
         if categories.contains(.hearingMobility) {
+            let pIdx = phaseCursor
+            phaseCursor += 1
+            await emitProgress(phaseIndex: pIdx, subProgress: 0.3, title: "正在检查跌倒检测事件")
+            let tumbleDays = isFullRun ? 30 : min(7, max(1, recentDays))
             var fallItems: [[String: Any]] = []
-            for offset in 0..<clampedDays {
+            for offset in 0..<tumbleDays {
                 let ts = dayStartMs(daysAgo: offset)
-                let resp = try await pullOptional(fallback: [:]) {
-                    try await postCloud(
+                do {
+                    let resp = try await postCloudRaw(
                         path: "v5/c2s/health/tumble/pullTumbleRecordData",
                         body: ["timestamp": ts],
-                        session: &session
+                        token: token,
+                        tokenAuthId: tokenAuthId
                     )
+                    if OppoPayloadParser.isApiOk(response: resp) {
+                        pullOkCount += 1
+                    }
+                    fallItems.append(contentsOf: OppoPayloadParser.extractRecords(from: resp["body"]))
+                } catch {
+                    try handleSessionExpiredIfNeeded(error)
                 }
-                fallItems.append(contentsOf: OppoPayloadParser.extractRecords(from: resp["body"]))
             }
-            output.supplementSamples.append(contentsOf: OppoPayloadParser.parseFallEvents(fallItems))
+            supplementOutput.supplementSamples.append(contentsOf: OppoPayloadParser.parseFallEvents(fallItems))
         }
 
-        guard session.status != .expired else {
-            throw WearableProviderError.sessionExpired(sourceName: descriptor.displayName)
+        // 聚合 OPPO HRV (RMSSD) 日统计与夜间均值，始终走 hrv_rmssd 独立口径直传健康透镜，不与 Apple Watch SDNN 混算
+        if !allHrvRecords.isEmpty {
+            let hrvAgg = OppoPayloadParser.aggregateDailyHrvRmssd(allHrvRecords)
+            supplementOutput.supplementDailyMetrics.append(contentsOf: hrvAgg.daily)
+            for (day, nightHrv) in hrvAgg.sleepAvgByDate {
+                let incoming = WearableSleepSupplement(
+                    date: day,
+                    wristTempDelta: nil,
+                    breathingDisturbances: nil,
+                    avgHrv: nightHrv,
+                    provider: descriptor.id,
+                    sourceName: descriptor.displayName
+                )
+                supplementOutput.supplementSleepFields[day] = mergeSleepSupplement(
+                    supplementOutput.supplementSleepFields[day],
+                    incoming
+                )
+            }
         }
-        if output.pathACount == 0 && output.pathBCount == 0 && pullSuccessfulResponses == 0 && pullLastCloudError != nil {
+
+        // 汇总并持久化 Path B 第三方补充指标缓存（支持主引擎 30 天分片回填历史）
+        let prevCache = forceFullHistory ? nil : stateStore.loadWearableCachedSupplements(providerId: descriptor.id)
+        let baseCache = prevCache ?? WearableCachedSupplements(
+            providerId: descriptor.id,
+            sourceName: descriptor.displayName,
+            dailyMetrics: [],
+            sleepFields: [:],
+            samples: []
+        )
+        let mergedCache = baseCache.merging(supplementOutput)
+        stateStore.saveWearableCachedSupplements(mergedCache, providerId: descriptor.id)
+
+        // Path B 缓存落盘后，再统一提交延迟的 Path B 数据集水位与完成标记，确保中断续传不丢数
+        for (datasetKey, maxVer) in deferredPathBWatermarks {
+            cursorState.versionWatermarks[datasetKey] = max(
+                cursorState.versionWatermarks[datasetKey] ?? 0,
+                maxVer
+            )
+        }
+        cursorState.completedDatasets.formUnion(deferredPathBCompleted)
+
+        let cachedHrvDaily = mergedCache.dailyMetrics.filter { $0.metric == "hrv_rmssd" }
+        let cachedNonHrvDaily = mergedCache.dailyMetrics.filter { $0.metric != "hrv_rmssd" }
+        let cachedNonHrvSleepDates = mergedCache.sleepFields.values
+            .filter { $0.wristTempDelta != nil || $0.breathingDisturbances != nil }
+            .map(\.date)
+
+        if !bridgeHrvToHealthKit, groupMap[.hrv] != nil {
+            let hrvSampleTotal = cachedHrvDaily.reduce(0) { $0 + max(1, $1.sampleCount) }
+            groupMap[.hrv]?.fetchedCount = hrvSampleTotal
+            groupMap[.hrv]?.writtenCount = hrvSampleTotal
+            groupMap[.hrv]?.addDates(cachedHrvDaily.map(\.date))
+        }
+
+        let nonHrvDirectCount = cachedNonHrvDaily.count + cachedNonHrvSleepDates.count + mergedCache.samples.count
+        let nonHrvDirectDates = cachedNonHrvDaily.map(\.date) + cachedNonHrvSleepDates + mergedCache.samples.map(\.localDate)
+        if groupMap[.supplements] != nil {
+            groupMap[.supplements]?.fetchedCount = nonHrvDirectCount
+            groupMap[.supplements]?.writtenCount = nonHrvDirectCount
+            groupMap[.supplements]?.addDates(nonHrvDirectDates)
+        }
+
+        let directDates = supplementOutput.supplementDailyMetrics.map(\.date)
+            + Array(supplementOutput.supplementSleepFields.keys)
+            + supplementOutput.supplementSamples.map(\.localDate)
+        recordDates(directDates)
+        recordDates(cachedHrvDaily.map(\.date))
+        recordDates(nonHrvDirectDates)
+
+        let orderedGroups: [WearableMetricGroupSummary] = WearableMetricGroupId.allCases.compactMap { gid in
+            groupMap[gid]?.toSummary()
+        }
+        let totalUnauthorized = orderedGroups.reduce(0) { $0 + $1.unauthorizedCount }
+        let totalDirectCount = orderedGroups
+            .filter { $0.destination == "direct" }
+            .reduce(0) { $0 + $1.writtenCount }
+
+        if totalFetchedSoFar == 0 && supplementOutput.pathBCount == 0 && pullOkCount == 0 && pullLastCloudError != nil {
             throw WearableProviderError.authFailed("OPPO 健康云暂未返回数据，请确认已在 OPPO 健康 App 开启健康云同步后重试")
         }
+
         let now = Date()
-        session.lastSyncAtMs = Int64(now.timeIntervalSince1970 * 1000)
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        cursorState.historyComplete = requiredDatasets.isSubset(of: cursorState.completedDatasets) && totalUnauthorized == 0
+        if cursorState.historyComplete && cursorState.lastFullSyncCompletedAtMs == nil {
+            cursorState.lastFullSyncCompletedAtMs = nowMs
+        }
+        stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+
+        let runReport = WearableSyncReport(
+            providerId: descriptor.id,
+            sourceName: descriptor.displayName,
+            syncedAtMs: nowMs,
+            historyComplete: cursorState.historyComplete,
+            earliestDate: earliestYmdInRun,
+            latestDate: latestYmdInRun,
+            totalWrittenToHealthKit: totalWrittenSoFar,
+            totalDirectSupplements: totalDirectCount,
+            totalUnauthorizedSkipped: totalUnauthorized,
+            lastRunWrittenCount: totalWrittenSoFar,
+            lastRunSupplementCount: supplementOutput.pathBCount,
+            groups: orderedGroups
+        )
+        let previousReport = forceFullHistory ? nil : stateStore.loadWearableSyncReport(providerId: descriptor.id)
+        let finalReport = WearableSyncReport.merging(
+            previous: previousReport,
+            currentRun: runReport,
+            resetHistory: forceFullHistory
+        )
+        stateStore.saveWearableSyncReport(finalReport, providerId: descriptor.id)
+
+        session.lastSyncAtMs = nowMs
         session.status = .connected
         try? store.saveSession(session)
         lastAutoPullAt = now
-        cachedSupplements = output
-        return output
+
+        await onProgress(WearableSyncProgress(
+            providerId: descriptor.id,
+            sourceName: descriptor.displayName,
+            phaseTitle: "OPPO 健康同步完成",
+            fractionCompleted: 1.0,
+            fetchedSoFar: totalFetchedSoFar,
+            writtenSoFar: totalWrittenSoFar
+        ))
+
+        let earliestDateObj: Date? = earliestNewlySyncedYmd.flatMap { ymd in
+            OppoPayloadParser.parseYmdStartMs(ymd).map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
+        }
+        return WearablePullSessionResult(
+            supplementOutput: supplementOutput,
+            report: finalReport,
+            earliestSyncedDate: earliestDateObj
+        )
     }
 
     // MARK: - Cloud Transport Helpers
@@ -1979,171 +3035,284 @@ final class OppoHealthProvider: WearableCloudProvider {
     private func fetchDailyPull(
         path: String,
         days: Int,
-        session: inout OppoStoredSession
-    ) async throws -> [[String: Any]] {
+        token: String,
+        tokenAuthId: String
+    ) async throws -> (items: [[String: Any]], okCount: Int, lastError: (Int, String)?) {
         var all: [[String: Any]] = []
+        var okCount = 0
+        var lastError: (Int, String)?
         for offset in 0..<days {
             let startMs = dayStartMs(daysAgo: offset)
             let endMs = startMs + 86_400_000 - 1
-            let resp = try await postCloud(
+            let resp = try await postCloudRaw(
                 path: path,
                 body: ["startTimestamp": startMs, "endTimestamp": endMs],
-                session: &session
+                token: token,
+                tokenAuthId: tokenAuthId
             )
+            if OppoPayloadParser.isApiOk(response: resp) {
+                okCount += 1
+            } else if let err = extractCloudError(resp) {
+                lastError = err
+            }
             all.append(contentsOf: OppoPayloadParser.extractRecords(from: resp["body"]))
         }
-        return all
+        return (all, okCount, lastError)
     }
 
-    private func fetchVersionedDetails(
-        versionPath: String,
+    private func fetchVersionBatchConcurrently(
         dataPath: String,
-        sinceMs: Int64,
-        queryFlag: Int? = nil,
-        detailField: String = "modifiedTimestamp",
-        session: inout OppoStoredSession
-    ) async throws -> [[String: Any]] {
-        let versions = try await fetchVersions(path: versionPath, sinceMs: sinceMs, session: &session)
-        guard !versions.isEmpty else { return [] }
-        var items: [[String: Any]] = []
-        for ver in versions.suffix(60) {
+        versions: [Int64],
+        detailField: String,
+        queryFlag: Int?,
+        token: String,
+        tokenAuthId: String,
+        maxConcurrency: Int
+    ) async throws -> (items: [[String: Any]], okCount: Int, lastError: (Int, String)?) {
+        guard !versions.isEmpty else { return ([], 0, nil) }
+        guard let url = URL(string: OppoHealthSigner.host + dataPath) else {
+            throw WearableProviderError.networkUnavailable
+        }
+
+        let requests: [(Int, URLRequest)] = versions.enumerated().compactMap { idx, ver in
             var body: [String: Any] = [detailField: ver]
             if let queryFlag { body["queryFlag"] = queryFlag }
-            let resp = try await postCloud(path: dataPath, body: body, session: &session)
-            items.append(contentsOf: OppoPayloadParser.extractRecords(from: resp["body"]))
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: body, options: []),
+                  let bodyStr = String(data: bodyData, encoding: .utf8) else {
+                return nil
+            }
+            let headers = OppoHealthSigner.buildSignedHeaders(
+                token: token,
+                tokenAuthId: tokenAuthId,
+                body: bodyStr
+            )
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.httpBody = bodyData
+            for (k, v) in headers {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            return (idx, req)
         }
-        return items
+
+        var packetsByIndex: [Int: Data] = [:]
+        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            var nextIdx = 0
+            let limit = max(1, min(maxConcurrency, requests.count))
+
+            func enqueueNext() {
+                guard nextIdx < requests.count else { return }
+                let (orderIndex, request) = requests[nextIdx]
+                nextIdx += 1
+                let sessionRef = self.urlSession
+                group.addTask {
+                    let (data, _) = try await sessionRef.data(for: request)
+                    return (orderIndex, data)
+                }
+            }
+
+            for _ in 0..<limit {
+                enqueueNext()
+            }
+
+            while let (orderIndex, data) = try await group.next() {
+                packetsByIndex[orderIndex] = data
+                enqueueNext()
+            }
+        }
+
+        var items: [[String: Any]] = []
+        var okCount = 0
+        var lastError: (Int, String)?
+        for idx in 0..<requests.count {
+            guard let data = packetsByIndex[idx],
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            if OppoPayloadParser.isTokenExpired(response: json) {
+                throw WearableProviderError.sessionExpired(sourceName: descriptor.displayName)
+            }
+            if OppoPayloadParser.isApiOk(response: json) {
+                okCount += 1
+            } else if let err = extractCloudError(json) {
+                lastError = err
+            }
+            items.append(contentsOf: OppoPayloadParser.extractRecords(from: json["body"]))
+        }
+        return (items, okCount, lastError)
     }
 
     private func fetchVersionedStats(
         versionPath: String,
         dataPath: String,
         sinceMs: Int64,
-        session: inout OppoStoredSession
-    ) async throws -> [[String: Any]] {
-        let versions = try await fetchVersions(path: versionPath, sinceMs: sinceMs, session: &session)
-        guard let minVer = versions.min(), let maxVer = versions.max() else { return [] }
-        let resp = try await postCloud(
-            path: dataPath,
-            body: [
-                "queryFlag": 0,
-                "startModifiedTimestamp": minVer,
-                "endModifiedTimestamp": maxVer,
-            ],
-            session: &session
+        includeQueryFlag: Bool = true,
+        token: String,
+        tokenAuthId: String
+    ) async throws -> (items: [[String: Any]], maxVersion: Int64?, okCount: Int, lastError: (Int, String)?) {
+        let verRes = try await fetchVersions(
+            path: versionPath,
+            sinceMs: sinceMs,
+            token: token,
+            tokenAuthId: tokenAuthId
         )
-        var records = OppoPayloadParser.extractRecords(from: resp["body"])
-        if !OppoPayloadParser.isApiOk(response: resp) || records.isEmpty {
-            // 部分统计接口仅接受 0/0 游标（与 cloud_mcp.py 对齐）
-            let fallbackResp = try await postCloud(
+        var okCount = verRes.okCount
+        var lastError = verRes.lastError
+        guard let minVer = verRes.versions.min(), let maxVer = verRes.versions.max() else {
+            return ([], nil, okCount, lastError)
+        }
+
+        var allItems: [[String: Any]] = []
+        var start = minVer
+        let end = maxVer
+        var zeroCursor = false
+
+        for _ in 0..<50 {
+            if !zeroCursor && start > end { break }
+            var body: [String: Any] = [
+                "startModifiedTimestamp": start,
+                "endModifiedTimestamp": zeroCursor ? 0 : end,
+            ]
+            if includeQueryFlag {
+                body["queryFlag"] = 0
+            }
+            let resp = try await postCloudRaw(
                 path: dataPath,
-                body: [
-                    "queryFlag": 0,
-                    "startModifiedTimestamp": 0,
-                    "endModifiedTimestamp": 0,
-                ],
-                session: &session
+                body: body,
+                token: token,
+                tokenAuthId: tokenAuthId
             )
-            records = OppoPayloadParser.extractRecords(from: fallbackResp["body"])
+            let isOk = OppoPayloadParser.isApiOk(response: resp)
+            if isOk {
+                okCount += 1
+            } else if let err = extractCloudError(resp) {
+                lastError = err
+            }
+
+            let page = OppoPayloadParser.extractRecords(from: resp["body"])
+            if (!isOk || page.isEmpty) && !zeroCursor && allItems.isEmpty {
+                // 部分统计接口仅接受 0/0 游标（与 cloud_mcp.py 对齐）
+                zeroCursor = true
+                start = 0
+                continue
+            }
+            allItems.append(contentsOf: page)
+
+            let bodyDict = resp["body"] as? [String: Any]
+            let hasMore = OppoPayloadParser.boolValue(bodyDict?["hasMore"])
+            if !hasMore || page.isEmpty { break }
+
+            let pageVersions: [Int64] = page.compactMap { row in
+                if let n = row["modifiedTimestamp"] as? Int64 { return n }
+                if let n = row["modifiedTimestamp"] as? NSNumber { return n.int64Value }
+                if let n = row["modifiedTime"] as? Int64 { return n }
+                if let n = row["modifiedTime"] as? NSNumber { return n.int64Value }
+                return nil
+            }
+            guard let maxPageVer = pageVersions.max(), maxPageVer + 1 > start else { break }
+            start = maxPageVer + 1
         }
-        return records
+
+        return (allItems, maxVer, okCount, lastError)
     }
 
-    private func fetchSleepDayStats(sinceMs: Int64, session: inout OppoStoredSession) async throws -> [[String: Any]] {
-        let allVersions = try await fetchVersions(
-            path: "v3/c2s/health/sleep/querySleepDayStatVersion",
-            sinceMs: 0,
-            session: &session
-        )
-        let recent = allVersions.filter { $0 >= sinceMs }
-        let targetVersions = recent.isEmpty ? Array(allVersions.suffix(35)) : Array(recent.suffix(35))
-        var items: [[String: Any]] = []
-        for ver in targetVersions {
-            let resp = try await postCloud(
-                path: "v5/c2s/health/sleep/querySleepDayStatData",
-                body: ["queryFlag": 1, "modifiedTimestamp": ver],
-                session: &session
-            )
-            items.append(contentsOf: OppoPayloadParser.extractRecords(from: resp["body"]))
-        }
-        return items
-    }
+    private func fetchSignedWeights(
+        ssoid: String,
+        token: String,
+        tokenAuthId: String
+    ) async throws -> (items: [[String: Any]], okCount: Int, lastError: (Int, String)?) {
+        var allItems: [[String: Any]] = []
+        var seenTs = Set<Int64>()
+        var cursor: Int64 = 0
+        var okCount = 0
+        var lastError: (Int, String)?
 
-    private func fetchWristTemperatureStats(session: inout OppoStoredSession) async throws -> [[String: Any]] {
-        let versions = try await fetchVersions(
-            path: "v4/c2s/health/wrist/temperature/queryWristTemperatureStatVersion",
-            sinceMs: 0,
-            session: &session
-        )
-        guard let minVer = versions.min(), let maxVer = versions.max() else { return [] }
-        let resp = try await postCloud(
-            path: "v5/c2s/health/wrist/temperature/pullStatVersionPageData",
-            body: [
-                "startModifiedTimestamp": minVer,
-                "endModifiedTimestamp": maxVer,
-            ],
-            session: &session
-        )
-        return OppoPayloadParser.extractRecords(from: resp["body"])
-    }
-
-    private func fetchSportStats(sinceMs: Int64, session: inout OppoStoredSession) async throws -> [[String: Any]] {
-        var versions: [Int64] = []
-        var cursor = sinceMs
         for _ in 0..<20 {
-            let resp = try await postCloud(
-                path: "v3/c2s/sport/data/querySportStatVersion",
-                body: ["modifiedTime": cursor, "queryFlag": 0],
-                session: &session
+            let resp = try await postCloudRaw(
+                path: "v1/c2s/health/weight/querySignedWeight",
+                body: [
+                    "userTagId": ssoid,
+                    "pageSize": 200,
+                    "modifiedTime": cursor,
+                    "order": 1,
+                ],
+                token: token,
+                tokenAuthId: tokenAuthId
             )
-            let page = OppoPayloadParser.extractVersionValues(from: resp["body"])
+            if OppoPayloadParser.isApiOk(response: resp) {
+                okCount += 1
+            } else if let err = extractCloudError(resp) {
+                lastError = err
+            }
+            let page = OppoPayloadParser.extractRecords(from: resp["body"])
             if page.isEmpty { break }
-            versions.append(contentsOf: page)
-            let maxVal = page.max() ?? cursor
-            let hasMore = (resp["body"] as? [String: Any])?["hasMore"] as? Bool ?? false
-            if maxVal <= cursor || !hasMore { break }
-            cursor = maxVal
+
+            var addedAny = false
+            var pageMaxModified: Int64 = cursor
+            for row in page {
+                let ts = OppoPayloadParser.normalizeEpochMs(
+                    row["measurementTime"] ?? row["dataCreatedTimestamp"] ?? row["modifiedTime"] ?? row["timestamp"]
+                ) ?? 0
+                if ts > 0 && !seenTs.contains(ts) {
+                    seenTs.insert(ts)
+                    allItems.append(row)
+                    addedAny = true
+                }
+                if let mod = (row["modifiedTime"] as? NSNumber)?.int64Value ?? (row["modifiedTimestamp"] as? NSNumber)?.int64Value,
+                   mod > pageMaxModified {
+                    pageMaxModified = mod
+                }
+            }
+            if page.count < 200 || !addedAny || pageMaxModified <= cursor {
+                break
+            }
+            cursor = pageMaxModified
         }
-        var items: [[String: Any]] = []
-        for ts in Set(versions).sorted().suffix(40) {
-            let resp = try await postCloud(
-                path: "v3/c2s/sport/data/querySportStatData",
-                body: ["modifiedTime": ts],
-                session: &session
-            )
-            items.append(contentsOf: OppoPayloadParser.extractRecords(from: resp["body"]))
-        }
-        return items
+        return (allItems, okCount, lastError)
     }
 
     private func fetchVersions(
         path: String,
         sinceMs: Int64,
-        session: inout OppoStoredSession
-    ) async throws -> [Int64] {
+        field: String = "modifiedTimestamp",
+        token: String,
+        tokenAuthId: String
+    ) async throws -> (versions: [Int64], okCount: Int, lastError: (Int, String)?) {
         var values: [Int64] = []
-        var cursor = sinceMs
-        for _ in 0..<20 {
-            let resp = try await postCloud(
+        var cursor = max(0, sinceMs)
+        var okCount = 0
+        var lastError: (Int, String)?
+
+        for _ in 0..<100 {
+            let resp = try await postCloudRaw(
                 path: path,
-                body: ["modifiedTimestamp": cursor, "queryFlag": 0],
-                session: &session
+                body: [field: cursor, "queryFlag": 0],
+                token: token,
+                tokenAuthId: tokenAuthId
             )
+            if OppoPayloadParser.isApiOk(response: resp) {
+                okCount += 1
+            } else if let err = extractCloudError(resp) {
+                lastError = err
+            }
             let page = OppoPayloadParser.extractVersionValues(from: resp["body"])
             if page.isEmpty { break }
             values.append(contentsOf: page)
             let maxVal = page.max() ?? cursor
-            let hasMore = (resp["body"] as? [String: Any])?["hasMore"] as? Bool ?? false
+            let bodyDict = resp["body"] as? [String: Any]
+            let hasMore = OppoPayloadParser.boolValue(bodyDict?["hasMore"])
             if maxVal <= cursor || !hasMore { break }
             cursor = maxVal
         }
-        return Array(Set(values)).sorted()
+        let filtered = Array(Set(values)).filter { sinceMs <= 0 ? $0 > 0 : $0 > sinceMs }.sorted()
+        return (filtered, okCount, lastError)
     }
 
-    private func postCloud(
+    private func postCloudRaw(
         path: String,
         body: [String: Any],
-        session: inout OppoStoredSession
+        token: String,
+        tokenAuthId: String
     ) async throws -> [String: Any] {
         guard let url = URL(string: OppoHealthSigner.host + path),
               let bodyData = try? JSONSerialization.data(withJSONObject: body, options: []),
@@ -2151,8 +3320,8 @@ final class OppoHealthProvider: WearableCloudProvider {
             throw WearableProviderError.networkUnavailable
         }
         let headers = OppoHealthSigner.buildSignedHeaders(
-            token: session.token,
-            tokenAuthId: session.tokenAuthId,
+            token: token,
+            tokenAuthId: tokenAuthId,
             body: bodyStr
         )
         var req = URLRequest(url: url)
@@ -2171,18 +3340,16 @@ final class OppoHealthProvider: WearableCloudProvider {
             return [:]
         }
         if OppoPayloadParser.isTokenExpired(response: json) {
-            session.status = .expired
-            try? store.saveSession(session)
             throw WearableProviderError.sessionExpired(sourceName: descriptor.displayName)
         }
-        if OppoPayloadParser.isApiOk(response: json) {
-            pullSuccessfulResponses += 1
-        } else {
-            let code = (json["errorCode"] as? NSNumber)?.intValue ?? -1
-            let msg = (json["message"] as? String) ?? (json["errorMsg"] as? String) ?? ""
-            pullLastCloudError = (code, msg)
-        }
         return json
+    }
+
+    private func extractCloudError(_ resp: [String: Any]) -> (Int, String)? {
+        guard !OppoPayloadParser.isApiOk(response: resp) else { return nil }
+        let code = (resp["errorCode"] as? NSNumber)?.intValue ?? -1
+        let msg = (resp["message"] as? String) ?? (resp["errorMsg"] as? String) ?? ""
+        return (code, msg)
     }
 
     private func dayStartMs(daysAgo: Int) -> Int64 {
@@ -2202,6 +3369,7 @@ final class OppoHealthProvider: WearableCloudProvider {
             date: existing.date,
             wristTempDelta: existing.wristTempDelta ?? incoming.wristTempDelta,
             breathingDisturbances: existing.breathingDisturbances ?? incoming.breathingDisturbances,
+            avgHrv: existing.avgHrv ?? incoming.avgHrv,
             provider: existing.provider,
             sourceName: existing.sourceName
         )

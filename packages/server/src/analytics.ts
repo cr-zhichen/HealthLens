@@ -689,6 +689,11 @@ export async function getHealthOverview(
 				avgHr: latest.avgHr,
 				minHr: latest.minHr,
 				avgHrv: latest.avgHrv,
+				...(latest.avgHrv !== null
+					? {
+							hrvMethod: latest.supplementOrigins.avgHrv ? "RMSSD" : "SDNN",
+						}
+					: {}),
 				wristTempDelta: latest.wristTempDelta,
 				respiratoryRate: latest.respiratoryRate,
 				breathingDisturbances: latest.breathingDisturbances,
@@ -739,19 +744,48 @@ export async function getHealthOverview(
 		};
 	};
 
-	// Heart & Autonomic
+	// Heart & Autonomic (SDNN 与 RMSSD 独立存储与基线计算，避免跨口径混算)
 	let heart: Record<string, unknown> | null = null;
 	if (allowed.has("heart") || allowed.has("vitals")) {
-		const hrvList = allowed.has("heart")
-			? (byMetric.get("hrv_sdnn") ?? [])
-			: [];
-		const hrvVals30 = hrvList
-			.map(primaryValue)
-			.filter((v): v is number => v !== null);
-		const hrvBaseline = computeStats(hrvVals30);
-		const hrvSeries7d = hrvList
-			.filter((r) => r.date >= start7d)
-			.map((r) => ({ date: r.date, value: primaryValue(r) }));
+		const buildHrvVariant = (
+			metricKey: "hrv_sdnn" | "hrv_rmssd",
+			method: "SDNN" | "RMSSD",
+		) => {
+			if (!allowed.has("heart")) return null;
+			const list = byMetric.get(metricKey) ?? [];
+			if (list.length === 0) return null;
+			const vals30 = list
+				.map(primaryValue)
+				.filter((v): v is number => v !== null);
+			const base = computeStats(vals30);
+			const series7d = list
+				.filter((r) => r.date >= start7d)
+				.map((r) => ({ date: r.date, value: primaryValue(r) }));
+			return {
+				method,
+				metric: metricKey,
+				latest: latestMetric(metricKey),
+				baseline30d:
+					base.p25 !== null && base.p75 !== null
+						? { low: base.p25, high: base.p75, mean: base.mean }
+						: null,
+				series7d,
+			};
+		};
+
+		const sdnnVariant = buildHrvVariant("hrv_sdnn", "SDNN");
+		const rmssdVariant = buildHrvVariant("hrv_rmssd", "RMSSD");
+		let defaultHrvMethod: "sdnn" | "rmssd" | null = null;
+		if (sdnnVariant && rmssdVariant) {
+			const sdnnDate = sdnnVariant.latest?.date ?? "";
+			const rmssdDate = rmssdVariant.latest?.date ?? "";
+			defaultHrvMethod = rmssdDate > sdnnDate ? "rmssd" : "sdnn";
+		} else if (sdnnVariant) {
+			defaultHrvMethod = "sdnn";
+		} else if (rmssdVariant) {
+			defaultHrvMethod = "rmssd";
+		}
+		const activeHrv = defaultHrvMethod === "rmssd" ? rmssdVariant : sdnnVariant;
 
 		const rhrList = allowed.has("heart")
 			? (byMetric.get("resting_heart_rate") ?? [])
@@ -772,7 +806,9 @@ export async function getHealthOverview(
 			.map((r) => ({ date: r.date, value: primaryValue(r) }));
 
 		heart = {
-			latestHrv: allowed.has("heart") ? latestMetric("hrv_sdnn") : null,
+			hrvMethod: activeHrv?.method ?? null,
+			defaultHrvMethod,
+			latestHrv: activeHrv?.latest ?? null,
 			latestRestingHr: allowed.has("heart")
 				? latestMetric("resting_heart_rate")
 				: null,
@@ -780,15 +816,16 @@ export async function getHealthOverview(
 			latestSpo2: allowed.has("vitals")
 				? latestMetric("oxygen_saturation")
 				: null,
-			hrvBaseline30d:
-				hrvBaseline.p25 !== null && hrvBaseline.p75 !== null
-					? {
-							low: hrvBaseline.p25,
-							high: hrvBaseline.p75,
-							mean: hrvBaseline.mean,
-						}
-					: null,
-			hrvSeries7d,
+			hrvBaseline30d: activeHrv?.baseline30d ?? null,
+			hrvSeries7d: activeHrv?.series7d ?? [],
+			...(sdnnVariant || rmssdVariant
+				? {
+						hrvVariants: {
+							...(sdnnVariant ? { sdnn: sdnnVariant } : {}),
+							...(rmssdVariant ? { rmssd: rmssdVariant } : {}),
+						},
+					}
+				: {}),
 			restingHrBaseline30d:
 				rhrBaseline.p25 !== null && rhrBaseline.p75 !== null
 					? {
@@ -1416,6 +1453,11 @@ export async function analyzeSleep(
 			avgHr: s.avgHr,
 			minHr: s.minHr,
 			avgHrv: s.avgHrv,
+			...(s.avgHrv !== null
+				? {
+						hrvMethod: s.supplementOrigins.avgHrv ? "RMSSD" : "SDNN",
+					}
+				: {}),
 			wristTempDelta: s.wristTempDelta,
 			respiratoryRate: s.respiratoryRate,
 			breathingDisturbances: s.breathingDisturbances,
@@ -1548,6 +1590,7 @@ export async function compareTrendsAndBaseline(
 	const allowed = new Set<CategoryId>(allowedCategories);
 	const defaultMetrics = [
 		"hrv_sdnn",
+		"hrv_rmssd",
 		"resting_heart_rate",
 		"sleep_duration",
 		"steps",
@@ -1557,7 +1600,8 @@ export async function compareTrendsAndBaseline(
 		const cat = metricCategoryOf(m);
 		return cat !== null && allowed.has(cat);
 	});
-	const metrics = opts.metrics?.length ? opts.metrics : defaultMetrics;
+	const usingDefaults = !opts.metrics?.length;
+	const metrics = usingDefaults ? defaultMetrics : (opts.metrics ?? []);
 
 	const denied = metrics.filter((m) => {
 		const cat = metricCategoryOf(m);
@@ -1591,6 +1635,15 @@ export async function compareTrendsAndBaseline(
 			)
 			.bind(user.id, metric, earliest, endDate)
 			.all<DailyRow>();
+
+		// 默认全量基线对比时，跳过完全无数据的 HRV 口径，避免单设备用户出现冗余空项
+		if (
+			usingDefaults &&
+			(metric === "hrv_sdnn" || metric === "hrv_rmssd") &&
+			results.length === 0
+		) {
+			continue;
+		}
 
 		const curRows = results.filter(
 			(r) => r.date >= curStart && r.date <= endDate,
