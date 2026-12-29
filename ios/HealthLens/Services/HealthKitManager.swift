@@ -156,7 +156,7 @@ final class HealthKitManager {
             throw HealthKitAccessError.databaseLocked
         }
 
-        let sampleTypes = HealthKitCatalog.readTypes(for: categories).compactMap { $0 as? HKSampleType }
+        let sampleTypes = HealthKitCatalog.queryableSampleTypes(for: categories)
         guard !sampleTypes.isEmpty else { return nil }
         let now = Date()
         let floorDate = Self.earliestValidHealthDate
