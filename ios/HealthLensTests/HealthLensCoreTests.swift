@@ -827,4 +827,90 @@ final class HealthLensCoreTests: XCTestCase {
             }
         }
     }
+
+    func testOppoCloudEnvelopeParsingAndIntervalClamping() throws {
+        // 1. extractRecords 支持自定义列表键与 recordList，且空壳元信息字典不误判为单条记录
+        let customKeyBody: [String: Any] = [
+            "heartRateDataList": [
+                ["dataCreatedTimestamp": 1_767_000_000, "heartRateValue": 72],
+            ],
+            "lastTimestamp": 1_767_000_000_000,
+        ]
+        let extractedCustom = OppoPayloadParser.extractRecords(from: customKeyBody)
+        XCTAssertEqual(extractedCustom.count, 1)
+
+        let recordListBody: [String: Any] = [
+            "recordList": [
+                ["startTimestamp": 1_767_000_000_000, "steps": 500],
+            ],
+        ]
+        XCTAssertEqual(OppoPayloadParser.extractRecords(from: recordListBody).count, 1)
+        XCTAssertTrue(OppoPayloadParser.extractRecords(from: ["hasMore": false, "lastTimestamp": 0]).isEmpty)
+
+        // 2. 心率 heartRateValue + 10 位 Unix 秒时间戳规范化
+        let hrRecs = OppoPayloadParser.parseHeartRates([
+            ["dataCreatedTimestamp": 1_767_000_000, "heartRateValue": 72, "heartRateType": 0],
+            ["dataCreatedTimestamp": 1_767_000_600, "heartRateValue": 58, "heartRateType": 1],
+        ])
+        XCTAssertEqual(hrRecs.count, 2)
+        XCTAssertEqual(hrRecs[0].identifier, .heartRate)
+        XCTAssertEqual(hrRecs[0].value, 72)
+        XCTAssertEqual(hrRecs[0].start.timeIntervalSince1970, 1_767_000_000, accuracy: 0.001)
+        XCTAssertEqual(hrRecs[1].identifier, .restingHeartRate)
+        XCTAssertEqual(hrRecs[1].value, 58)
+
+        // 3. 运动版本列表提取 modifiedTime 数组
+        let versions = OppoPayloadParser.extractVersionValues(from: [
+            "modifiedTime": [1_767_000_000_000, 1_767_003_600_000],
+        ])
+        XCTAssertEqual(versions, [1_767_000_000_000, 1_767_003_600_000])
+
+        // 4. 步数同一时间段多运动模式合并累加，保证唯一 syncIdentifier 且兼容 YYYYMMDD date 兜底
+        let mergedSteps = OppoPayloadParser.parseSteps([
+            [
+                "startTimestamp": 1_767_000_000_000,
+                "endTimestamp": 1_767_003_600_000,
+                "sportMode": 1,
+                "steps": 600,
+                "distance": 420,
+                "calories": 25_000,
+            ],
+            [
+                "startTimestamp": 1_767_000_000_000,
+                "endTimestamp": 1_767_003_600_000,
+                "sportMode": 2,
+                "steps": 400,
+                "distance": 300,
+                "calories": 20_000,
+            ],
+        ])
+        let stepOnly = mergedSteps.filter { $0.identifier == .stepCount }
+        XCTAssertEqual(stepOnly.count, 1)
+        XCTAssertEqual(stepOnly[0].value, 1000)
+        XCTAssertEqual(mergedSteps.first { $0.identifier == .distanceWalkingRunning }?.value, 720)
+        XCTAssertEqual(mergedSteps.first { $0.identifier == .activeEnergyBurned }?.value, 45.0)
+
+        let ymdSteps = OppoPayloadParser.parseSteps([["date": 20261229, "totalSteps": 5432]])
+        XCTAssertEqual(ymdSteps.first { $0.identifier == .stepCount }?.value, 5432)
+
+        // 5. 睡眠日统计兼容仅返回 YYYYMMDD + totalSleepTime，且同日保留最大总睡眠时长
+        let sleepRecs = OppoPayloadParser.parseSleep(
+            statusItems: [],
+            dayStatItems: [
+                ["date": 20261229, "totalSleepTime": 240, "totalDeepSleepTime": 60, "totalREMSleepTime": 60, "totalLightSleepTime": 120],
+                ["date": 20261229, "totalSleepTime": 420, "totalDeepSleepTime": 100, "totalREMSleepTime": 90, "totalLightSleepTime": 230],
+            ]
+        )
+        let totalMinutes = sleepRecs.reduce(0.0) { $0 + $1.end.timeIntervalSince($1.start) / 60.0 }
+        XCTAssertEqual(totalMinutes, 420, accuracy: 0.1)
+
+        // 6. HealthKit 写入时间窗口裁剪：当日 23:59:59 结束时间自动截断到 now，未来起点直接跳过
+        let now = Date(timeIntervalSince1970: 1_767_040_000)
+        let dayStart = now.addingTimeInterval(-36_000)
+        let dayEndFuture = now.addingTimeInterval(36_000)
+        let clamped = try XCTUnwrap(WearableHealthKitWriter.clampInterval(start: dayStart, end: dayEndFuture, now: now))
+        XCTAssertEqual(clamped.start, dayStart)
+        XCTAssertEqual(clamped.end, now)
+        XCTAssertNil(WearableHealthKitWriter.clampInterval(start: now.addingTimeInterval(120), end: now.addingTimeInterval(3600), now: now))
+    }
 }

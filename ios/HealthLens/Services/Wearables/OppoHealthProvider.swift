@@ -581,13 +581,40 @@ enum OppoPayloadParser {
         if let arr = body as? [[String: Any]] {
             return arr
         }
+        if let arr = body as? [Any] {
+            let dicts = arr.compactMap { $0 as? [String: Any] }
+            if !dicts.isEmpty { return dicts }
+        }
         guard let dict = body as? [String: Any] else { return [] }
-        for key in ["dataList", "list", "records", "tumbleRecordList", "sleepDataList", "sportRecordList"] {
+        for key in [
+            "dataList", "recordList", "resultList", "detailList",
+            "list", "records", "tumbleRecordList", "sleepDataList", "sportRecordList",
+        ] {
             if let arr = dict[key] as? [[String: Any]] {
                 return arr
             }
+            if let arr = dict[key] as? [Any] {
+                let dicts = arr.compactMap { $0 as? [String: Any] }
+                if !dicts.isEmpty { return dicts }
+            }
         }
-        if !dict.isEmpty {
+        // 兼容 OPPO pull*DetailData 返回任意自定义列表键（如 stepsDetailList / heartRateDataList）
+        var scanned: [[String: Any]] = []
+        for key in dict.keys.sorted() {
+            if let arr = dict[key] as? [[String: Any]] {
+                scanned.append(contentsOf: arr)
+            } else if let arr = dict[key] as? [Any] {
+                scanned.append(contentsOf: arr.compactMap { $0 as? [String: Any] })
+            }
+        }
+        if !scanned.isEmpty {
+            return scanned
+        }
+        let recordMarkers = [
+            "startTimestamp", "dataCreatedTimestamp", "measurementTime",
+            "timestamp", "date", "bedTime", "totalSleepTime",
+        ]
+        if recordMarkers.contains(where: { dict[$0] != nil }) {
             return [dict]
         }
         return []
@@ -598,7 +625,10 @@ enum OppoPayloadParser {
             return arr.compactMap(int64Value)
         }
         guard let dict = body as? [String: Any] else { return [] }
-        for key in ["modifiedTimestampList", "modifiedTimeList", "versionList", "dataList", "list"] {
+        for key in [
+            "modifiedTimestampList", "modifiedTime", "modifiedTimeList",
+            "versionList", "dataList", "recordList", "list",
+        ] {
             if let arr = dict[key] as? [Any] {
                 var out: [Int64] = []
                 for item in arr {
@@ -616,50 +646,113 @@ enum OppoPayloadParser {
         return []
     }
 
+    /// 规范化 OPPO 时间戳：10 位 Unix 秒（< 100_000_000_000）自动乘以 1000 转为毫秒。
+    static func normalizeEpochMs(_ raw: Any?) -> Int64? {
+        guard let rawVal = int64Value(raw), rawVal > 0 else { return nil }
+        return rawVal < 100_000_000_000 ? rawVal * 1000 : rawVal
+    }
+
+    /// 将 YYYYMMDD（数字/字符串）或 YYYY-MM-DD 解析为北京时间当日 00:00:00 毫秒时间戳。
+    static func parseYmdStartMs(_ raw: Any?) -> Int64? {
+        guard let raw else { return nil }
+        let s: String
+        if let n = raw as? Int {
+            s = String(n)
+        } else if let n = raw as? NSNumber {
+            s = String(n.int64Value)
+        } else if let str = raw as? String {
+            s = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            return nil
+        }
+        let digits = s.filter(\.isNumber)
+        guard digits.count == 8,
+              let y = Int(digits.prefix(4)),
+              let m = Int(digits.dropFirst(4).prefix(2)),
+              let d = Int(digits.suffix(2)) else {
+            return nil
+        }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        guard let dt = cal.date(from: DateComponents(year: y, month: m, day: d, hour: 0, minute: 0, second: 0)) else {
+            return nil
+        }
+        return Int64(dt.timeIntervalSince1970 * 1000)
+    }
+
     // MARK: - Path A Parsers
 
     static func parseSteps(_ items: [[String: Any]]) -> [WearableQuantityRecord] {
-        var out: [WearableQuantityRecord] = []
-        for item in items {
-            let startMs = int64Value(item["startTimestamp"] ?? item["startTime"] ?? item["dataCreatedTimestamp"]) ?? 0
-            guard startMs > 0 else { continue }
-            let endMs = max(startMs + 60_000, int64Value(item["endTimestamp"] ?? item["endTime"]) ?? (startMs + 60_000))
-            let start = Date(timeIntervalSince1970: Double(startMs) / 1000.0)
-            let end = Date(timeIntervalSince1970: Double(endMs) / 1000.0)
+        struct BucketKey: Hashable {
+            let startMs: Int64
+            let endMs: Int64
+        }
+        struct BucketAccum {
+            var steps: Double = 0
+            var distance: Double = 0
+            var kcal: Double = 0
+        }
 
-            if let steps = doubleValue(item["steps"] ?? item["stepCount"] ?? item["step"]), steps > 0 {
+        var buckets: [BucketKey: BucketAccum] = [:]
+        for item in items {
+            let startMs = normalizeEpochMs(item["startTimestamp"] ?? item["startTime"] ?? item["dataCreatedTimestamp"])
+                ?? parseYmdStartMs(item["date"])
+                ?? 0
+            guard startMs > 0 else { continue }
+            let defaultSpan: Int64 = item["date"] != nil && item["startTimestamp"] == nil ? 86_399_000 : 60_000
+            let rawEnd = normalizeEpochMs(item["endTimestamp"] ?? item["endTime"])
+            let endMs = max(startMs + 60_000, rawEnd ?? (startMs + defaultSpan))
+
+            let key = BucketKey(startMs: startMs, endMs: endMs)
+            var acc = buckets[key] ?? BucketAccum()
+            if let steps = doubleValue(item["steps"] ?? item["stepCount"] ?? item["step"] ?? item["totalSteps"]), steps > 0 {
+                acc.steps += steps
+            }
+            if let distM = doubleValue(item["distance"] ?? item["totalDistance"]), distM > 0 {
+                acc.distance += distM
+            }
+            // OPPO 步数明细中的 calories 单位为毫千卡（milli-kcal）
+            if let rawCal = doubleValue(item["calories"] ?? item["calorie"] ?? item["totalCalories"]), rawCal > 0 {
+                acc.kcal += rawCal / 1000.0
+            }
+            buckets[key] = acc
+        }
+
+        var out: [WearableQuantityRecord] = []
+        for key in buckets.keys.sorted(by: { $0.startMs < $1.startMs || ($0.startMs == $1.startMs && $0.endMs < $1.endMs) }) {
+            guard let acc = buckets[key] else { continue }
+            let start = Date(timeIntervalSince1970: Double(key.startMs) / 1000.0)
+            let end = Date(timeIntervalSince1970: Double(key.endMs) / 1000.0)
+
+            if acc.steps > 0 {
                 out.append(WearableQuantityRecord(
-                    syncIdentifier: "oppo:steps:\(startMs):\(endMs)",
+                    syncIdentifier: "oppo:steps:\(key.startMs):\(key.endMs)",
                     identifier: .stepCount,
-                    value: steps,
+                    value: acc.steps.rounded(),
                     unit: .count(),
                     start: start,
                     end: end
                 ))
             }
-            if let distM = doubleValue(item["distance"]), distM > 0 {
+            if acc.distance > 0 {
                 out.append(WearableQuantityRecord(
-                    syncIdentifier: "oppo:dist:\(startMs):\(endMs)",
+                    syncIdentifier: "oppo:dist:\(key.startMs):\(key.endMs)",
                     identifier: .distanceWalkingRunning,
-                    value: distM,
+                    value: (acc.distance * 10).rounded() / 10,
                     unit: .meter(),
                     start: start,
                     end: end
                 ))
             }
-            // OPPO 步数明细中的 calories 单位为毫千卡（milli-kcal）
-            if let rawCal = doubleValue(item["calories"] ?? item["calorie"]), rawCal > 0 {
-                let kcal = rawCal / 1000.0
-                if kcal > 0.01 {
-                    out.append(WearableQuantityRecord(
-                        syncIdentifier: "oppo:kcal:\(startMs):\(endMs)",
-                        identifier: .activeEnergyBurned,
-                        value: (kcal * 100).rounded() / 100,
-                        unit: .kilocalorie(),
-                        start: start,
-                        end: end
-                    ))
-                }
+            if acc.kcal > 0.01 {
+                out.append(WearableQuantityRecord(
+                    syncIdentifier: "oppo:kcal:\(key.startMs):\(key.endMs)",
+                    identifier: .activeEnergyBurned,
+                    value: (acc.kcal * 100).rounded() / 100,
+                    unit: .kilocalorie(),
+                    start: start,
+                    end: end
+                ))
             }
         }
         return out
@@ -668,29 +761,24 @@ enum OppoPayloadParser {
     static func parseHeartRates(_ items: [[String: Any]]) -> [WearableQuantityRecord] {
         let bpm = HKUnit.count().unitDivided(by: .minute())
         var out: [WearableQuantityRecord] = []
+        var seen = Set<String>()
         for item in items {
-            let tsMs = int64Value(item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["measurementTime"] ?? item["timestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["measurementTime"] ?? item["timestamp"]) ?? 0
             guard tsMs > 0 else { continue }
-            guard let hr = doubleValue(item["heartRate"] ?? item["hr"] ?? item["value"]), hr >= 25, hr <= 250 else { continue }
+            guard let hr = doubleValue(item["heartRateValue"] ?? item["heartRate"] ?? item["hr"] ?? item["value"]),
+                  hr >= 25, hr <= 250 else { continue }
             let hrType = intValue(item["heartRateType"]) ?? 0
             let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
-            if hrType == 1 {
-                out.append(WearableQuantityRecord(
-                    syncIdentifier: "oppo:rhr:\(tsMs)",
-                    identifier: .restingHeartRate,
-                    value: hr.rounded(),
-                    unit: bpm,
-                    start: date
-                ))
-            } else {
-                out.append(WearableQuantityRecord(
-                    syncIdentifier: "oppo:hr:\(tsMs)",
-                    identifier: .heartRate,
-                    value: hr.rounded(),
-                    unit: bpm,
-                    start: date
-                ))
-            }
+            let syncId = hrType == 1 ? "oppo:rhr:\(tsMs)" : "oppo:hr:\(tsMs)"
+            guard !seen.contains(syncId) else { continue }
+            seen.insert(syncId)
+            out.append(WearableQuantityRecord(
+                syncIdentifier: syncId,
+                identifier: hrType == 1 ? .restingHeartRate : .heartRate,
+                value: hr.rounded(),
+                unit: bpm,
+                start: date
+            ))
         }
         return out
     }
@@ -701,7 +789,9 @@ enum OppoPayloadParser {
         for item in items {
             guard let rhr = doubleValue(item["restHeartRate"] ?? item["restingHeartRate"] ?? item["avgRestHeartRate"]),
                   rhr >= 30, rhr <= 160 else { continue }
-            let tsMs = int64Value(item["startTimestamp"] ?? item["statTime"] ?? item["modifiedTimestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["startTimestamp"] ?? item["statTime"] ?? item["modifiedTimestamp"])
+                ?? parseYmdStartMs(item["date"])
+                ?? 0
             guard tsMs > 0 else { continue }
             let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
             out.append(WearableQuantityRecord(
@@ -721,7 +811,7 @@ enum OppoPayloadParser {
         let unit = HKUnit.secondUnit(with: .milli)
 
         for item in items {
-            let tsMs = int64Value(item["measurementTime"] ?? item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["timestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["measurementTime"] ?? item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["timestamp"]) ?? 0
             guard tsMs > 0, !seen.contains(tsMs) else { continue }
             guard let val = doubleValue(item["heartRateVarValue"] ?? item["hrv"] ?? item["sdnn"] ?? item["value"]),
                   val > 0, val < 500 else { continue }
@@ -738,7 +828,7 @@ enum OppoPayloadParser {
 
         // 部分 OPPO 手表将 HRV 嵌入 physical_mental_detail.dataList[].hrv 中
         for outer in physicalMentalItems {
-            let baseMs = int64Value(outer["startTimestamp"] ?? outer["modifiedTimestamp"]) ?? 0
+            let baseMs = normalizeEpochMs(outer["startTimestamp"] ?? outer["modifiedTimestamp"]) ?? 0
             guard baseMs > 0, let dataList = outer["dataList"] as? [[String: Any]] else { continue }
             for point in dataList {
                 guard let val = doubleValue(point["hrv"]), val > 0, val < 500 else { continue }
@@ -761,12 +851,14 @@ enum OppoPayloadParser {
 
     static func parseBloodOxygen(_ items: [[String: Any]]) -> [WearableQuantityRecord] {
         var out: [WearableQuantityRecord] = []
+        var seen = Set<Int64>()
         for item in items {
-            let tsMs = int64Value(item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["measurementTime"]) ?? 0
-            guard tsMs > 0 else { continue }
-            guard let raw = doubleValue(item["bloodOxygenSaturationValue"] ?? item["bloodOxygen"] ?? item["spo2"] ?? item["value"]) else { continue }
+            let tsMs = normalizeEpochMs(item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["measurementTime"]) ?? 0
+            guard tsMs > 0, !seen.contains(tsMs) else { continue }
+            guard let raw = doubleValue(item["bloodOxygenSaturationValue"] ?? item["bloodOxygenValue"] ?? item["bloodOxygen"] ?? item["spo2"] ?? item["value"]) else { continue }
             let fraction = raw > 1.0 ? (raw / 100.0) : raw
             guard fraction >= 0.50, fraction <= 1.00 else { continue }
+            seen.insert(tsMs)
             let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
             out.append(WearableQuantityRecord(
                 syncIdentifier: "oppo:spo2:\(tsMs)",
@@ -783,9 +875,9 @@ enum OppoPayloadParser {
         let unit = HKUnit.count().unitDivided(by: .minute())
         var out: [WearableQuantityRecord] = []
         for item in items {
-            let tsMs = int64Value(item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["measurementTime"]) ?? 0
+            let tsMs = normalizeEpochMs(item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["measurementTime"]) ?? 0
             guard tsMs > 0 else { continue }
-            guard let val = doubleValue(item["breathRate"] ?? item["respiratoryRate"] ?? item["value"]),
+            guard let val = doubleValue(item["breathRateValue"] ?? item["breathRate"] ?? item["respiratoryRate"] ?? item["value"]),
                   val >= 4, val <= 60 else { continue }
             let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
             out.append(WearableQuantityRecord(
@@ -802,10 +894,10 @@ enum OppoPayloadParser {
     static func parseBloodPressure(_ items: [[String: Any]]) -> [WearableBloodPressureRecord] {
         var out: [WearableBloodPressureRecord] = []
         for item in items {
-            let tsMs = int64Value(item["measurementTime"] ?? item["startTimestamp"] ?? item["dataCreatedTimestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["measurementTime"] ?? item["startTimestamp"] ?? item["dataCreatedTimestamp"]) ?? 0
             guard tsMs > 0 else { continue }
-            guard let sys = doubleValue(item["systolicPressure"] ?? item["sbp"] ?? item["systolic"]),
-                  let dia = doubleValue(item["diastolicPressure"] ?? item["dbp"] ?? item["diastolic"]),
+            guard let sys = doubleValue(item["systolicPressure"] ?? item["highPressure"] ?? item["systolicValue"] ?? item["sbp"] ?? item["systolic"]),
+                  let dia = doubleValue(item["diastolicPressure"] ?? item["lowPressure"] ?? item["diastolicValue"] ?? item["dbp"] ?? item["diastolic"]),
                   sys >= 50, sys <= 260, dia >= 30, dia <= 180 else { continue }
             out.append(WearableBloodPressureRecord(
                 syncIdentifier: "oppo:bp:\(tsMs)",
@@ -821,9 +913,9 @@ enum OppoPayloadParser {
         let mmolPerL = HKUnit.moleUnit(with: .milli, molarMass: HKUnitMolarMassBloodGlucose).unitDivided(by: .liter())
         var out: [WearableQuantityRecord] = []
         for item in items {
-            let tsMs = int64Value(item["measurementTime"] ?? item["startTimestamp"] ?? item["dataCreatedTimestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["measurementTime"] ?? item["startTimestamp"] ?? item["dataCreatedTimestamp"]) ?? 0
             guard tsMs > 0 else { continue }
-            guard let val = doubleValue(item["glucoseValue"] ?? item["bloodSugar"] ?? item["value"]),
+            guard let val = doubleValue(item["bloodGlucoseValue"] ?? item["glucoseValue"] ?? item["bloodSugarValue"] ?? item["bloodSugar"] ?? item["value"]),
                   val >= 1.0, val <= 40.0 else { continue }
             out.append(WearableQuantityRecord(
                 syncIdentifier: "oppo:glucose:\(tsMs)",
@@ -839,7 +931,7 @@ enum OppoPayloadParser {
     static func parseWeight(_ items: [[String: Any]]) -> [WearableQuantityRecord] {
         var out: [WearableQuantityRecord] = []
         for item in items {
-            let tsMs = int64Value(item["measurementTime"] ?? item["dataCreatedTimestamp"] ?? item["modifiedTime"] ?? item["timestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["measurementTime"] ?? item["dataCreatedTimestamp"] ?? item["modifiedTime"] ?? item["timestamp"]) ?? 0
             guard tsMs > 0 else { continue }
             let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
 
@@ -892,11 +984,13 @@ enum OppoPayloadParser {
         // 优先解析精细睡眠阶段明细
         for item in statusItems {
             let stages = (item["sleepStatusList"] as? [[String: Any]])
+                ?? (item["detailList"] as? [[String: Any]])
                 ?? (item["dataList"] as? [[String: Any]])
+                ?? (item["recordList"] as? [[String: Any]])
                 ?? [item]
             for seg in stages {
-                let startMs = int64Value(seg["startTimestamp"] ?? seg["startTime"] ?? seg["bedTime"]) ?? 0
-                let endMs = int64Value(seg["endTimestamp"] ?? seg["endTime"] ?? seg["wakeTime"]) ?? 0
+                let startMs = normalizeEpochMs(seg["startTimestamp"] ?? seg["startTime"] ?? seg["bedTime"] ?? seg["fallAsleepTime"]) ?? 0
+                let endMs = normalizeEpochMs(seg["endTimestamp"] ?? seg["endTime"] ?? seg["wakeTime"] ?? seg["wakeUpTime"]) ?? 0
                 guard startMs > 0, endMs > startMs else { continue }
                 let rawState = intValue(seg["sleepStatus"] ?? seg["sleepState"] ?? seg["status"] ?? seg["type"]) ?? 2
                 let hkStage = mapOppoSleepStage(rawState)
@@ -913,34 +1007,91 @@ enum OppoPayloadParser {
             }
         }
 
-        // 无阶段明细的天，回退使用每日睡眠统计（深睡/REM/浅睡/清醒分钟数）构造连续阶段分段
+        // 无阶段明细的天，回退使用每日睡眠统计（同日按最大总睡眠时长去重）构造连续阶段分段
+        struct SleepDaySummary {
+            let dayKey: String
+            let bedMs: Int64
+            let totalMin: Int
+            let deepMin: Int
+            let remMin: Int
+            let coreMin: Int
+            let awakeMin: Int
+        }
+        var bestByDay: [String: SleepDaySummary] = [:]
+
         for stat in dayStatItems {
-            let bedMs = int64Value(stat["bedTime"] ?? stat["fallAsleepTime"] ?? stat["startTimestamp"]) ?? 0
-            let wakeMs = int64Value(stat["wakeTime"] ?? stat["endTimestamp"]) ?? 0
-            let totalMin = intValue(stat["totalSleepTime"] ?? stat["asleepTime"]) ?? 0
-            guard bedMs > 0, totalMin > 0 else { continue }
-            let endDate = wakeMs > bedMs
-                ? Date(timeIntervalSince1970: Double(wakeMs) / 1000.0)
-                : Date(timeIntervalSince1970: Double(bedMs) / 1000.0 + Double(totalMin) * 60.0)
+            let rawTotal = intValue(stat["totalSleepTime"] ?? stat["asleepTime"] ?? stat["sleepDuration"]) ?? 0
+            let totalMin = rawTotal > 1440 ? (rawTotal / 60) : rawTotal
+            guard totalMin > 0 else { continue }
+
+            let explicitBed = normalizeEpochMs(
+                stat["bedTime"] ?? stat["fallAsleepTime"] ?? stat["sleepStartTime"]
+                    ?? stat["goToBedTime"] ?? stat["inBedTime"] ?? stat["startTimestamp"]
+            )
+            let explicitWake = normalizeEpochMs(
+                stat["wakeTime"] ?? stat["wakeUpTime"] ?? stat["sleepEndTime"]
+                    ?? stat["outBedTime"] ?? stat["endTimestamp"]
+            )
+            let dateStartMs = parseYmdStartMs(stat["date"])
+
+            let bedMs: Int64
+            let wakeMs: Int64
+            if let b = explicitBed {
+                bedMs = b
+                wakeMs = (explicitWake != nil && explicitWake! > b) ? explicitWake! : (b + Int64(totalMin) * 60_000)
+            } else if let w = explicitWake {
+                wakeMs = w
+                bedMs = w - Int64(totalMin) * 60_000
+            } else if let d0 = dateStartMs {
+                // 仅返回 YYYYMMDD + 各阶段分钟数时，默认以当日 07:30 为醒来时间反推入睡窗口
+                wakeMs = d0 + 7 * 3_600_000 + 30 * 60_000
+                bedMs = wakeMs - Int64(totalMin) * 60_000
+            } else {
+                continue
+            }
+
+            let endDate = Date(timeIntervalSince1970: Double(wakeMs) / 1000.0)
             let dayKey = fmt.string(from: endDate)
             if coveredDays.contains(dayKey) { continue }
 
-            let deepMin = max(0, intValue(stat["totalDeepSleepTime"] ?? stat["deepSleepTime"]) ?? 0)
-            let remMin = max(0, intValue(stat["totalREMSleepTime"] ?? stat["remSleepTime"]) ?? 0)
-            let awakeMin = max(0, intValue(stat["totalAwakeTime"] ?? stat["awakeTime"]) ?? 0)
-            let coreMin = max(0, (intValue(stat["totalLightSleepTime"] ?? stat["lightSleepTime"]) ?? (totalMin - deepMin - remMin)))
+            func normMin(_ raw: Int?) -> Int {
+                guard let v = raw, v > 0 else { return 0 }
+                return v > 1440 ? (v / 60) : v
+            }
+            let deepMin = normMin(intValue(stat["totalDeepSleepTime"] ?? stat["deepSleepTime"]))
+            let remMin = normMin(intValue(stat["totalREMSleepTime"] ?? stat["remSleepTime"]))
+            let awakeMin = normMin(intValue(stat["totalAwakeTime"] ?? stat["awakeTime"]))
+            let lightRaw = normMin(intValue(stat["totalLightSleepTime"] ?? stat["lightSleepTime"]))
+            let coreMin = lightRaw > 0 ? lightRaw : max(0, totalMin - deepMin - remMin)
 
-            var cursor = Date(timeIntervalSince1970: Double(bedMs) / 1000.0)
+            let candidate = SleepDaySummary(
+                dayKey: dayKey,
+                bedMs: bedMs,
+                totalMin: totalMin,
+                deepMin: deepMin,
+                remMin: remMin,
+                coreMin: coreMin,
+                awakeMin: awakeMin
+            )
+            if let existing = bestByDay[dayKey], existing.totalMin >= candidate.totalMin {
+                continue
+            }
+            bestByDay[dayKey] = candidate
+        }
+
+        for dayKey in bestByDay.keys.sorted() {
+            guard let summary = bestByDay[dayKey] else { continue }
+            var cursor = Date(timeIntervalSince1970: Double(summary.bedMs) / 1000.0)
             let blocks: [(HKCategoryValueSleepAnalysis, Int, String)] = [
-                (.asleepDeep, deepMin, "deep"),
-                (.asleepREM, remMin, "rem"),
-                (.asleepCore, coreMin, "core"),
-                (.awake, awakeMin, "awake"),
+                (.asleepDeep, summary.deepMin, "deep"),
+                (.asleepREM, summary.remMin, "rem"),
+                (.asleepCore, summary.coreMin, "core"),
+                (.awake, summary.awakeMin, "awake"),
             ]
             for (stage, mins, tag) in blocks where mins > 0 {
                 let next = cursor.addingTimeInterval(Double(mins) * 60.0)
                 out.append(WearableCategoryRecord(
-                    syncIdentifier: "oppo:sleep_stat:\(dayKey):\(tag):\(bedMs)",
+                    syncIdentifier: "oppo:sleep_stat:\(dayKey):\(tag)",
                     identifier: .sleepAnalysis,
                     value: stage.rawValue,
                     start: cursor,
@@ -956,9 +1107,9 @@ enum OppoPayloadParser {
     static func parseWorkouts(_ items: [[String: Any]]) -> [WearableWorkoutDraft] {
         var out: [WearableWorkoutDraft] = []
         for item in items {
-            let startMs = int64Value(item["startTimestamp"] ?? item["startTime"] ?? item["sportStartTime"]) ?? 0
+            let startMs = normalizeEpochMs(item["startTimestamp"] ?? item["startTime"] ?? item["sportStartTime"]) ?? 0
             let durSec = doubleValue(item["totalTime"] ?? item["duration"] ?? item["sportTime"]) ?? 0
-            let endMs = int64Value(item["endTimestamp"] ?? item["endTime"] ?? item["sportEndTime"])
+            let endMs = normalizeEpochMs(item["endTimestamp"] ?? item["endTime"] ?? item["sportEndTime"])
                 ?? (startMs + Int64(durSec * 1000))
             guard startMs > 0, endMs > startMs else { continue }
             let resolvedDur = durSec > 0 ? durSec : Double(endMs - startMs) / 1000.0
@@ -985,9 +1136,11 @@ enum OppoPayloadParser {
     static func parseCycle(_ items: [[String: Any]]) -> [WearableCategoryRecord] {
         var out: [WearableCategoryRecord] = []
         for item in items {
-            let startMs = int64Value(item["startTimestamp"] ?? item["menstrualStartTime"] ?? item["recordDate"]) ?? 0
+            let startMs = normalizeEpochMs(item["startTimestamp"] ?? item["menstrualStartTime"] ?? item["recordDate"])
+                ?? parseYmdStartMs(item["date"])
+                ?? 0
             guard startMs > 0 else { continue }
-            let endMs = max(startMs + 3600_000, int64Value(item["endTimestamp"] ?? item["menstrualEndTime"]) ?? (startMs + 3600_000))
+            let endMs = max(startMs + 3600_000, normalizeEpochMs(item["endTimestamp"] ?? item["menstrualEndTime"]) ?? (startMs + 3600_000))
             let flowValue: Int
             if #available(iOS 18.0, *) {
                 flowValue = HKCategoryValueVaginalBleeding.unspecified.rawValue
@@ -1016,7 +1169,7 @@ enum OppoPayloadParser {
         var readingsByDay: [String: [(tsMs: Int64, score: Double)]] = [:]
 
         for item in detailItems {
-            let tsMs = int64Value(item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["measurementTime"]) ?? 0
+            let tsMs = normalizeEpochMs(item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["measurementTime"]) ?? 0
             guard tsMs > 0 else { continue }
             guard let val = doubleValue(item["stressValue"] ?? item["stress"] ?? item["value"]),
                   val >= 1, val <= 100 else { continue }
@@ -1025,7 +1178,7 @@ enum OppoPayloadParser {
         }
 
         for outer in physicalMentalItems {
-            let baseMs = int64Value(outer["startTimestamp"] ?? outer["modifiedTimestamp"]) ?? 0
+            let baseMs = normalizeEpochMs(outer["startTimestamp"] ?? outer["modifiedTimestamp"]) ?? 0
             guard baseMs > 0, let dataList = outer["dataList"] as? [[String: Any]] else { continue }
             for point in dataList {
                 guard let val = doubleValue(point["stress"]), val >= 1, val <= 100 else { continue }
@@ -1091,7 +1244,9 @@ enum OppoPayloadParser {
         for stat in statItems {
             guard let avg = doubleValue(stat["avgStress"] ?? stat["averageStress"] ?? stat["stressAvg"]),
                   avg >= 1, avg <= 100 else { continue }
-            let tsMs = int64Value(stat["startTimestamp"] ?? stat["statTime"] ?? stat["modifiedTimestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(stat["startTimestamp"] ?? stat["statTime"] ?? stat["modifiedTimestamp"])
+                ?? parseYmdStartMs(stat["date"])
+                ?? 0
             guard tsMs > 0 else { continue }
             let day = fmt.string(from: Date(timeIntervalSince1970: Double(tsMs) / 1000.0))
             if dailyMap[day] != nil { continue }
@@ -1121,9 +1276,15 @@ enum OppoPayloadParser {
         let fmt = ymdFormatter()
         var rawEntries: [(day: String, val: Double)] = []
         for item in items {
-            let tsMs = int64Value(item["startTimestamp"] ?? item["statTime"] ?? item["dataCreatedTimestamp"] ?? item["modifiedTimestamp"]) ?? 0
+            let tsMs = normalizeEpochMs(item["startTimestamp"] ?? item["statTime"] ?? item["dataCreatedTimestamp"] ?? item["modifiedTimestamp"])
+                ?? parseYmdStartMs(item["date"])
+                ?? 0
             guard tsMs > 0 else { continue }
-            guard let raw = doubleValue(item["temperatureDelta"] ?? item["tempDelta"] ?? item["avgTemperature"] ?? item["temperature"] ?? item["value"]) else { continue }
+            guard let raw = doubleValue(
+                item["wristTemperatureValue"] ?? item["temperatureValue"] ?? item["temperatureDelta"]
+                    ?? item["tempDelta"] ?? item["avgWristTemperature"] ?? item["avgTemperature"]
+                    ?? item["wristTemperature"] ?? item["temperature"] ?? item["value"]
+            ) else { continue }
             let day = fmt.string(from: Date(timeIntervalSince1970: Double(tsMs) / 1000.0))
             rawEntries.append((day, raw))
         }
@@ -1394,6 +1555,8 @@ final class OppoHealthProvider: WearableCloudProvider {
     private let urlSession: URLSession
     private var lastAutoPullAt: Date?
     private var cachedSupplements: WearableSyncOutput?
+    private var pullSuccessfulResponses = 0
+    private var pullLastCloudError: (code: Int, message: String)?
 
     init(store: OppoKeychainSessionStore = OppoKeychainSessionStore()) {
         self.store = store
@@ -1466,6 +1629,8 @@ final class OppoHealthProvider: WearableCloudProvider {
         let clampedDays = max(1, min(30, days))
         let sinceMs = dayStartMs(daysAgo: clampedDays - 1)
         var output = WearableSyncOutput.empty(for: descriptor)
+        pullSuccessfulResponses = 0
+        pullLastCloudError = nil
 
         // 预先拉取 physical_mental_detail（可能同时包含 HRV 与压力数据）
         var physicalMentalItems: [[String: Any]] = []
@@ -1481,24 +1646,64 @@ final class OppoHealthProvider: WearableCloudProvider {
             }
         }
 
-        // 1. 活动与步数（Path A）
+        // 1. 活动与步数（Path A：优先按日明细，空时回退版本明细与日统计）
         if categories.contains(.activity) {
-            let stepItems = try await fetchDailyPull(
-                path: "v5/c2s/sport/steps/pullStepsDetailData",
-                days: clampedDays,
-                session: &session
-            )
-            output.quantityRecords.append(contentsOf: OppoPayloadParser.parseSteps(stepItems))
+            let stepItems = try await pullOptional(fallback: []) {
+                try await fetchDailyPull(
+                    path: "v5/c2s/sport/steps/pullStepsDetailData",
+                    days: clampedDays,
+                    session: &session
+                )
+            }
+            var parsedSteps = OppoPayloadParser.parseSteps(stepItems)
+            if parsedSteps.isEmpty {
+                let detailItems = try await pullOptional(fallback: []) {
+                    try await fetchVersionedDetails(
+                        versionPath: "v3/c2s/sport/steps/queryStepsDetailVersionList",
+                        dataPath: "v5/c2s/sport/steps/queryStepsDetailData",
+                        sinceMs: sinceMs,
+                        detailField: "modifiedTime",
+                        session: &session
+                    )
+                }
+                parsedSteps = OppoPayloadParser.parseSteps(detailItems)
+            }
+            if parsedSteps.isEmpty {
+                let statItems = try await pullOptional(fallback: []) {
+                    try await fetchVersionedStats(
+                        versionPath: "v2/c2s/sport/steps/queryStepsStatVersionList",
+                        dataPath: "v1/c2s/sport/steps/pullStatVersionPageData",
+                        sinceMs: sinceMs,
+                        session: &session
+                    )
+                }
+                parsedSteps = OppoPayloadParser.parseSteps(statItems)
+            }
+            output.quantityRecords.append(contentsOf: parsedSteps)
         }
 
         // 2. 心脏与心率（Path A + Path B）
         if categories.contains(.heart) {
-            let hrItems = try await fetchDailyPull(
-                path: "v5/c2s/health/heartRate/pullHeartRateDetailData",
-                days: clampedDays,
-                session: &session
-            )
-            output.quantityRecords.append(contentsOf: OppoPayloadParser.parseHeartRates(hrItems))
+            let hrItems = try await pullOptional(fallback: []) {
+                try await fetchDailyPull(
+                    path: "v5/c2s/health/heartRate/pullHeartRateDetailData",
+                    days: clampedDays,
+                    session: &session
+                )
+            }
+            var parsedHr = OppoPayloadParser.parseHeartRates(hrItems)
+            if parsedHr.isEmpty {
+                let hrDetail = try await pullOptional(fallback: []) {
+                    try await fetchVersionedDetails(
+                        versionPath: "v3/c2s/health/heartRate/queryHeartRateDetailVersionList",
+                        dataPath: "v5/c2s/health/heartRate/queryHeartRateDetailData",
+                        sinceMs: sinceMs,
+                        session: &session
+                    )
+                }
+                parsedHr = OppoPayloadParser.parseHeartRates(hrDetail)
+            }
+            output.quantityRecords.append(contentsOf: parsedHr)
 
             let hrStats = try await pullOptional(fallback: []) {
                 try await fetchVersionedStats(
@@ -1552,12 +1757,26 @@ final class OppoHealthProvider: WearableCloudProvider {
 
         // 3. 生命体征（Path A）
         if categories.contains(.vitals) {
-            let spo2Items = try await fetchDailyPull(
-                path: "v5/c2s/health/bloodOxygen/pullBloodOxygenDetailData",
-                days: clampedDays,
-                session: &session
-            )
-            output.quantityRecords.append(contentsOf: OppoPayloadParser.parseBloodOxygen(spo2Items))
+            let spo2Items = try await pullOptional(fallback: []) {
+                try await fetchDailyPull(
+                    path: "v5/c2s/health/bloodOxygen/pullBloodOxygenDetailData",
+                    days: clampedDays,
+                    session: &session
+                )
+            }
+            var parsedSpo2 = OppoPayloadParser.parseBloodOxygen(spo2Items)
+            if parsedSpo2.isEmpty {
+                let spo2Detail = try await pullOptional(fallback: []) {
+                    try await fetchVersionedDetails(
+                        versionPath: "v3/c2s/health/bloodOxygen/queryBloodOxygenDetailVersionList",
+                        dataPath: "v5/c2s/health/bloodOxygen/queryBloodOxygenDetailData",
+                        sinceMs: sinceMs,
+                        session: &session
+                    )
+                }
+                parsedSpo2 = OppoPayloadParser.parseBloodOxygen(spo2Detail)
+            }
+            output.quantityRecords.append(contentsOf: parsedSpo2)
 
             let rrItems = try await pullOptional(fallback: []) {
                 try await fetchVersionedDetails(
@@ -1590,7 +1809,7 @@ final class OppoHealthProvider: WearableCloudProvider {
             output.quantityRecords.append(contentsOf: OppoPayloadParser.parseBloodGlucose(bgItems))
         }
 
-        // 4. 睡眠与恢复（Path A 阶段 + Path B 腕温与鼾声/OSA）
+        // 4. 睡眠与恢复（Path A 阶段/日统计/睡眠统计 + Path B 腕温与鼾声/OSA）
         if categories.contains(.sleep) {
             let statusItems = try await pullOptional(fallback: []) {
                 try await fetchVersionedDetails(
@@ -1603,13 +1822,21 @@ final class OppoHealthProvider: WearableCloudProvider {
             let dayStatItems = try await pullOptional(fallback: []) {
                 try await fetchSleepDayStats(sinceMs: sinceMs, session: &session)
             }
+            let sleepStatItems = try await pullOptional(fallback: []) {
+                try await fetchVersionedStats(
+                    versionPath: "v3/c2s/health/sleep/querySleepStatVersionList",
+                    dataPath: "v5/c2s/health/sleep/pullStatVersionPageData",
+                    sinceMs: 0,
+                    session: &session
+                )
+            }
             output.categoryRecords.append(contentsOf: OppoPayloadParser.parseSleep(
                 statusItems: statusItems,
-                dayStatItems: dayStatItems
+                dayStatItems: dayStatItems + sleepStatItems
             ))
 
             let wristItems = try await pullOptional(fallback: []) {
-                try await fetchWristTemperatureStats(sinceMs: sinceMs, session: &session)
+                try await fetchWristTemperatureStats(session: &session)
             }
             let parsedWrist = OppoPayloadParser.parseWristTemperature(wristItems)
             output.supplementDailyMetrics.append(contentsOf: parsedWrist.daily)
@@ -1735,6 +1962,9 @@ final class OppoHealthProvider: WearableCloudProvider {
         guard session.status != .expired else {
             throw WearableProviderError.sessionExpired(sourceName: descriptor.displayName)
         }
+        if output.pathACount == 0 && output.pathBCount == 0 && pullSuccessfulResponses == 0 && pullLastCloudError != nil {
+            throw WearableProviderError.authFailed("OPPO 健康云暂未返回数据，请确认已在 OPPO 健康 App 开启健康云同步后重试")
+        }
         let now = Date()
         session.lastSyncAtMs = Int64(now.timeIntervalSince1970 * 1000)
         session.status = .connected
@@ -1770,13 +2000,14 @@ final class OppoHealthProvider: WearableCloudProvider {
         dataPath: String,
         sinceMs: Int64,
         queryFlag: Int? = nil,
+        detailField: String = "modifiedTimestamp",
         session: inout OppoStoredSession
     ) async throws -> [[String: Any]] {
         let versions = try await fetchVersions(path: versionPath, sinceMs: sinceMs, session: &session)
         guard !versions.isEmpty else { return [] }
         var items: [[String: Any]] = []
         for ver in versions.suffix(60) {
-            var body: [String: Any] = ["modifiedTimestamp": ver]
+            var body: [String: Any] = [detailField: ver]
             if let queryFlag { body["queryFlag"] = queryFlag }
             let resp = try await postCloud(path: dataPath, body: body, session: &session)
             items.append(contentsOf: OppoPayloadParser.extractRecords(from: resp["body"]))
@@ -1801,17 +2032,33 @@ final class OppoHealthProvider: WearableCloudProvider {
             ],
             session: &session
         )
-        return OppoPayloadParser.extractRecords(from: resp["body"])
+        var records = OppoPayloadParser.extractRecords(from: resp["body"])
+        if !OppoPayloadParser.isApiOk(response: resp) || records.isEmpty {
+            // 部分统计接口仅接受 0/0 游标（与 cloud_mcp.py 对齐）
+            let fallbackResp = try await postCloud(
+                path: dataPath,
+                body: [
+                    "queryFlag": 0,
+                    "startModifiedTimestamp": 0,
+                    "endModifiedTimestamp": 0,
+                ],
+                session: &session
+            )
+            records = OppoPayloadParser.extractRecords(from: fallbackResp["body"])
+        }
+        return records
     }
 
     private func fetchSleepDayStats(sinceMs: Int64, session: inout OppoStoredSession) async throws -> [[String: Any]] {
-        let versions = try await fetchVersions(
+        let allVersions = try await fetchVersions(
             path: "v3/c2s/health/sleep/querySleepDayStatVersion",
-            sinceMs: sinceMs,
+            sinceMs: 0,
             session: &session
         )
+        let recent = allVersions.filter { $0 >= sinceMs }
+        let targetVersions = recent.isEmpty ? Array(allVersions.suffix(35)) : Array(recent.suffix(35))
         var items: [[String: Any]] = []
-        for ver in versions.suffix(35) {
+        for ver in targetVersions {
             let resp = try await postCloud(
                 path: "v5/c2s/health/sleep/querySleepDayStatData",
                 body: ["queryFlag": 1, "modifiedTimestamp": ver],
@@ -1822,10 +2069,10 @@ final class OppoHealthProvider: WearableCloudProvider {
         return items
     }
 
-    private func fetchWristTemperatureStats(sinceMs: Int64, session: inout OppoStoredSession) async throws -> [[String: Any]] {
+    private func fetchWristTemperatureStats(session: inout OppoStoredSession) async throws -> [[String: Any]] {
         let versions = try await fetchVersions(
             path: "v4/c2s/health/wrist/temperature/queryWristTemperatureStatVersion",
-            sinceMs: sinceMs,
+            sinceMs: 0,
             session: &session
         )
         guard let minVer = versions.min(), let maxVer = versions.max() else { return [] }
@@ -1928,11 +2175,19 @@ final class OppoHealthProvider: WearableCloudProvider {
             try? store.saveSession(session)
             throw WearableProviderError.sessionExpired(sourceName: descriptor.displayName)
         }
+        if OppoPayloadParser.isApiOk(response: json) {
+            pullSuccessfulResponses += 1
+        } else {
+            let code = (json["errorCode"] as? NSNumber)?.intValue ?? -1
+            let msg = (json["message"] as? String) ?? (json["errorMsg"] as? String) ?? ""
+            pullLastCloudError = (code, msg)
+        }
         return json
     }
 
     private func dayStartMs(daysAgo: Int) -> Int64 {
-        let cal = Calendar.current
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
         let todayStart = cal.startOfDay(for: Date())
         let target = cal.date(byAdding: .day, value: -daysAgo, to: todayStart) ?? todayStart
         return Int64(target.timeIntervalSince1970 * 1000)
