@@ -524,6 +524,65 @@ final class SyncStateStore {
         set { defaults.set(newValue, forKey: prefix + "wearable_sleep_v2_cleaned") }
     }
 
+    var wearableStressOffsetV2Cleaned: Bool {
+        get { defaults.bool(forKey: prefix + "wearable_stress_offset_v2_cleaned") }
+        set { defaults.set(newValue, forKey: prefix + "wearable_stress_offset_v2_cleaned") }
+    }
+
+    var pendingWearableDeletedSampleIds: [String] {
+        get { defaults.stringArray(forKey: prefix + "pending_wearable_deleted_sample_ids") ?? [] }
+        set {
+            if newValue.isEmpty {
+                defaults.removeObject(forKey: prefix + "pending_wearable_deleted_sample_ids")
+            } else {
+                defaults.set(newValue, forKey: prefix + "pending_wearable_deleted_sample_ids")
+            }
+        }
+    }
+
+    /// 清理本地穿戴补充缓存、聚合指纹与离线待重试队列中旧版错误偏移产生的压力记录，返回待通知服务端清理的旧样本 ID。
+    func purgeCachedStressSupplements(providerId: String) -> [String] {
+        var removedSampleIds: [String] = []
+        if var cached = loadWearableCachedSupplements(providerId: providerId) {
+            removedSampleIds = cached.samples.filter { $0.type == "stress_reading" }.map(\.id)
+            cached.dailyMetrics.removeAll { $0.metric == "stress_score" }
+            cached.samples.removeAll { $0.type == "stress_reading" }
+            saveWearableCachedSupplements(cached, providerId: providerId)
+        }
+
+        var fp = aggregateFingerprints
+        let before = fp.count
+        fp = fp.filter { key, _ in !key.hasSuffix(":stress_score") }
+        if fp.count != before {
+            aggregateFingerprints = fp
+        }
+
+        let pending = loadPendingBatches()
+        if !pending.isEmpty {
+            let scrubbed = pending.map { batch in
+                SyncUploadBatch(
+                    batchId: batch.batchId,
+                    syncRequestId: batch.syncRequestId,
+                    categories: batch.categories,
+                    dailyMetrics: batch.dailyMetrics.filter { $0.metric != "stress_score" },
+                    hourlyMetrics: batch.hourlyMetrics,
+                    sleepSessions: batch.sleepSessions,
+                    workouts: batch.workouts,
+                    samples: batch.samples.filter { $0.type != "stress_reading" },
+                    medications: batch.medications,
+                    medicationLogs: batch.medicationLogs,
+                    deletedIds: batch.deletedIds,
+                    reconcileDates: batch.reconcileDates,
+                    workoutDetails: batch.workoutDetails,
+                    backfillProgress: batch.backfillProgress,
+                    backfillDone: batch.backfillDone
+                )
+            }
+            savePendingBatches(scrubbed)
+        }
+        return removedSampleIds
+    }
+
     func clearSleepAndHrvFingerprints() {
         var fp = aggregateFingerprints
         let before = fp.count

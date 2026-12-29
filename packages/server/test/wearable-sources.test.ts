@@ -780,4 +780,155 @@ describe("Third-party wearable sources & unified attribution", () => {
 		assert.equal(sdnnCmp?.currentMean, 64);
 		assert.equal(rmssdCmp?.currentMean, 37);
 	});
+
+	it("purges drifted third-party stress rows in schema v9 and drops future timestamps at upload boundary", async () => {
+		const db = createSqliteD1();
+		await db
+			.prepare(
+				`CREATE TABLE IF NOT EXISTS schema_migrations (
+					version INTEGER PRIMARY KEY,
+					applied_at INTEGER NOT NULL
+				)`,
+			)
+			.run();
+		for (const m of MIGRATIONS) {
+			if (m.version >= 9) continue;
+			await db.batch([
+				...m.statements.map((sql) => db.prepare(sql)),
+				db
+					.prepare(
+						"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+					)
+					.bind(m.version, Date.now()),
+			]);
+		}
+
+		const now = Date.now();
+		await db
+			.prepare(
+				`INSERT INTO users (id, username, password_hash, must_change_password, created_at, updated_at)
+				 VALUES ('u9', 'mig_v9_user', 'hash', 0, ?, ?)`,
+			)
+			.bind(now, now)
+			.run();
+		await db
+			.prepare(
+				`INSERT INTO metric_daily (user_id, date, metric, category, unit, avg_value, latest_value, sample_count, updated_at, source_provider, source_name)
+				 VALUES
+				   ('u9', '2027-07-04', 'stress_score', 'mindfulness', '分', 66, 66, 1, ?, 'oppo', 'OPPO 健康'),
+				   ('u9', '2026-12-29', 'hrv_rmssd', 'heart', 'ms', 39, 39, 5, ?, 'oppo', 'OPPO 健康')`,
+			)
+			.bind(now, now)
+			.run();
+		await db
+			.prepare(
+				`INSERT INTO health_samples (id, user_id, category, type, start_at, end_at, local_date, value_num, value_text, unit, source_name, source_provider, payload_json, updated_at)
+				 VALUES
+				   ('oppo_stress_future', 'u9', 'mindfulness', 'stress_reading', 1814675400000, 1814675400000, '2027-07-04', 66, '偏高', '分', 'OPPO 健康', 'oppo', '{}', ?),
+				   ('oppo_osa_ok', 'u9', 'sleep', 'snore_osa_summary', 1798473600000, 1798473600000, '2026-12-29', 2.1, 'low', '次/时', 'OPPO 健康', 'oppo', '{}', ?)`,
+			)
+			.bind(now, now)
+			.run();
+
+		await ensureSchema(db);
+
+		const remainingMetrics = (
+			await db
+				.prepare("SELECT metric, date FROM metric_daily WHERE user_id = 'u9'")
+				.all<{ metric: string; date: string }>()
+		).results;
+		assert.deepEqual(remainingMetrics, [
+			{ metric: "hrv_rmssd", date: "2026-12-29" },
+		]);
+
+		const remainingSamples = (
+			await db
+				.prepare("SELECT id FROM health_samples WHERE user_id = 'u9'")
+				.all<{ id: string }>()
+		).results;
+		assert.deepEqual(remainingSamples, [{ id: "oppo_osa_ok" }]);
+
+		// Upload boundary must ignore future-dated daily metrics and future-timestamped samples
+		const h = createTestHarness();
+		const user = await createSignedInUser(h, "future_guard_user");
+		const dev = await pairDevice(h, user.cookie);
+		const today = new Intl.DateTimeFormat("en-CA", {
+			timeZone: "Asia/Shanghai",
+		}).format(new Date());
+		const nowMs = Date.now();
+		const futureMs = nowMs + 3 * 3600_000;
+
+		const uploadRes = await h.fetchWorker("/api/sync/upload", {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${dev.deviceToken}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				batchId: "future-guard-batch-1",
+				categories: ["mindfulness"],
+				dailyMetrics: [
+					{
+						date: today,
+						metric: "stress_score",
+						category: "mindfulness",
+						unit: "分",
+						avg: 42,
+						latest: 42,
+						sampleCount: 3,
+						sourceProvider: "oppo",
+						sourceName: "OPPO 健康",
+					},
+					{
+						date: "2099-01-01",
+						metric: "stress_score",
+						category: "mindfulness",
+						unit: "分",
+						avg: 88,
+						latest: 88,
+						sampleCount: 1,
+						sourceProvider: "oppo",
+						sourceName: "OPPO 健康",
+					},
+				],
+				samples: [
+					{
+						id: "oppo_stress_valid",
+						category: "mindfulness",
+						type: "stress_reading",
+						startAt: nowMs - 600_000,
+						endAt: nowMs - 600_000,
+						localDate: today,
+						valueNum: 42,
+						valueText: "正常",
+						unit: "分",
+						sourceName: "OPPO 健康",
+						sourceProvider: "oppo",
+					},
+					{
+						id: "oppo_stress_future_3h",
+						category: "mindfulness",
+						type: "stress_reading",
+						startAt: futureMs,
+						endAt: futureMs,
+						localDate: today,
+						valueNum: 88,
+						valueText: "较高",
+						unit: "分",
+						sourceName: "OPPO 健康",
+						sourceProvider: "oppo",
+					},
+				],
+			}),
+		});
+		assert.equal(uploadRes.status, 200);
+		const mcpPath = await createConnector(h, user.cookie, ["mindfulness"]);
+		const records = (await callMcpTool(h, mcpPath, "query_health_records", {
+			days: 7,
+		})) as { records: Array<{ id: string }> };
+		assert.deepEqual(
+			records.records.map((r) => r.id),
+			["oppo_stress_valid"],
+		);
+	});
 });

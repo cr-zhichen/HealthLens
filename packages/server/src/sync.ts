@@ -273,6 +273,8 @@ export async function handleSyncUpload(
 	}
 	const payload = parsed.data;
 	const now = Date.now();
+	const maxAllowedEpochMs = now + 15 * 60_000;
+	const maxAllowedLocalDate = localDateInTimezone(now + 26 * 3_600_000, "UTC");
 
 	// 批次幂等：网络重试同一个 batchId 时直接返回成功，不重复写入
 	const existingBatch = await env.DB.prepare(
@@ -422,6 +424,7 @@ export async function handleSyncUpload(
 		{ item: z.infer<typeof DailyMetricInput>; cat: CategoryId }
 	>();
 	for (const m of payload.dailyMetrics) {
+		if (m.date > maxAllowedLocalDate) continue;
 		const cat =
 			(m.category && isCategoryId(m.category) ? m.category : null) ??
 			metricCategoryOf(m.metric);
@@ -1054,6 +1057,12 @@ export async function handleSyncUpload(
 	const dedupSamples = new Map<string, z.infer<typeof HealthSampleInput>>();
 	for (const sample of payload.samples) {
 		if (!isCategoryId(sample.category)) continue;
+		if (
+			sample.startAt > maxAllowedEpochMs ||
+			sample.localDate > maxAllowedLocalDate
+		) {
+			continue;
+		}
 		dedupSamples.set(sample.id, sample);
 	}
 	const changedSamples: Array<z.infer<typeof HealthSampleInput>> = [];
@@ -1359,8 +1368,11 @@ export async function handleSyncUpload(
 		}
 	}
 
-	// 6. 删除同步（tombstone）：仅对库中仍存活的记录执行软删除并计入实际删除数
-	const uniqueDelIds = [...new Set(payload.deletedIds)];
+	// 6. 删除同步（tombstone）：仅对库中仍存活且不在本批次新写入集合中的记录执行软删除
+	const uniqueDelIds = [...new Set(payload.deletedIds)].filter(
+		(id) =>
+			!dedupSamples.has(id) && !dedupWorkouts.has(id) && !dedupMedLogs.has(id),
+	);
 	const effectiveDeletedIds: string[] = [];
 	if (uniqueDelIds.length > 0) {
 		const activeWorkoutIds = new Set<string>();

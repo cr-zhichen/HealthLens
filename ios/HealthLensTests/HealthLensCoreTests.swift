@@ -661,25 +661,42 @@ final class HealthLensCoreTests: XCTestCase {
         ])
         XCTAssertEqual(spo2Recs.first?.value, 0.98)
 
-        // physical_mental_detail 内嵌 HRV 与压力兜底解析
+        // physical_mental_detail 内嵌 HRV 与压力兜底解析（startTimeOffset 单位为毫秒：1_800_000 = 30 分钟）
+        let pmBaseMs: Int64 = 1_767_000_000_000
         let pmItems: [[String: Any]] = [
             [
-                "startTimestamp": 1_767_000_000_000,
+                "startTimestamp": pmBaseMs,
                 "dataList": [
                     ["startTimeOffset": 0, "hrv": 52, "stress": 45],
-                    ["startTimeOffset": 300, "hrv": 60, "stress": 65],
+                    ["startTimeOffset": 1_800_000, "hrv": 60, "stress": 65],
                 ],
             ],
         ]
         let hrvRecs = OppoPayloadParser.parseHrv([], physicalMentalItems: pmItems)
         XCTAssertEqual(hrvRecs.count, 2)
         XCTAssertEqual(hrvRecs[0].value, 52)
-        let stressParsed = OppoPayloadParser.parseStress(detailItems: [], statItems: [], physicalMentalItems: pmItems)
+        XCTAssertEqual(
+            hrvRecs[1].start.timeIntervalSince1970,
+            Double(pmBaseMs + 1_800_000) / 1000.0,
+            accuracy: 0.001
+        )
+        let stressParsed = OppoPayloadParser.parseStress(
+            detailItems: [
+                // 与 physical_mental_detail 相同时间戳的读数应按时间戳去重，不双计
+                ["dataCreatedTimestamp": pmBaseMs, "stressValue": 45],
+                // 超过当前时间 +15 分钟的异常未来时间戳应被丢弃
+                ["dataCreatedTimestamp": Int64(Date().timeIntervalSince1970 * 1000) + 3_600_000, "stressValue": 99],
+            ],
+            statItems: [],
+            physicalMentalItems: pmItems
+        )
         XCTAssertEqual(stressParsed.daily.count, 1)
         XCTAssertEqual(stressParsed.daily[0].metric, "stress_score")
+        XCTAssertEqual(stressParsed.daily[0].sampleCount, 2)
         XCTAssertEqual(stressParsed.daily[0].avg, 55)
         XCTAssertEqual(stressParsed.daily[0].sourceProvider, "oppo")
         XCTAssertEqual(stressParsed.daily[0].sourceName, "OPPO 健康")
+        XCTAssertEqual(stressParsed.samples.map(\.startAt).sorted(), [pmBaseMs, pmBaseMs + 1_800_000])
 
         // 腕温绝对值 -> 相对个人均值温差
         let wristParsed = OppoPayloadParser.parseWristTemperature([
@@ -1177,5 +1194,39 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertEqual(replaced.totalWrittenToHealthKit, 6_200)
         XCTAssertEqual(replaced.earliestDate, "2024-06-01")
         XCTAssertTrue(replaced.historyComplete)
+
+        // 清理本地缓存中的漂移压力数据应仅移除 stress_score/stress_reading，保留 hrv_rmssd 与 snore_osa_summary
+        let suiteName = "healthlens.test.stresspurge.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+        let store = SyncStateStore(defaults: testDefaults)
+        store.saveWearableCachedSupplements(
+            WearableCachedSupplements(
+                providerId: "oppo",
+                sourceName: "OPPO 健康",
+                dailyMetrics: [
+                    DailyMetricPayload(date: "2027-07-04", metric: "stress_score", category: "mindfulness", unit: "分", sum: nil, avg: 66, min: 66, max: 66, latest: 66, sampleCount: 1, sourceProvider: "oppo", sourceName: "OPPO 健康"),
+                    DailyMetricPayload(date: "2026-12-29", metric: "hrv_rmssd", category: "heart", unit: "ms", sum: nil, avg: 39, min: 35, max: 43, latest: 39, sampleCount: 5, sourceProvider: "oppo", sourceName: "OPPO 健康"),
+                ],
+                sleepFields: [:],
+                samples: [
+                    HealthSamplePayload(id: "oppo_stress_1814675400000", category: "mindfulness", type: "stress_reading", startAt: 1_814_675_400_000, endAt: 1_814_675_400_000, localDate: "2027-07-04", valueNum: 66, valueNum2: nil, valueText: "偏高", unit: "分", sourceName: "OPPO 健康", sourceProvider: "oppo"),
+                    HealthSamplePayload(id: "oppo_osa_1", category: "sleep", type: "snore_osa_summary", startAt: 1_798_473_600_000, endAt: 1_798_473_600_000, localDate: "2026-12-29", valueNum: 2.1, valueNum2: 12, valueText: "low", unit: "次/时", sourceName: "OPPO 健康", sourceProvider: "oppo"),
+                ]
+            ),
+            providerId: "oppo"
+        )
+        store.mergeAggregateFingerprints([
+            "d:2026-12-29:stress_score": "fp_stress",
+            "d:2026-12-29:hrv_rmssd": "fp_hrv",
+        ])
+
+        let removedIds = store.purgeCachedStressSupplements(providerId: "oppo")
+        XCTAssertEqual(removedIds, ["oppo_stress_1814675400000"])
+        let remainingCache = store.loadWearableCachedSupplements(providerId: "oppo")
+        XCTAssertEqual(remainingCache?.dailyMetrics.map(\.metric), ["hrv_rmssd"])
+        XCTAssertEqual(remainingCache?.samples.map(\.id), ["oppo_osa_1"])
+        XCTAssertNil(store.aggregateFingerprints["d:2026-12-29:stress_score"])
+        XCTAssertEqual(store.aggregateFingerprints["d:2026-12-29:hrv_rmssd"], "fp_hrv")
     }
 }

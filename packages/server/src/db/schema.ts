@@ -563,6 +563,13 @@ export const MIGRATIONS: readonly Migration[] = [
 			`DELETE FROM metric_daily WHERE metric = 'hrv_sdnn' AND source_provider IS NOT NULL`,
 		],
 	},
+	{
+		version: 9,
+		statements: [
+			`DELETE FROM metric_daily WHERE metric = 'stress_score' AND source_provider IS NOT NULL`,
+			`DELETE FROM health_samples WHERE type = 'stress_reading' AND source_provider IS NOT NULL`,
+		],
+	},
 ];
 
 const initialized = new WeakMap<D1Database, Promise<void>>();
