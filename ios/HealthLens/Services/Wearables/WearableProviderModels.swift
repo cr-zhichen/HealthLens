@@ -490,6 +490,7 @@ protocol WearableCloudProvider: AnyObject {
     func resetHistoryCursors()
     func resetHrvCursors()
     func resetSleepCursors()
+    func resetStressCursors()
     func pullData(
         categories: Set<HealthCategory>,
         recentDays: Int,

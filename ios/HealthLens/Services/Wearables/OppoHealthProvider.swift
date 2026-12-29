@@ -851,10 +851,11 @@ enum OppoPayloadParser {
     ) -> [WearableQuantityRecord] {
         var out: [WearableQuantityRecord] = []
         let unit = HKUnit.secondUnit(with: .milli)
+        let nowMaxMs = Int64(Date().timeIntervalSince1970 * 1000) + 15 * 60_000
 
         for item in items {
             let tsMs = normalizeEpochMs(item["measurementTime"] ?? item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["timestamp"]) ?? 0
-            guard tsMs > 0, !seenTimestamps.contains(tsMs) else { continue }
+            guard tsMs > 0, tsMs <= nowMaxMs, !seenTimestamps.contains(tsMs) else { continue }
             guard let val = doubleValue(item["heartRateVarValue"] ?? item["hrv"] ?? item["sdnn"] ?? item["value"]),
                   val > 0, val < 500 else { continue }
             seenTimestamps.insert(tsMs)
@@ -868,15 +869,16 @@ enum OppoPayloadParser {
             ))
         }
 
-        // 部分 OPPO 手表将 HRV 嵌入 physical_mental_detail.dataList[].hrv 中
+        // 部分 OPPO 手表将 HRV 嵌入 physical_mental_detail.dataList[].hrv 中（startTimeOffset 单位为毫秒）
         for outer in physicalMentalItems {
             let baseMs = normalizeEpochMs(outer["startTimestamp"] ?? outer["modifiedTimestamp"]) ?? 0
             guard baseMs > 0, let dataList = outer["dataList"] as? [[String: Any]] else { continue }
             for point in dataList {
                 guard let val = doubleValue(point["hrv"]), val > 0, val < 500 else { continue }
-                let offsetSec = int64Value(point["startTimeOffset"]) ?? 0
-                let tsMs = baseMs + offsetSec * 1000
-                guard !seenTimestamps.contains(tsMs) else { continue }
+                let offsetMs = int64Value(point["startTimeOffset"]) ?? 0
+                guard offsetMs >= 0 else { continue }
+                let tsMs = baseMs + offsetMs
+                guard tsMs <= nowMaxMs, !seenTimestamps.contains(tsMs) else { continue }
                 seenTimestamps.insert(tsMs)
                 let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
                 out.append(WearableQuantityRecord(
@@ -1323,24 +1325,31 @@ enum OppoPayloadParser {
         physicalMentalItems: [[String: Any]] = []
     ) -> (daily: [DailyMetricPayload], samples: [HealthSamplePayload]) {
         let fmt = ymdFormatter()
+        let nowMaxMs = Int64(Date().timeIntervalSince1970 * 1000) + 15 * 60_000
+        var seenTimestamps = Set<Int64>()
         var readingsByDay: [String: [(tsMs: Int64, score: Double)]] = [:]
 
         for item in detailItems {
             let tsMs = normalizeEpochMs(item["dataCreatedTimestamp"] ?? item["startTimestamp"] ?? item["measurementTime"]) ?? 0
-            guard tsMs > 0 else { continue }
+            guard tsMs > 0, tsMs <= nowMaxMs, !seenTimestamps.contains(tsMs) else { continue }
             guard let val = doubleValue(item["stressValue"] ?? item["stress"] ?? item["value"]),
                   val >= 1, val <= 100 else { continue }
+            seenTimestamps.insert(tsMs)
             let day = fmt.string(from: Date(timeIntervalSince1970: Double(tsMs) / 1000.0))
             readingsByDay[day, default: []].append((tsMs, val))
         }
 
+        // physical_mental_detail.dataList[].startTimeOffset 单位为毫秒，且与 stress_detail 按时间戳去重
         for outer in physicalMentalItems {
             let baseMs = normalizeEpochMs(outer["startTimestamp"] ?? outer["modifiedTimestamp"]) ?? 0
             guard baseMs > 0, let dataList = outer["dataList"] as? [[String: Any]] else { continue }
             for point in dataList {
                 guard let val = doubleValue(point["stress"]), val >= 1, val <= 100 else { continue }
-                let offsetSec = int64Value(point["startTimeOffset"]) ?? 0
-                let tsMs = baseMs + offsetSec * 1000
+                let offsetMs = int64Value(point["startTimeOffset"]) ?? 0
+                guard offsetMs >= 0 else { continue }
+                let tsMs = baseMs + offsetMs
+                guard tsMs <= nowMaxMs, !seenTimestamps.contains(tsMs) else { continue }
+                seenTimestamps.insert(tsMs)
                 let day = fmt.string(from: Date(timeIntervalSince1970: Double(tsMs) / 1000.0))
                 readingsByDay[day, default: []].append((tsMs, val))
             }
@@ -1780,6 +1789,17 @@ final class OppoHealthProvider: WearableCloudProvider {
             cursorState.completedDatasets.remove(key)
         }
         cursorState.coveredSleepDays.removeAll()
+        cursorState.historyComplete = false
+        stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
+        lastAutoPullAt = nil
+    }
+
+    func resetStressCursors() {
+        var cursorState = stateStore.loadWearableCursorState(providerId: descriptor.id)
+        for key in ["stress_detail", "stress_stat", "physical_mental_detail"] {
+            cursorState.versionWatermarks.removeValue(forKey: key)
+            cursorState.completedDatasets.remove(key)
+        }
         cursorState.historyComplete = false
         stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
         lastAutoPullAt = nil

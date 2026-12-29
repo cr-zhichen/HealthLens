@@ -415,7 +415,7 @@ struct SyncUploadBatch: Codable {
     let samples: [HealthSamplePayload]
     let medications: [MedicationPayload]
     let medicationLogs: [MedicationLogPayload]
-    let deletedIds: [String]
+    var deletedIds: [String]
     let reconcileDates: [String]
     let workoutDetails: [String: WorkoutDetailPayload]?
     let backfillProgress: Int?

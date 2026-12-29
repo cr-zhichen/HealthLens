@@ -292,6 +292,7 @@ final class SyncEngine: ObservableObject {
         availableCalendars = scheduleManager.availableEventCalendars()
         activeAlarms = alarmManager.loadCurrentAlarms(stateStore: stateStore)
         recentSignals = stateStore.recentSignalsCache
+        performWearableStressCleanupIfNeeded()
         refreshWearableStatuses()
         guard onboardingCompleted, let credentials else { return }
         await flushRetryQueue(credentials: credentials)
@@ -328,7 +329,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.3"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.4"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -811,6 +812,18 @@ final class SyncEngine: ObservableObject {
         return "（\(parts.joined(separator: " · "))）"
     }
 
+    private func performWearableStressCleanupIfNeeded() {
+        guard !stateStore.wearableStressOffsetV2Cleaned else { return }
+        var staleIds = Set(stateStore.pendingWearableDeletedSampleIds)
+        for provider in wearableProviders {
+            let removed = stateStore.purgeCachedStressSupplements(providerId: provider.descriptor.id)
+            staleIds.formUnion(removed)
+            provider.resetStressCursors()
+        }
+        stateStore.pendingWearableDeletedSampleIds = Array(staleIds).sorted()
+        stateStore.wearableStressOffsetV2Cleaned = true
+    }
+
     private func pullAndBridgeWearables(
         categories: Set<HealthCategory>,
         days: Int,
@@ -819,6 +832,7 @@ final class SyncEngine: ObservableObject {
     ) async -> Date? {
         let connected = wearableProviders.filter { $0.connectionState == .connected }
         guard !connected.isEmpty else { return nil }
+        performWearableStressCleanupIfNeeded()
         isSyncingWearable = true
         defer {
             isSyncingWearable = false
@@ -985,7 +999,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.3",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.4",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
@@ -1159,18 +1173,35 @@ final class SyncEngine: ObservableObject {
                     filterUnchangedAggregates: !reconcile,
                     wearableSupplements: wearableSupplements
                 )
+                var uploadBatch = collected.batch
+                let pendingDel = stateStore.pendingWearableDeletedSampleIds
+                if !pendingDel.isEmpty {
+                    var validSampleIds = Set(uploadBatch.samples.map(\.id))
+                    for provider in wearableProviders where provider.connectionState == .connected {
+                        if let cached = stateStore.loadWearableCachedSupplements(providerId: provider.descriptor.id) {
+                            validSampleIds.formUnion(cached.samples.map(\.id))
+                        }
+                    }
+                    let extraDeletes = pendingDel.filter { !validSampleIds.contains($0) }
+                    if !extraDeletes.isEmpty {
+                        uploadBatch.deletedIds = Array(Set(uploadBatch.deletedIds).union(extraDeletes)).sorted()
+                    }
+                }
                 do {
-                    let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
+                    let res = try await api.uploadBatch(credentials: credentials, batch: uploadBatch)
                     let epochChanged = applyServerDataEpoch(res.dataEpoch)
                     if epochChanged && allowEpochRecovery {
                         // 服务端曾清空数据：已清空本地指纹与锚点，立即重新执行一次完整近期同步补齐
                         needsEpochRecovery = true
                     } else {
+                        if !pendingDel.isEmpty {
+                            stateStore.pendingWearableDeletedSampleIds = []
+                        }
                         for (key, anchor) in collected.pendingAnchors {
                             stateStore.saveAnchor(anchor, for: key)
                         }
                         stateStore.mergeAggregateFingerprints(collected.pendingFingerprints)
-                        recordSuccessfulUpload(res: res, fallbackCount: collected.batch.totalItemCount)
+                        recordSuccessfulUpload(res: res, fallbackCount: uploadBatch.totalItemCount)
                         recentSucceeded = true
                         let count = res.uploadedCount ?? collected.batch.totalItemCount
                         let delCount = res.deletedCount ?? 0
