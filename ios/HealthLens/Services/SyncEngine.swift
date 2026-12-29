@@ -74,8 +74,17 @@ final class SyncEngine: ObservableObject {
     private var queuedSyncRequest: (id: String?, sourceLabel: String, daysWindow: Int?, forceWearablePull: Bool, forceFullWearableHistory: Bool)?
     private var pendingCategoryBackfills: Set<HealthCategory> = []
     private var lastUploadedLocation: (lat: Double, lon: Double, label: String?, at: Date)?
-    private var observerDebounceTask: Task<Void, Never>?
+    private var observerDebounceTask: Task<Bool, Never>?
+    private var lastSelfHealthKitWriteAt: Date?
+    private var isFlushingRetryQueue = false
     private var isDrainingCommands = false
+
+    nonisolated static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+    }
 
     var enabledHealthCategories: Set<HealthCategory> {
         Set(enabledCategories.filter(\.isHealthKitBacked))
@@ -204,20 +213,43 @@ final class SyncEngine: ObservableObject {
     }
 
     /// 合并 Apple Watch 连续触发的多路 HKObserverQuery 后台回调（2 秒防抖），
-    /// 并挂起等待防抖任务完成后再返回，确保 HealthKit completionHandler 不提前释放导致后台被系统挂起。
+    /// 防抖任务仅负责 2 秒等待而不包裹实际同步，避免本 App 写入系统「健康」触发的回调反过来取消正在运行的同步任务。
     private func scheduleObserverSync() async {
+        if isSyncingWearable { return }
+        if let lastWrite = lastSelfHealthKitWriteAt, Date().timeIntervalSince(lastWrite) < 10.0 {
+            return
+        }
+        if isSyncing {
+            if queuedSyncRequest == nil {
+                queuedSyncRequest = (
+                    id: nil,
+                    sourceLabel: "后台自动同步",
+                    daysWindow: nil,
+                    forceWearablePull: false,
+                    forceFullWearableHistory: false
+                )
+            }
+            return
+        }
         observerDebounceTask?.cancel()
-        let task = Task { @MainActor [weak self] in
+        let sleepTask = Task { @MainActor () -> Bool in
             do {
                 try await Task.sleep(nanoseconds: 2_000_000_000)
+                return !Task.isCancelled
             } catch {
-                return
+                return false
             }
-            guard !Task.isCancelled, let self else { return }
-            await self.syncNow(sourceLabel: "后台自动同步")
         }
-        observerDebounceTask = task
-        await task.value
+        observerDebounceTask = sleepTask
+        let shouldProceed = await sleepTask.value
+        if observerDebounceTask == sleepTask {
+            observerDebounceTask = nil
+        }
+        guard shouldProceed, !isSyncing, !isSyncingWearable else { return }
+        if let lastWrite = lastSelfHealthKitWriteAt, Date().timeIntervalSince(lastWrite) < 10.0 {
+            return
+        }
+        await syncNow(sourceLabel: "后台自动同步")
     }
 
     /// 检测服务端数据清理纪元变化：若用户在网页控制台清空过数据，立即清空本地指纹与锚点以便自动补齐。
@@ -296,7 +328,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.2"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.3"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -675,7 +707,9 @@ final class SyncEngine: ObservableObject {
                     includeHrv: true
                 )
             } else {
+                lastSelfHealthKitWriteAt = Date()
                 await wearableWriter.removeBridgedHrvSamples()
+                lastSelfHealthKitWriteAt = Date()
                 stateStore.wearableHrvDefaultCleaned = true
             }
             refreshWearableStatuses()
@@ -709,9 +743,13 @@ final class SyncEngine: ObservableObject {
         provider.resetHistoryCursors()
         stateStore.clearSleepAndHrvFingerprints()
         if !bridgeHrvToHealthKit {
+            lastSelfHealthKitWriteAt = Date()
             await wearableWriter.removeBridgedHrvSamples(providerId: providerId)
+            lastSelfHealthKitWriteAt = Date()
         }
+        lastSelfHealthKitWriteAt = Date()
         await wearableWriter.removeBridgedSleepSamples(providerId: providerId)
+        lastSelfHealthKitWriteAt = Date()
         oppoSyncReport = nil
         try? await wearableWriter.requestWriteAuthorization(
             for: enabledHealthCategories,
@@ -793,7 +831,9 @@ final class SyncEngine: ObservableObject {
         }
         // 升级一次性清理：默认关闭 HRV 写系统「健康」时移除旧版桥接 HRV，并清理旧版秒/分换算异常的桥接睡眠样本
         if !bridgeHrvToHealthKit && !stateStore.wearableHrvDefaultCleaned {
+            lastSelfHealthKitWriteAt = Date()
             await wearableWriter.removeBridgedHrvSamples()
+            lastSelfHealthKitWriteAt = Date()
             for provider in connected {
                 provider.resetHrvCursors()
             }
@@ -801,7 +841,9 @@ final class SyncEngine: ObservableObject {
             stateStore.wearableHrvDefaultCleaned = true
         }
         if !stateStore.wearableSleepUnitsV2Cleaned {
+            lastSelfHealthKitWriteAt = Date()
             await wearableWriter.removeBridgedSleepSamples()
+            lastSelfHealthKitWriteAt = Date()
             for provider in connected {
                 provider.resetSleepCursors()
             }
@@ -836,7 +878,12 @@ final class SyncEngine: ObservableObject {
                         self?.wearableSyncProgress = progress
                     },
                     onFlushPathA: { chunk in
-                        await writer.write(chunk)
+                        await MainActor.run { self.lastSelfHealthKitWriteAt = Date() }
+                        let summary = await writer.write(chunk)
+                        if summary.writtenCount > 0 {
+                            await MainActor.run { self.lastSelfHealthKitWriteAt = Date() }
+                        }
+                        return summary
                     }
                 )
                 let report = result.report
@@ -914,6 +961,9 @@ final class SyncEngine: ObservableObject {
                     showBanner("\(expiredName)登录已过期，请前往设置重新验证")
                 }
             } catch {
+                if Self.isCancellationError(error) {
+                    break
+                }
                 if force {
                     appendLog(
                         source: "\(sourceName) 同步",
@@ -935,7 +985,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.2",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.3",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
@@ -979,15 +1029,19 @@ final class SyncEngine: ObservableObject {
         forceWearablePull: Bool = false,
         forceFullWearableHistory: Bool = false
     ) async {
-        await performSync(
-            syncRequestId: syncRequestId,
-            sourceLabel: sourceLabel,
-            daysWindow: daysWindow,
-            reconcile: reconcile,
-            forceWearablePull: forceWearablePull,
-            forceFullWearableHistory: forceFullWearableHistory,
-            allowEpochRecovery: true
-        )
+        // 使用非结构化 Task 隔离调用方取消（如下拉刷新回弹、切页或监听防抖），防止正在进行的同步被误取消
+        let task = Task { @MainActor in
+            await self.performSync(
+                syncRequestId: syncRequestId,
+                sourceLabel: sourceLabel,
+                daysWindow: daysWindow,
+                reconcile: reconcile,
+                forceWearablePull: forceWearablePull,
+                forceFullWearableHistory: forceFullWearableHistory,
+                allowEpochRecovery: true
+            )
+        }
+        await task.value
     }
 
     private func performSync(
@@ -1152,14 +1206,18 @@ final class SyncEngine: ObservableObject {
                         showBanner(apiErr.localizedDescription)
                     }
                 } catch {
-                    let hasPayload = collected.batch.totalItemCount > 0 || !collected.batch.deletedIds.isEmpty
-                    if hasPayload {
-                        stateStore.enqueuePendingBatch(collected.batch)
-                        appendLog(source: sourceLabel, detail: "网络暂不可用，已加入离线重试队列", status: "待重试", ok: false)
+                    if Self.isCancellationError(error) {
+                        // 任务取消不视作网络故障，避免反复入队离线重试并弹出「已取消」提示
                     } else {
-                        appendLog(source: sourceLabel, detail: "网络暂不可用，暂未能刷新同步状态", status: "同步失败", ok: false)
+                        let hasPayload = collected.batch.totalItemCount > 0 || !collected.batch.deletedIds.isEmpty
+                        if hasPayload {
+                            stateStore.enqueuePendingBatch(collected.batch)
+                            appendLog(source: sourceLabel, detail: "网络暂不可用，已加入离线重试队列", status: "待重试", ok: false)
+                        } else {
+                            appendLog(source: sourceLabel, detail: "网络暂不可用，暂未能刷新同步状态", status: "同步失败", ok: false)
+                        }
+                        showBanner(error.localizedDescription)
                     }
-                    showBanner(error.localizedDescription)
                 }
             } catch HealthKitAccessError.databaseLocked {
                 if let syncRequestId {
@@ -1169,8 +1227,10 @@ final class SyncEngine: ObservableObject {
                     appendLog(source: sourceLabel, detail: "手机锁屏期间无法访问健康数据库", status: "等待解锁", ok: false)
                 }
             } catch {
-                appendLog(source: sourceLabel, detail: error.localizedDescription, status: "同步失败", ok: false)
-                showBanner(error.localizedDescription)
+                if !Self.isCancellationError(error) {
+                    appendLog(source: sourceLabel, detail: error.localizedDescription, status: "同步失败", ok: false)
+                    showBanner(error.localizedDescription)
+                }
             }
 
             if recentSucceeded && !reconcile && !stateStore.backfillDone {
@@ -1576,13 +1636,15 @@ final class SyncEngine: ObservableObject {
             )
             scheduleBackgroundTasks()
         } catch {
-            appendLog(
-                source: "历史数据同步",
-                detail: "已同步至 \(backfillProgress)%，\(error.localizedDescription)",
-                status: "待续传",
-                ok: false
-            )
-            scheduleBackgroundTasks()
+            if !Self.isCancellationError(error) {
+                appendLog(
+                    source: "历史数据同步",
+                    detail: "已同步至 \(backfillProgress)%，\(error.localizedDescription)",
+                    status: "待续传",
+                    ok: false
+                )
+                scheduleBackgroundTasks()
+            }
         }
     }
 
@@ -2160,6 +2222,9 @@ final class SyncEngine: ObservableObject {
     }
 
     private func flushRetryQueue(credentials: PairedCredentials) async {
+        guard !isFlushingRetryQueue else { return }
+        isFlushingRetryQueue = true
+        defer { isFlushingRetryQueue = false }
         let queue = stateStore.loadPendingBatches()
         guard !queue.isEmpty else { return }
         var remaining: [SyncUploadBatch] = []

@@ -1,2 +1,2 @@
 export const SERVICE_NAME = "healthlens";
-export const SERVICE_VERSION = "0.3.2";
+export const SERVICE_VERSION = "0.3.3";
