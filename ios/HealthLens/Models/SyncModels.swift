@@ -1,4 +1,77 @@
+import CoreLocation
 import Foundation
+
+enum AnyCodableValue: Codable, Equatable, Sendable {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case array([AnyCodableValue])
+    case object([String: AnyCodableValue])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let n = try? container.decode(Double.self) {
+            self = .number(n)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([AnyCodableValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: AnyCodableValue].self) {
+            self = .object(obj)
+        } else {
+            self = .null
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try container.encode(s)
+        case .number(let n): try container.encode(n)
+        case .bool(let b): try container.encode(b)
+        case .array(let a): try container.encode(a)
+        case .object(let o): try container.encode(o)
+        case .null: try container.encodeNil()
+        }
+    }
+
+    var stringValue: String? {
+        if case .string(let s) = self { return s }
+        return nil
+    }
+
+    var doubleValue: Double? {
+        if case .number(let n) = self { return n }
+        return nil
+    }
+
+    var intValue: Int? {
+        if case .number(let n) = self { return Int(n.rounded()) }
+        return nil
+    }
+
+    var int64Value: Int64? {
+        if case .number(let n) = self { return Int64(n.rounded()) }
+        return nil
+    }
+
+    var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
+
+    var intArrayValue: [Int]? {
+        if case .array(let arr) = self {
+            return arr.compactMap(\.intValue)
+        }
+        return nil
+    }
+}
 
 struct PairingExchangeRequest: Codable {
     let code: String
@@ -26,6 +99,12 @@ struct DevicePatchPayload: Codable {
     var enabledCategories: [String]?
     var backfillProgress: Int?
     var backfillDone: Bool?
+    var deviceTimezone: String?
+    var batteryLevel: Int?
+    var batteryState: String?
+    var lowPowerMode: Bool?
+    var audioRoute: String?
+    var clearRuntime: Bool?
 }
 
 struct DailyMetricPayload: Codable, Equatable {
@@ -98,6 +177,69 @@ struct WorkoutPayload: Codable, Equatable {
     let avgPaceSecPerKm: Double?
     let avgPowerW: Double?
     let hrZones: [Double]
+    let metadata: [String: AnyCodableValue]
+
+    init(
+        id: String,
+        activityType: String,
+        activityLabel: String,
+        startAt: Int64,
+        endAt: Int64,
+        localDate: String,
+        durationSec: Double,
+        activeEnergyKcal: Double?,
+        totalDistanceM: Double?,
+        elevationAscendedM: Double?,
+        avgHr: Double?,
+        maxHr: Double?,
+        avgPaceSecPerKm: Double?,
+        avgPowerW: Double?,
+        hrZones: [Double],
+        metadata: [String: AnyCodableValue] = [:]
+    ) {
+        self.id = id
+        self.activityType = activityType
+        self.activityLabel = activityLabel
+        self.startAt = startAt
+        self.endAt = endAt
+        self.localDate = localDate
+        self.durationSec = durationSec
+        self.activeEnergyKcal = activeEnergyKcal
+        self.totalDistanceM = totalDistanceM
+        self.elevationAscendedM = elevationAscendedM
+        self.avgHr = avgHr
+        self.maxHr = maxHr
+        self.avgPaceSecPerKm = avgPaceSecPerKm
+        self.avgPowerW = avgPowerW
+        self.hrZones = hrZones
+        self.metadata = metadata
+    }
+}
+
+struct WorkoutSplitItem: Codable, Equatable {
+    let index: Int
+    let distanceM: Double
+    let durationSec: Double
+    let paceSecPerKm: Double?
+    let avgHr: Double?
+}
+
+struct WorkoutRoutePoint: Codable, Equatable {
+    let lat: Double
+    let lon: Double
+    let eleM: Double?
+    let tSec: Int
+}
+
+struct WorkoutHeartRatePoint: Codable, Equatable {
+    let tSec: Int
+    let bpm: Double
+}
+
+struct WorkoutDetailPayload: Codable, Equatable {
+    let splits: [WorkoutSplitItem]
+    let heartRateSeries: [WorkoutHeartRatePoint]
+    let routePoints: [WorkoutRoutePoint]
 }
 
 struct HealthSamplePayload: Codable, Equatable {
@@ -112,6 +254,58 @@ struct HealthSamplePayload: Codable, Equatable {
     let valueText: String?
     let unit: String
     let sourceName: String
+    let payload: [String: AnyCodableValue]
+
+    init(
+        id: String,
+        category: String,
+        type: String,
+        startAt: Int64,
+        endAt: Int64,
+        localDate: String,
+        valueNum: Double?,
+        valueNum2: Double?,
+        valueText: String?,
+        unit: String,
+        sourceName: String,
+        payload: [String: AnyCodableValue] = [:]
+    ) {
+        self.id = id
+        self.category = category
+        self.type = type
+        self.startAt = startAt
+        self.endAt = endAt
+        self.localDate = localDate
+        self.valueNum = valueNum
+        self.valueNum2 = valueNum2
+        self.valueText = valueText
+        self.unit = unit
+        self.sourceName = sourceName
+        self.payload = payload
+    }
+}
+
+struct MedicationPayload: Codable, Equatable {
+    let id: String
+    let displayName: String
+    let nickname: String?
+    let generalForm: String
+    let isArchived: Bool
+    let hasSchedule: Bool
+}
+
+struct MedicationLogPayload: Codable, Equatable {
+    let id: String
+    let medicationId: String
+    let medicationName: String
+    let status: String
+    let scheduleType: String
+    let scheduledAt: Int64?
+    let loggedAt: Int64
+    let localDate: String
+    let doseQuantity: Double?
+    let scheduledQuantity: Double?
+    let unit: String
 }
 
 struct SyncUploadBatch: Codable {
@@ -123,13 +317,260 @@ struct SyncUploadBatch: Codable {
     let sleepSessions: [SleepSessionPayload]
     let workouts: [WorkoutPayload]
     let samples: [HealthSamplePayload]
+    let medications: [MedicationPayload]
+    let medicationLogs: [MedicationLogPayload]
     let deletedIds: [String]
     let reconcileDates: [String]
+    let workoutDetails: [String: WorkoutDetailPayload]?
     let backfillProgress: Int?
     let backfillDone: Bool?
 
+    init(
+        batchId: String,
+        syncRequestId: String?,
+        categories: [String],
+        dailyMetrics: [DailyMetricPayload],
+        hourlyMetrics: [HourlyMetricPayload],
+        sleepSessions: [SleepSessionPayload],
+        workouts: [WorkoutPayload],
+        samples: [HealthSamplePayload],
+        medications: [MedicationPayload] = [],
+        medicationLogs: [MedicationLogPayload] = [],
+        deletedIds: [String],
+        reconcileDates: [String],
+        workoutDetails: [String: WorkoutDetailPayload]? = nil,
+        backfillProgress: Int?,
+        backfillDone: Bool?
+    ) {
+        self.batchId = batchId
+        self.syncRequestId = syncRequestId
+        self.categories = categories
+        self.dailyMetrics = dailyMetrics
+        self.hourlyMetrics = hourlyMetrics
+        self.sleepSessions = sleepSessions
+        self.workouts = workouts
+        self.samples = samples
+        self.medications = medications
+        self.medicationLogs = medicationLogs
+        self.deletedIds = deletedIds
+        self.reconcileDates = reconcileDates
+        self.workoutDetails = workoutDetails
+        self.backfillProgress = backfillProgress
+        self.backfillDone = backfillDone
+    }
+
     var totalItemCount: Int {
-        dailyMetrics.count + hourlyMetrics.count + sleepSessions.count + workouts.count + samples.count
+        dailyMetrics.count
+            + hourlyMetrics.count
+            + sleepSessions.count
+            + workouts.count
+            + samples.count
+            + medications.count
+            + medicationLogs.count
+    }
+}
+
+struct MotionReportPayload: Codable, Equatable {
+    let syncRequestId: String?
+    let recordedAt: Int64
+    let currentActivity: String
+    let confidence: String
+    let stationarySince: Int64?
+    let stationaryMinutes: Int?
+    let todaySteps: Int?
+    let todayDistanceM: Double?
+    let todayFloors: Int?
+    let automotiveMinutes24h: Int?
+    let walkingMinutes24h: Int?
+}
+
+struct CalendarEventPayload: Codable, Equatable {
+    let id: String
+    let calendarTitle: String
+    let title: String
+    let location: String?
+    let notes: String?
+    let startAt: Int64
+    let endAt: Int64
+    let localDate: String
+    let isAllDay: Bool
+    let availability: String
+}
+
+struct ReminderItemPayload: Codable, Equatable {
+    let id: String
+    let listTitle: String
+    let title: String
+    let notes: String?
+    let dueAt: Int64?
+    let hasTime: Bool
+    let priority: Int
+    let isCompleted: Bool
+    let completedAt: Int64?
+}
+
+struct ScheduleSyncRequest: Codable, Equatable {
+    let syncRequestId: String?
+    let windowStartAt: Int64?
+    let windowEndAt: Int64?
+    let events: [CalendarEventPayload]
+    let reminders: [ReminderItemPayload]
+    let clearAll: Bool?
+}
+
+struct DeviceAlarmPayload: Codable, Equatable, Identifiable {
+    let id: String
+    let title: String
+    let kind: String
+    let state: String
+    let fixedAt: Int64?
+    let hour: Int?
+    let minute: Int?
+    let weekdays: [Int]
+    let durationSec: Int?
+    let snoozeSec: Int?
+}
+
+struct StoredAlarmMeta: Codable, Equatable {
+    let title: String
+    let kind: String
+    let fixedAt: Int64?
+    let hour: Int?
+    let minute: Int?
+    let weekdays: [Int]
+    let durationSec: Int?
+    let snoozeSec: Int?
+}
+
+struct AlarmsSyncRequest: Codable, Equatable {
+    let syncRequestId: String?
+    let alarms: [DeviceAlarmPayload]
+    let clearAll: Bool?
+}
+
+struct ContextSignalPayload: Codable, Equatable, Identifiable {
+    let id: String
+    let source: String
+    let signalKind: String
+    let title: String
+    let valueText: String?
+    let note: String?
+    let recordedAt: Int64
+    let localDate: String
+}
+
+struct SignalsReportRequest: Codable, Equatable {
+    let signals: [ContextSignalPayload]
+    let clearAll: Bool?
+}
+
+struct PendingDeviceCommand: Codable, Identifiable, Equatable {
+    let id: String
+    let category: String
+    let kind: String
+    let initiator: String
+    let payload: [String: AnyCodableValue]
+    let status: String
+    let createdAt: Int64
+}
+
+struct PendingCommandsResponse: Codable {
+    let commands: [PendingDeviceCommand]
+}
+
+struct CommandResultRequest: Codable {
+    let status: String
+    let result: [String: AnyCodableValue]?
+    let error: String?
+}
+
+/// 均匀降采样户外运动路线航点至上限（默认 300 点），保留首尾点并控制 R2 归档体积。
+enum WorkoutRouteDownsampler {
+    static func downsample(
+        locations: [CLLocation],
+        workoutStart: Date,
+        maxPoints: Int = 300
+    ) -> [WorkoutRoutePoint] {
+        guard !locations.isEmpty, maxPoints > 0 else { return [] }
+        let selected: [CLLocation]
+        if locations.count <= maxPoints {
+            selected = locations
+        } else if maxPoints == 1 {
+            selected = [locations[0]]
+        } else {
+            var out: [CLLocation] = []
+            out.reserveCapacity(maxPoints)
+            let lastIdx = locations.count - 1
+            for i in 0..<maxPoints {
+                let idx = Int((Double(i) * Double(lastIdx) / Double(maxPoints - 1)).rounded())
+                out.append(locations[min(lastIdx, max(0, idx))])
+            }
+            selected = out
+        }
+        return selected.map { loc in
+            let ele: Double? = loc.verticalAccuracy >= 0 ? (loc.altitude * 10).rounded() / 10 : nil
+            return WorkoutRoutePoint(
+                lat: (loc.coordinate.latitude * 1_000_000).rounded() / 1_000_000,
+                lon: (loc.coordinate.longitude * 1_000_000).rounded() / 1_000_000,
+                eleM: ele,
+                tSec: max(0, Int(loc.timestamp.timeIntervalSince(workoutStart).rounded()))
+            )
+        }
+    }
+}
+
+/// 根据有序定位航点按每公里切分运动分段配速，并关联对应时间段的平均心率。
+enum WorkoutSplitCalculator {
+    static func computeKmSplits(
+        locations: [CLLocation],
+        heartRates: [(date: Date, bpm: Double)] = []
+    ) -> [WorkoutSplitItem] {
+        guard locations.count >= 2 else { return [] }
+        var splits: [WorkoutSplitItem] = []
+        var splitIdx = 1
+        var accDist: Double = 0
+        var splitStartDate = locations[0].timestamp
+        var prev = locations[0]
+
+        func avgHrIn(start: Date, end: Date) -> Double? {
+            let vals = heartRates.filter { $0.date >= start && $0.date <= end }.map(\.bpm)
+            guard !vals.isEmpty else { return nil }
+            return (vals.reduce(0, +) / Double(vals.count)).rounded()
+        }
+
+        for cur in locations.dropFirst() {
+            let stepDist = cur.distance(from: prev)
+            if stepDist.isFinite && stepDist >= 0 && stepDist < 500 {
+                accDist += stepDist
+            }
+            if accDist >= 1000.0 {
+                let dur = max(1, cur.timestamp.timeIntervalSince(splitStartDate))
+                let pace = (dur / (accDist / 1000.0)).rounded()
+                splits.append(WorkoutSplitItem(
+                    index: splitIdx,
+                    distanceM: (accDist * 10).rounded() / 10,
+                    durationSec: dur.rounded(),
+                    paceSecPerKm: pace,
+                    avgHr: avgHrIn(start: splitStartDate, end: cur.timestamp)
+                ))
+                splitIdx += 1
+                accDist = 0
+                splitStartDate = cur.timestamp
+            }
+            prev = cur
+        }
+        if accDist >= 100.0, let last = locations.last {
+            let dur = max(1, last.timestamp.timeIntervalSince(splitStartDate))
+            let pace = (dur / (accDist / 1000.0)).rounded()
+            splits.append(WorkoutSplitItem(
+                index: splitIdx,
+                distanceM: (accDist * 10).rounded() / 10,
+                durationSec: dur.rounded(),
+                paceSecPerKm: pace,
+                avgHr: avgHrIn(start: splitStartDate, end: last.timestamp)
+            ))
+        }
+        return splits
     }
 }
 

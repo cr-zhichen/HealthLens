@@ -182,6 +182,100 @@ final class APIClient {
         return try await perform(req)
     }
 
+    func reportMotion(
+        credentials: PairedCredentials,
+        payload: MotionReportPayload
+    ) async throws {
+        guard let url = URL(string: "\(credentials.serverURL)/api/motion/report") else {
+            throw APIClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(credentials.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(payload)
+        let _: EmptyOKResponse = try await perform(req)
+    }
+
+    func syncSchedule(
+        credentials: PairedCredentials,
+        request payload: ScheduleSyncRequest
+    ) async throws {
+        guard let url = URL(string: "\(credentials.serverURL)/api/schedule/sync") else {
+            throw APIClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(credentials.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let rawJson = try encoder.encode(payload)
+        if let gz = rawJson.gzipped() {
+            req.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
+            req.httpBody = gz
+        } else {
+            req.httpBody = rawJson
+        }
+        let _: EmptyOKResponse = try await perform(req)
+    }
+
+    func syncAlarms(
+        credentials: PairedCredentials,
+        request payload: AlarmsSyncRequest
+    ) async throws {
+        guard let url = URL(string: "\(credentials.serverURL)/api/alarms/sync") else {
+            throw APIClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(credentials.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(payload)
+        let _: EmptyOKResponse = try await perform(req)
+    }
+
+    func reportSignals(
+        credentials: PairedCredentials,
+        request payload: SignalsReportRequest
+    ) async throws {
+        guard let url = URL(string: "\(credentials.serverURL)/api/signals/report") else {
+            throw APIClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(credentials.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(payload)
+        let _: EmptyOKResponse = try await perform(req)
+    }
+
+    func fetchPendingCommands(
+        credentials: PairedCredentials
+    ) async throws -> PendingCommandsResponse {
+        guard let url = URL(string: "\(credentials.serverURL)/api/commands/pending") else {
+            throw APIClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(credentials.deviceToken)", forHTTPHeaderField: "Authorization")
+        return try await perform(req)
+    }
+
+    func reportCommandResult(
+        credentials: PairedCredentials,
+        commandId: String,
+        result: CommandResultRequest
+    ) async throws {
+        guard let url = URL(string: "\(credentials.serverURL)/api/commands/\(commandId)/result") else {
+            throw APIClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(credentials.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(result)
+        let _: EmptyOKResponse = try await perform(req)
+    }
+
     private func perform<T: Decodable>(_ request: URLRequest) async throws -> T {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {

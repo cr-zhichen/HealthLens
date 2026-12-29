@@ -11,6 +11,13 @@ import type {
 	NearbyPlaceItem,
 	UserRow,
 } from "./types.ts";
+import {
+	type DailyEnvironmentView,
+	fetchWeatherForLocation,
+	queryRecentDailyEnvironment,
+	upsertDailyEnvironment,
+	type WeatherContext,
+} from "./weather.ts";
 
 export const LOCATION_STALE_MINUTES = 60;
 const MAX_RECENT_VISITS = 10;
@@ -415,6 +422,8 @@ export interface LocationContext {
 	freshness: LocationFreshness;
 	current: LocationSnapshotView | null;
 	recentVisits?: LocationVisitView[];
+	weather?: WeatherContext | null;
+	recentDailyEnvironment?: DailyEnvironmentView[];
 }
 
 /**
@@ -423,6 +432,7 @@ export interface LocationContext {
  * - area：仅返回国家/省市/区县与自定义地点标签；
  * - landmark：额外返回街道、当前地标与周边 250m 内最多 5 个附近地标，绝不返回裸经纬度；
  * - exact：在 landmark 基础上再返回精确经纬度与水平精度。
+ * 无论精度级别，开启天气查询时均可附带当前位置的天气/AQI 与每日环境历史，不泄露裸经纬度。
  */
 export async function getLocationContext(
 	db: D1Database,
@@ -430,6 +440,9 @@ export async function getLocationContext(
 	opts: {
 		precision?: LocationPrecision;
 		includeVisits?: boolean;
+		includeWeather?: boolean;
+		env?: AppEnv;
+		weatherFetcher?: typeof fetch;
 		nowMs?: number;
 	} = {},
 ): Promise<LocationContext> {
@@ -557,6 +570,39 @@ export async function getLocationContext(
 		};
 	});
 
+	let weather: WeatherContext | null = null;
+	let recentDailyEnvironment: DailyEnvironmentView[] = [];
+	if (opts.includeWeather !== false && latestRow) {
+		weather = await fetchWeatherForLocation({
+			latitude: latestRow.latitude,
+			longitude: latestRow.longitude,
+			timezone: latestRow.location_timezone || user.timezone,
+			env: opts.env,
+			fetcher: opts.weatherFetcher,
+			nowMs: now,
+		});
+		if (weather) {
+			await upsertDailyEnvironment(
+				db,
+				user,
+				{
+					city: latestRow.city,
+					district: latestRow.district,
+					latitude: latestRow.latitude,
+					longitude: latestRow.longitude,
+				},
+				weather,
+				now,
+			).catch(() => {});
+		}
+		recentDailyEnvironment = await queryRecentDailyEnvironment(
+			db,
+			user,
+			7,
+			now,
+		);
+	}
+
 	return {
 		hasLocation: latestRow !== null || recentVisits.length > 0,
 		precision,
@@ -575,5 +621,7 @@ export async function getLocationContext(
 		},
 		current,
 		...(recentVisits.length > 0 ? { recentVisits } : {}),
+		...(weather ? { weather } : {}),
+		...(recentDailyEnvironment.length > 0 ? { recentDailyEnvironment } : {}),
 	};
 }

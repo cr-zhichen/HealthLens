@@ -160,11 +160,43 @@ interface WorkoutItem {
 	startAt: number;
 	durationMin: number;
 	totalDistanceM?: number | null;
+	elevationAscendedM?: number | null;
 	activeEnergyKcal?: number | null;
 	avgHr?: number | null;
 	maxHr?: number | null;
 	avgPaceSecPerKm?: number | null;
+	avgPowerW?: number | null;
+	avgStrideLengthM?: number | null;
+	avgCadenceSpm?: number | null;
+	effortScore?: number | null;
+	isIndoor?: boolean;
+	weatherTempC?: number | null;
+	weatherHumidityPct?: number | null;
+	hasDetail?: boolean;
 	hrZones?: number[];
+}
+
+interface WorkoutDetailResponse {
+	workout: WorkoutItem;
+	detail?: {
+		splits?: Array<{
+			index: number;
+			distanceM: number;
+			durationSec: number;
+			paceSecPerKm?: number | null;
+			avgHr?: number | null;
+		}>;
+		heartRateSeries?: Array<{
+			tSec: number;
+			bpm: number;
+		}>;
+		routePoints?: Array<{
+			lat: number;
+			lon: number;
+			eleM?: number | null;
+			tSec?: number;
+		}>;
+	} | null;
 }
 
 interface SleepNapItem {
@@ -192,6 +224,14 @@ interface SleepOverview {
 	minHr?: number | null;
 	avgHrv?: number | null;
 	wristTempDelta?: number | null;
+	respiratoryRate?: number | null;
+	breathingDisturbances?: number | null;
+	regularity?: {
+		avgBedtimeClock?: string | null;
+		avgWakeClock?: string | null;
+		bedtimeStdDevMin?: number | null;
+		socialJetlagMin?: number | null;
+	} | null;
 	naps?: SleepNapItem[];
 }
 
@@ -243,6 +283,37 @@ interface LocationContextPayload {
 	};
 	current?: LocationSnapshotPayload | null;
 	recentVisits?: LocationVisitPayload[];
+	weather?: {
+		current: {
+			tempC?: number | null;
+			feelsLikeC?: number | null;
+			humidityPct?: number | null;
+			weatherText?: string | null;
+			pressureHpa?: number | null;
+			elevationM?: number | null;
+		};
+		next12h?: {
+			minTempC?: number | null;
+			maxTempC?: number | null;
+			maxPrecipitationProbPct?: number | null;
+			dominantWeatherText?: string | null;
+		} | null;
+		airQuality?: {
+			usAqi?: number | null;
+			pm25?: number | null;
+			levelText?: string | null;
+		} | null;
+	} | null;
+}
+
+interface DeviceRuntimeSummary {
+	deviceTimezone?: string | null;
+	utcOffsetDeltaHours?: number | null;
+	isTravelingAcrossTimezones?: boolean | null;
+	batteryLevel?: number | null;
+	batteryState?: string | null;
+	lowPowerMode?: boolean | null;
+	audioRoute?: string | null;
 }
 
 interface OverviewPayload {
@@ -250,6 +321,7 @@ interface OverviewPayload {
 		hasDevice?: boolean;
 		primaryDeviceName?: string;
 		lastSyncText?: string;
+		deviceRuntime?: DeviceRuntimeSummary | null;
 	};
 	sleep?: SleepOverview | null;
 	heart?: {
@@ -270,6 +342,13 @@ interface OverviewPayload {
 		exerciseMinutes?: number;
 		standMinutes?: number;
 		series7d?: Array<{ date: string; steps: number }>;
+		liveMotion?: {
+			currentActivity: string;
+			stationaryMinutes?: number | null;
+			todaySteps?: number | null;
+			todayFloors?: number | null;
+			ageText?: string;
+		} | null;
 	};
 	bodyAndVitals?: {
 		weightKg?: MetricReading | null;
@@ -290,6 +369,68 @@ interface OverviewPayload {
 		recentItems: WorkoutItem[];
 	};
 	location?: LocationContextPayload | null;
+	mood?: {
+		recentItems: Array<{
+			startAt: number;
+			valence?: number | null;
+			valenceClassification?: string;
+			labels?: string[];
+			associations?: string[];
+		}>;
+	} | null;
+	medications?: {
+		summary: {
+			activeCount: number;
+			takenCount: number;
+			skippedCount: number;
+			adherencePct?: number | null;
+		};
+		medications: Array<{
+			id: string;
+			displayName: string;
+			nickname?: string | null;
+		}>;
+		logs: Array<{
+			medicationName: string;
+			status: string;
+			loggedAt: number;
+		}>;
+	} | null;
+	schedule?: {
+		eventCount: number;
+		incompleteReminderCount: number;
+		upcomingEvents: Array<{
+			id: string;
+			title: string;
+			startAt: number;
+			endAt: number;
+			isAllDay: boolean;
+			location?: string | null;
+		}>;
+		reminders: Array<{
+			id: string;
+			title: string;
+			dueAt?: number | null;
+			listTitle?: string;
+		}>;
+	} | null;
+	alarms?: Array<{
+		id: string;
+		title: string;
+		kind: string;
+		state: string;
+		fixedAt?: number | null;
+		hour?: number | null;
+		minute?: number | null;
+		durationSec?: number | null;
+	}> | null;
+	signals?: Array<{
+		id: string;
+		signalKind: string;
+		title: string;
+		valueText?: string | null;
+		recordedAt: number;
+	}> | null;
 }
 
 interface SleepNightItem {
@@ -325,6 +466,7 @@ interface DeviceItem {
 	systemVersion?: string | null;
 	enabledCategories?: string[];
 	lastSyncText: string;
+	runtime?: DeviceRuntimeSummary | null;
 }
 
 interface SyncRequestItem {
@@ -352,6 +494,7 @@ interface AgentItem {
 	sourceDomain?: string;
 	canRequestSync: boolean;
 	canNotifyUser: boolean;
+	canWriteDevice?: boolean;
 	locationPrecision?: LocationPrecision;
 	allowedCategories?: string[];
 	lastUsedText: string;
@@ -1372,10 +1515,39 @@ function renderOverviewTab(el: HTMLElement) {
 						})
 						.join("")}</div>`
 				: "";
+		const weatherBadgesHtml = (() => {
+			const w = location.weather;
+			if (!w) return "";
+			const chips: string[] = [];
+			const curW = w.current;
+			if (curW.tempC != null) {
+				chips.push(
+					`${curW.weatherText ? `${curW.weatherText} ` : ""}${curW.tempC}°C${curW.feelsLikeC != null ? `（体感 ${curW.feelsLikeC}°C）` : ""}`,
+				);
+			}
+			if (curW.humidityPct != null) chips.push(`湿度 ${curW.humidityPct}%`);
+			if (w.airQuality?.usAqi != null) {
+				chips.push(
+					`AQI ${w.airQuality.usAqi}${w.airQuality.levelText ? ` · ${w.airQuality.levelText}` : ""}${w.airQuality.pm25 != null ? ` · PM2.5 ${w.airQuality.pm25}` : ""}`,
+				);
+			}
+			if (w.next12h?.minTempC != null && w.next12h?.maxTempC != null) {
+				const rainStr =
+					w.next12h.maxPrecipitationProbPct != null &&
+					w.next12h.maxPrecipitationProbPct >= 20
+						? ` · 降水概率 ${w.next12h.maxPrecipitationProbPct}%`
+						: "";
+				chips.push(
+					`未来 12h ${w.next12h.minTempC}–${w.next12h.maxTempC}°C${rainStr}`,
+				);
+			}
+			if (chips.length === 0) return "";
+			return `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${chips.map((c) => `<span class="badge num">${escapeHtml(c)}</span>`).join("")}</div>`;
+		})();
 		return `
 			<div class="card span-2">
 				<div class="card-head">
-					<span class="card-title">当前位置与停留</span>
+					<span class="card-title">当前位置与环境</span>
 					<div style="display:flex;align-items:center;gap:8px">
 						<span class="badge ${location.freshness.isStale ? "warn" : "ok"}">${escapeHtml(location.freshness.ageText)}</span>
 						<button class="btn small" id="btn-refresh-location">刷新位置</button>
@@ -1386,8 +1558,119 @@ function renderOverviewTab(el: HTMLElement) {
 					${cur.placeLabel ? `<span class="badge ok">${escapeHtml(cur.placeLabel)}</span>` : ""}
 				</div>
 				${subParts.length ? `<div class="metric-delta num" style="margin-top:4px">${escapeHtml(subParts.join(" · "))}</div>` : ""}
+				${weatherBadgesHtml}
 				${nearbyHtml}
 				${visitsHtml}
+			</div>
+		`;
+	})();
+
+	const scheduleAlarmsCardHtml = (() => {
+		const sched = d.schedule;
+		const alarms = d.alarms ?? [];
+		if (!sched && alarms.length === 0) return "";
+		const evRows = (sched?.upcomingEvents ?? [])
+			.slice(0, 5)
+			.map(
+				(e) => `<div class="nap-row">
+					<span class="nap-label">${escapeHtml(e.title)}${e.location ? ` · ${escapeHtml(e.location)}` : ""}</span>
+					<span style="color:var(--muted)">${e.isAllDay ? "全天" : `${formatDateTimeShort(e.startAt)}`}</span>
+				</div>`,
+			)
+			.join("");
+		const remRows = (sched?.reminders ?? [])
+			.slice(0, 5)
+			.map(
+				(r) => `<div class="nap-row">
+					<span class="nap-label">待办 · ${escapeHtml(r.title)}</span>
+					<span style="color:var(--muted)">${r.dueAt ? formatDateTimeShort(r.dueAt) : "无截止时间"}</span>
+				</div>`,
+			)
+			.join("");
+		const alarmRows = alarms
+			.slice(0, 5)
+			.map((a) => {
+				const timeStr =
+					a.kind === "fixed" && a.fixedAt
+						? formatDateTimeShort(a.fixedAt)
+						: a.kind === "relative" && a.hour != null && a.minute != null
+							? `${String(a.hour).padStart(2, "0")}:${String(a.minute).padStart(2, "0")}`
+							: a.durationSec
+								? `倒计时 ${Math.round(a.durationSec / 60)} 分钟`
+								: "定时闹钟";
+				return `<div class="nap-row">
+					<span class="nap-label">闹钟 · ${escapeHtml(a.title)}</span>
+					<span style="display:flex;align-items:center;gap:8px">
+						<span style="color:var(--muted)">${escapeHtml(timeStr)}</span>
+						<button class="link-btn" style="color:var(--danger);font-size:12px" data-cancel-alarm="${escapeHtml(a.id)}">取消闹钟</button>
+					</span>
+				</div>`;
+			})
+			.join("");
+		return `
+			<div class="card span-2">
+				<div class="card-head">
+					<span class="card-title">日程、待办与系统闹钟</span>
+					<div style="display:flex;gap:6px;flex-wrap:wrap">
+						${sched ? `<span class="badge num">${sched.eventCount} 条日程 · ${sched.incompleteReminderCount} 项待办</span>` : ""}
+						${alarms.length ? `<span class="badge ok num">${alarms.length} 个闹钟</span>` : ""}
+					</div>
+				</div>
+				<div class="nap-list num">${alarmRows}${evRows}${remRows}</div>
+			</div>
+		`;
+	})();
+
+	const medSignalsCardHtml = (() => {
+		const meds = d.medications;
+		const sigs = d.signals ?? [];
+		const moods = d.mood?.recentItems ?? [];
+		if (!meds && sigs.length === 0 && moods.length === 0) return "";
+		const moodHtml =
+			moods.length > 0
+				? `<div style="margin-bottom:${meds || sigs.length ? "10px" : "0"}">
+						<div style="font-size:12.5px;color:var(--muted);margin-bottom:6px">近期情绪记录</div>
+						<div class="nap-list num">${moods
+							.slice(0, 3)
+							.map((m) => {
+								const tags = [
+									m.valenceClassification,
+									...(m.labels ?? []).slice(0, 2),
+									...(m.associations ?? []).slice(0, 2),
+								].filter(Boolean);
+								return `<div class="nap-row">
+									<span class="nap-label">${escapeHtml(tags.join(" · ") || "情绪记录")}</span>
+									<span style="color:var(--muted)">${formatDateTimeShort(m.startAt)}</span>
+								</div>`;
+							})
+							.join("")}</div>
+					</div>`
+				: "";
+		const medHtml = meds
+			? `<div style="margin-bottom:${sigs.length ? "10px" : "0"}">
+					<div style="font-size:12.5px;color:var(--muted);margin-bottom:6px">在用药物/补剂 ${meds.summary.activeCount} 种${meds.summary.adherencePct != null ? ` · 近 7 天依从率 ${meds.summary.adherencePct}%` : ""}</div>
+					<div style="display:flex;flex-wrap:wrap;gap:6px">${meds.medications.map((m) => `<span class="badge">${escapeHtml(m.nickname || m.displayName)}</span>`).join("")}</div>
+				</div>`
+			: "";
+		const sigHtml =
+			sigs.length > 0
+				? `<div class="nap-list num">${sigs
+						.map(
+							(s) => `<div class="nap-row">
+								<span class="nap-label">${escapeHtml(s.title)}${s.valueText ? ` · ${escapeHtml(s.valueText)}` : ""}</span>
+								<span style="color:var(--muted)">${formatDateTimeShort(s.recordedAt)}</span>
+							</div>`,
+						)
+						.join("")}</div>`
+				: "";
+		return `
+			<div class="card span-2">
+				<div class="card-head">
+					<span class="card-title">情绪、用药与场景信号</span>
+				</div>
+				${moodHtml}
+				${medHtml}
+				${sigHtml}
 			</div>
 		`;
 	})();
@@ -1492,6 +1775,27 @@ function renderOverviewTab(el: HTMLElement) {
 				<div class="stat-mini"><div class="k">夜间平均 / 最低心率</div><div class="v">${sleep.avgHr ?? "—"} / ${sleep.minHr ?? "—"} bpm</div></div>
 				<div class="stat-mini"><div class="k">夜间 HRV / 手腕温差</div><div class="v">${sleep.avgHrv ?? "—"} ms · ${sleep.wristTempDelta !== null && sleep.wristTempDelta !== undefined ? `${sleep.wristTempDelta >= 0 ? "+" : ""}${sleep.wristTempDelta}°C` : "—"}</div></div>
 			</div>
+			${
+				sleep.respiratoryRate != null ||
+				sleep.regularity?.bedtimeStdDevMin != null
+					? `<div class="metric-delta num" style="margin-top:8px">${[
+							sleep.respiratoryRate != null
+								? `夜间呼吸 ${sleep.respiratoryRate} 次/分`
+								: null,
+							sleep.breathingDisturbances != null
+								? `呼吸紊乱 ${sleep.breathingDisturbances} 次/时`
+								: null,
+							sleep.regularity?.bedtimeStdDevMin != null
+								? `近 14 天入睡波动 ±${sleep.regularity.bedtimeStdDevMin} 分钟`
+								: null,
+							sleep.regularity?.socialJetlagMin != null
+								? `周末时差 ${sleep.regularity.socialJetlagMin >= 0 ? "+" : ""}${sleep.regularity.socialJetlagMin} 分钟`
+								: null,
+						]
+							.filter(Boolean)
+							.join(" · ")}</div>`
+					: ""
+			}
 			${napsHtml}
 		`;
 	}
@@ -1563,6 +1867,13 @@ function renderOverviewTab(el: HTMLElement) {
 				</div>
 				<div class="metric-big num">${Number(activity.steps ?? 0).toLocaleString()} <span style="font-size:14px;font-weight:500;color:var(--muted)">步</span></div>
 				<div class="metric-delta num">活动消耗 ${activity.activeEnergyKcal ? Math.round(activity.activeEnergyKcal) : 0} 千卡 · 锻炼 ${activity.exerciseMinutes ? Math.round(activity.exerciseMinutes) : 0} 分钟 · 站立 ${activity.standMinutes ? Math.round(activity.standMinutes) : 0} 分钟</div>
+				${
+					activity.liveMotion
+						? `<div class="metric-delta num" style="margin-top:4px">${escapeHtml(
+								formatLiveMotionLabel(activity.liveMotion),
+							)}</div>`
+						: ""
+				}
 				<div style="margin-top:10px">
 					${steps7.length ? '<div id="chart-overview-steps" class="chart-box" style="height:112px"></div>' : '<div class="empty-box" style="padding:22px 12px">暂无步数记录</div>'}
 				</div>
@@ -1605,6 +1916,8 @@ function renderOverviewTab(el: HTMLElement) {
 				${renderWorkoutsTable(workouts.recentItems ?? [])}
 			</div>
 			${locationCardHtml}
+			${scheduleAlarmsCardHtml}
+			${medSignalsCardHtml}
 		</div>
 	`;
 
@@ -1646,7 +1959,56 @@ function renderOverviewTab(el: HTMLElement) {
 		currentTab = "trends";
 		void loadAndRenderTab();
 	});
+	for (const btn of el.querySelectorAll<HTMLButtonElement>(
+		"[data-cancel-alarm]",
+	)) {
+		btn.addEventListener("click", async () => {
+			const alarmId = btn.dataset.cancelAlarm ?? "";
+			if (!alarmId) return;
+			try {
+				await apiFetch("/api/context/commands", {
+					method: "POST",
+					body: JSON.stringify({
+						category: "alarms",
+						kind: "alarm_cancel",
+						payload: { alarmId },
+					}),
+				});
+				toast("已下发取消闹钟指令");
+				await loadAndRenderTab();
+			} catch (err) {
+				toast(err instanceof Error ? err.message : "取消闹钟失败");
+			}
+		});
+	}
 	bindWorkoutRows(el, workouts.recentItems ?? []);
+}
+
+function formatLiveMotionLabel(m: {
+	currentActivity: string;
+	stationaryMinutes?: number | null;
+	todaySteps?: number | null;
+}): string {
+	const actMap: Record<string, string> = {
+		stationary: "静止中",
+		walking: "步行中",
+		running: "跑步中",
+		cycling: "骑行中",
+		automotive: "乘车/驾车中",
+		unknown: "状态更新",
+	};
+	const parts: string[] = [actMap[m.currentActivity] ?? m.currentActivity];
+	if (
+		m.currentActivity === "stationary" &&
+		m.stationaryMinutes != null &&
+		m.stationaryMinutes >= 10
+	) {
+		parts.push(`已连续静止 ${m.stationaryMinutes} 分钟`);
+	}
+	if (m.todaySteps != null) {
+		parts.push(`实时步数 ${m.todaySteps.toLocaleString()} 步`);
+	}
+	return parts.join(" · ");
 }
 
 function renderWorkoutsTable(items: WorkoutItem[], compact = false) {
@@ -1702,14 +2064,94 @@ function bindWorkoutRows(container: HTMLElement, items: WorkoutItem[]) {
 					<div class="stat-mini"><div class="k">平均 / 最高心率</div><div class="v">${w.avgHr ?? "—"} / ${w.maxHr ?? "—"}</div></div>
 					<div class="stat-mini"><div class="k">距离 / 配速</div><div class="v" style="font-size:14px">${w.totalDistanceM ? `${(w.totalDistanceM / 1000).toFixed(2)} km` : "—"} · ${formatPace(w.avgPaceSecPerKm ?? null)}</div></div>
 				</div>
+				${
+					w.effortScore != null ||
+					w.elevationAscendedM != null ||
+					w.weatherTempC != null ||
+					w.avgPowerW != null ||
+					w.avgStrideLengthM != null ||
+					w.avgCadenceSpm != null ||
+					w.isIndoor !== undefined
+						? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px" class="num">
+								${w.effortScore != null ? `<span class="badge ok">吃力程度 ${w.effortScore} / 10</span>` : ""}
+								${w.isIndoor !== undefined ? `<span class="badge">${w.isIndoor ? "室内" : "户外"}</span>` : ""}
+								${w.avgPowerW != null ? `<span class="badge">平均功率 ${Math.round(w.avgPowerW)} W</span>` : ""}
+								${w.avgCadenceSpm != null ? `<span class="badge">步频 ${Math.round(w.avgCadenceSpm)} 步/分</span>` : ""}
+								${w.avgStrideLengthM != null ? `<span class="badge">步幅 ${w.avgStrideLengthM} m</span>` : ""}
+								${w.elevationAscendedM != null ? `<span class="badge">爬升 ${Math.round(w.elevationAscendedM)} m</span>` : ""}
+								${w.weatherTempC != null ? `<span class="badge">气温 ${w.weatherTempC}°C${w.weatherHumidityPct != null ? ` · 湿度 ${w.weatherHumidityPct}%` : ""}</span>` : ""}
+							</div>`
+						: ""
+				}
 				<div style="margin-top:16px">
 					<div class="label">心率区间分布</div>
 					<div id="chart-modal-hrzones" class="chart-box" style="height:142px;margin-top:6px"></div>
 				</div>
+				<div id="workout-detail-extra" style="margin-top:12px"></div>
 				<div class="modal-actions"><button class="btn primary" id="close-workout-modal">关闭详情</button></div>
 			`);
 			const zoneEl = document.getElementById("chart-modal-hrzones");
 			if (zoneEl) mountHrZonesChart(zoneEl, zones);
+			if (w.hasDetail) {
+				void apiFetch<WorkoutDetailResponse>(
+					`/api/dashboard/workouts/${encodeURIComponent(w.id)}`,
+				)
+					.then((res) => {
+						const extra = document.getElementById("workout-detail-extra");
+						if (!extra || !res.detail) return;
+						const splits = res.detail.splits ?? [];
+						const hrSeries = res.detail.heartRateSeries ?? [];
+						const routeCount = res.detail.routePoints?.length ?? 0;
+						const parts: string[] = [];
+						if (routeCount > 0) {
+							parts.push(
+								`<div style="font-size:12px;color:var(--muted);margin-bottom:8px">已记录户外路线轨迹（${routeCount} 个路线点）</div>`,
+							);
+						}
+						if (hrSeries.length > 1) {
+							parts.push(`
+								<div style="margin-bottom:10px">
+									<div class="label" style="margin-bottom:6px">运动心率曲线</div>
+									<div id="chart-modal-hrseries" class="chart-box" style="height:132px"></div>
+								</div>
+							`);
+						}
+						if (splits.length > 0) {
+							parts.push(`
+								<div class="label" style="margin-bottom:6px">分段配速</div>
+								<table class="clean">
+									<thead><tr><th>分段</th><th>距离</th><th>配速</th><th>均心率</th></tr></thead>
+									<tbody class="num">${splits
+										.slice(0, 12)
+										.map(
+											(s) =>
+												`<tr><td>#${s.index}</td><td>${(s.distanceM / 1000).toFixed(2)} km</td><td>${formatPace(s.paceSecPerKm ?? null)}</td><td>${s.avgHr ? `${Math.round(s.avgHr)} bpm` : "—"}</td></tr>`,
+										)
+										.join("")}</tbody>
+								</table>
+							`);
+						}
+						extra.innerHTML = parts.join("");
+						const hrEl = document.getElementById("chart-modal-hrseries");
+						if (hrEl && hrSeries.length > 1) {
+							const labels = hrSeries.map(
+								(pt) => `${Math.round(pt.tSec / 60)}m`,
+							);
+							mountTrendLineChart(hrEl, {
+								dates: labels,
+								labels,
+								values: hrSeries.map((pt) => Math.round(pt.bpm)),
+								unit: "bpm",
+								seriesName: "运动心率",
+								color: "var(--danger)",
+								baseLow: null,
+								baseHigh: null,
+								compact: true,
+							});
+						}
+					})
+					.catch(() => {});
+			}
 			document
 				.getElementById("close-workout-modal")
 				?.addEventListener("click", closeModal);
@@ -1913,6 +2355,9 @@ function renderDevicesTab(el: HTMLElement) {
 							<div style="font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
 								<span>${escapeHtml(dev.name)}</span>
 								${dev.pushCapable ? '<span class="badge ok">远程唤醒已就绪</span>' : '<span class="badge">本地主动同步</span>'}
+								${dev.runtime?.lowPowerMode ? '<span class="badge warn">低电量模式</span>' : ""}
+								${dev.runtime?.batteryLevel != null ? `<span class="badge num">电量 ${dev.runtime.batteryLevel}%${dev.runtime.batteryState === "charging" ? " · 充电中" : ""}</span>` : ""}
+								${dev.runtime?.isTravelingAcrossTimezones && dev.runtime.utcOffsetDeltaHours != null ? `<span class="badge warn num">时差 ${dev.runtime.utcOffsetDeltaHours > 0 ? "+" : ""}${dev.runtime.utcOffsetDeltaHours}h</span>` : ""}
 							</div>
 							<div style="font-size:12px;color:var(--muted);margin-top:2px">
 								${dev.systemVersion ? `iOS ${escapeHtml(dev.systemVersion)} · ` : ""}已开启 ${(dev.enabledCategories ?? []).length} / ${categories.length} 类数据 · 上次同步：${escapeHtml(dev.lastSyncText)}
@@ -2230,6 +2675,7 @@ function renderAgentsTab(el: HTMLElement) {
 							</label>
 							<label class="chk"><input type="checkbox" id="key-can-sync" checked /><span>允许请求同步</span></label>
 							<label class="chk"><input type="checkbox" id="key-can-notify" /><span>允许发送解锁通知</span></label>
+							<label class="chk"><input type="checkbox" id="key-can-write" disabled /><span>允许写入日程、待办与系统闹钟</span></label>
 						</div>
 						<div style="font-size:12px;color:var(--muted)">专属地址等同于访问凭证，只显示一次，泄露后请在下方立即撤销。</div>
 					</form>
@@ -2251,6 +2697,7 @@ function renderAgentsTab(el: HTMLElement) {
 							<span style="font-size:12px;font-weight:400;color:var(--muted)">${escapeHtml(a.sourceDomain || "OAuth 应用")}</span>
 							${a.canRequestSync ? '<span class="badge ok">允许请求同步</span>' : '<span class="badge">仅读已有数据</span>'}
 							${a.canNotifyUser ? '<span class="badge warn">允许发送解锁通知</span>' : ""}
+							${a.canWriteDevice ? '<span class="badge warn">允许写入日程与闹钟</span>' : ""}
 						</div>
 						<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:8px">
 							${(a.allowedCategories ?? [])
@@ -2304,6 +2751,9 @@ function renderAgentsTab(el: HTMLElement) {
 	const keyNotifyCb = document.getElementById(
 		"key-can-notify",
 	) as HTMLInputElement | null;
+	const keyWriteCb = document.getElementById(
+		"key-can-write",
+	) as HTMLInputElement | null;
 	const syncKeyFormControls = () => {
 		if (keyLocCb && keyLocPrecisionSel) {
 			if (!keyLocCb.checked) {
@@ -2321,9 +2771,25 @@ function renderAgentsTab(el: HTMLElement) {
 				keyNotifyCb.disabled = false;
 			}
 		}
+		if (keyWriteCb) {
+			const hasWritable = Array.from(
+				el.querySelectorAll<HTMLInputElement>('input[name="key-cat"]:checked'),
+			).some((i) => i.value === "schedule" || i.value === "alarms");
+			if (!hasWritable) {
+				keyWriteCb.checked = false;
+				keyWriteCb.disabled = true;
+			} else {
+				keyWriteCb.disabled = false;
+			}
+		}
 	};
 	keyLocCb?.addEventListener("change", syncKeyFormControls);
 	keySyncCb?.addEventListener("change", syncKeyFormControls);
+	for (const cb of el.querySelectorAll<HTMLInputElement>(
+		'input[name="key-cat"]',
+	)) {
+		cb.addEventListener("change", syncKeyFormControls);
+	}
 	syncKeyFormControls();
 
 	document
@@ -2342,6 +2808,13 @@ function renderAgentsTab(el: HTMLElement) {
 			const canNotifyUser =
 				canRequestSync &&
 				(document.getElementById("key-can-notify") as HTMLInputElement).checked;
+			const canWriteDevice =
+				(allowedCategories.includes("schedule") ||
+					allowedCategories.includes("alarms")) &&
+				Boolean(
+					(document.getElementById("key-can-write") as HTMLInputElement | null)
+						?.checked,
+				);
 			const locationPrecision: LocationPrecision = allowedCategories.includes(
 				"location",
 			)
@@ -2359,6 +2832,7 @@ function renderAgentsTab(el: HTMLElement) {
 						allowedCategories,
 						canRequestSync,
 						canNotifyUser,
+						canWriteDevice,
 						locationPrecision,
 					}),
 				});
@@ -2434,6 +2908,10 @@ function renderAgentsTab(el: HTMLElement) {
 							<span style="font-size:13px;font-weight:500">允许发送解锁通知</span>
 							<label class="switch"><input id="ed-notify" type="checkbox" ${a.canNotifyUser ? "checked" : ""} ${a.canRequestSync ? "" : "disabled"} /></label>
 						</div>
+						<div class="list-row" style="padding:10px 12px">
+							<span style="font-size:13px;font-weight:500">允许写入日程、待办与系统闹钟</span>
+							<label class="switch"><input id="ed-write" type="checkbox" ${a.canWriteDevice ? "checked" : ""} ${allowedSet.has("schedule") || allowedSet.has("alarms") ? "" : "disabled"} /></label>
+						</div>
 					</div>
 					<div class="modal-actions">
 						<button class="btn" type="button" id="cancel-ed-agent">取消</button>
@@ -2447,6 +2925,7 @@ function renderAgentsTab(el: HTMLElement) {
 			) as HTMLSelectElement;
 			const edSync = document.getElementById("ed-sync") as HTMLInputElement;
 			const edNotify = document.getElementById("ed-notify") as HTMLInputElement;
+			const edWrite = document.getElementById("ed-write") as HTMLInputElement;
 			const syncEditModalControls = () => {
 				if (!edLoc.checked) {
 					edLocPrecision.value = "area";
@@ -2460,9 +2939,25 @@ function renderAgentsTab(el: HTMLElement) {
 				} else {
 					edNotify.disabled = false;
 				}
+				const hasWritable = Array.from(
+					modalRoot.querySelectorAll<HTMLInputElement>(
+						'input[name="ed-cat"]:checked',
+					),
+				).some((i) => i.value === "schedule" || i.value === "alarms");
+				if (!hasWritable) {
+					edWrite.checked = false;
+					edWrite.disabled = true;
+				} else {
+					edWrite.disabled = false;
+				}
 			};
 			edLoc.addEventListener("change", syncEditModalControls);
 			edSync.addEventListener("change", syncEditModalControls);
+			for (const cb of modalRoot.querySelectorAll<HTMLInputElement>(
+				'input[name="ed-cat"]',
+			)) {
+				cb.addEventListener("change", syncEditModalControls);
+			}
 			document
 				.getElementById("cancel-ed-agent")
 				?.addEventListener("click", closeModal);
@@ -2483,6 +2978,10 @@ function renderAgentsTab(el: HTMLElement) {
 						: "area";
 					const canRequestSync = edSync.checked;
 					const canNotifyUser = canRequestSync && edNotify.checked;
+					const canWriteDevice =
+						(allowedCategories.includes("schedule") ||
+							allowedCategories.includes("alarms")) &&
+						edWrite.checked;
 					const displayName = (
 						document.getElementById("ed-name") as HTMLInputElement
 					).value.trim();
@@ -2494,6 +2993,7 @@ function renderAgentsTab(el: HTMLElement) {
 								allowedCategories,
 								canRequestSync,
 								canNotifyUser,
+								canWriteDevice,
 								locationPrecision,
 							}),
 						});

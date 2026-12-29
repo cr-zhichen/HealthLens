@@ -25,6 +25,9 @@ final class SyncEngine: ObservableObject {
     let api = APIClient()
     let healthKit = HealthKitManager()
     let locationManager = LocationManager()
+    let scheduleManager = ScheduleManager()
+    let alarmManager = AlarmKitManager()
+    let motionManager = MotionContextManager()
 
     @Published var credentials: PairedCredentials?
     @Published var onboardingCompleted: Bool
@@ -48,6 +51,13 @@ final class SyncEngine: ObservableObject {
     @Published var lastLocationSummary: String?
     @Published var lastLocationUpdatedAt: Date?
     @Published var locationAuthStatus: CLAuthorizationStatus
+    @Published var motionTrackingEnabled: Bool
+    @Published var syncWorkoutRoutes: Bool
+    @Published var shareDeviceRuntime: Bool
+    @Published var selectedCalendarIds: [String]
+    @Published var availableCalendars: [CalendarSourceOption] = []
+    @Published var activeAlarms: [DeviceAlarmPayload] = []
+    @Published var recentSignals: [ContextSignalPayload] = []
 
     private var apnsToken: String?
     private var apnsEnv: String = "production"
@@ -56,9 +66,10 @@ final class SyncEngine: ObservableObject {
     private var pendingCategoryBackfills: Set<HealthCategory> = []
     private var lastUploadedLocation: (lat: Double, lon: Double, label: String?, at: Date)?
     private var observerDebounceTask: Task<Void, Never>?
+    private var isDrainingCommands = false
 
     var enabledHealthCategories: Set<HealthCategory> {
-        enabledCategories.subtracting([.location])
+        Set(enabledCategories.filter(\.isHealthKitBacked))
     }
 
     private init() {
@@ -81,6 +92,13 @@ final class SyncEngine: ObservableObject {
         self.lastLocationSummary = stateStore.lastLocationSummary
         self.lastLocationUpdatedAt = stateStore.lastLocationUpdatedAt
         self.locationAuthStatus = locationManager.authorizationStatus
+        self.motionTrackingEnabled = stateStore.motionTrackingEnabled
+        self.syncWorkoutRoutes = stateStore.syncWorkoutRoutes
+        self.shareDeviceRuntime = stateStore.shareDeviceRuntime
+        self.selectedCalendarIds = stateStore.selectedCalendarIds
+        self.recentSignals = stateStore.recentSignalsCache
+        self.availableCalendars = scheduleManager.availableEventCalendars()
+        self.activeAlarms = alarmManager.loadCurrentAlarms(stateStore: stateStore)
         bindLocationCallbacks()
     }
 
@@ -216,9 +234,17 @@ final class SyncEngine: ObservableObject {
     func handleAppBecameActive() async {
         todayUploadedCount = stateStore.todayUploadedCount
         locationAuthStatus = locationManager.authorizationStatus
+        scheduleManager.refreshAuthorizationStatus()
+        alarmManager.refreshAuthorizationStatus()
+        motionManager.refreshAuthorizationStatus()
+        availableCalendars = scheduleManager.availableEventCalendars()
+        activeAlarms = alarmManager.loadCurrentAlarms(stateStore: stateStore)
+        recentSignals = stateStore.recentSignalsCache
         guard onboardingCompleted, let credentials else { return }
         await flushRetryQueue(credentials: credentials)
         await flushPendingLocationReport(credentials: credentials)
+        await flushPendingSignals(credentials: credentials)
+        await drainPendingDeviceCommands()
         await checkPendingRemoteRequests()
         // 一次性将近 90 天睡眠记录按「夜间主睡眠 / 白天小睡」重新拆分上传，修正旧版混入白天心率的记录
         if !stateStore.sleepSplitV2Migrated && enabledCategories.contains(.sleep) && !isSyncing {
@@ -231,6 +257,8 @@ final class SyncEngine: ObservableObject {
                 sourceLabel: !backfillDone ? "自动续传历史数据" : "前台自动同步",
                 daysWindow: dynamicDaysWindow()
             )
+        } else {
+            await pushDeviceMetadata()
         }
     }
 
@@ -244,7 +272,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.5"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -260,19 +288,37 @@ final class SyncEngine: ObservableObject {
         showBanner("已连接服务器 \(serverHostLabel)")
     }
 
-    func authorizeHealthKit(includeSimulatorWrite: Bool = false) async throws {
+    func authorizeHealthKit(
+        includeSimulatorWrite: Bool = false,
+        promptPerObject: Bool = false
+    ) async throws {
         #if targetEnvironment(simulator)
         let shareTypes = includeSimulatorWrite ? SimulatorSampleSeeder.writeTypes : Set<HKSampleType>()
         #else
         let shareTypes = Set<HKSampleType>()
         #endif
         if !enabledHealthCategories.isEmpty || !shareTypes.isEmpty {
-            try await healthKit.requestReadAuthorization(for: enabledHealthCategories, shareTypes: shareTypes)
+            try await healthKit.requestReadAuthorization(
+                for: enabledHealthCategories,
+                shareTypes: shareTypes,
+                promptPerObject: promptPerObject
+            )
             healthKit.setupBackgroundDelivery(for: enabledHealthCategories) { [weak self] in
                 await self?.scheduleObserverSync()
             }
         }
         await pushDeviceMetadata()
+    }
+
+    func requestMedicationPermissions() async {
+        do {
+            try await healthKit.requestMedicationObjectAuthorization()
+            if onboardingCompleted && enabledCategories.contains(.medications) {
+                await backfillSingleCategoryHistory(.medications)
+            }
+        } catch {
+            showBanner(error.localizedDescription)
+        }
     }
 
     func completeOnboarding(enableNotifications: Bool) async {
@@ -324,11 +370,52 @@ final class SyncEngine: ObservableObject {
             return
         }
 
+        if category == .schedule {
+            if enabled {
+                Task {
+                    _ = await scheduleManager.requestFullAccess()
+                    availableCalendars = scheduleManager.availableEventCalendars()
+                    guard onboardingCompleted else { return }
+                    await pushDeviceMetadata()
+                    await syncScheduleIfEnabled(syncRequestId: nil)
+                }
+            } else if onboardingCompleted {
+                Task { await pushDeviceMetadata() }
+            }
+            return
+        }
+
+        if category == .alarms {
+            if enabled {
+                Task {
+                    _ = await alarmManager.requestAuthorization()
+                    activeAlarms = alarmManager.loadCurrentAlarms(stateStore: stateStore)
+                    guard onboardingCompleted else { return }
+                    await pushDeviceMetadata()
+                    await syncAlarmsIfEnabled(syncRequestId: nil)
+                }
+            } else if onboardingCompleted {
+                Task { await pushDeviceMetadata() }
+            }
+            return
+        }
+
+        if category == .signals {
+            guard onboardingCompleted else { return }
+            Task {
+                await pushDeviceMetadata()
+                if enabled, let credentials {
+                    await flushPendingSignals(credentials: credentials)
+                }
+            }
+            return
+        }
+
         guard onboardingCompleted else { return }
 
         if enabled {
             Task {
-                try? await authorizeHealthKit()
+                try? await authorizeHealthKit(promptPerObject: category == .medications)
                 await backfillSingleCategoryHistory(category)
             }
         } else {
@@ -337,6 +424,81 @@ final class SyncEngine: ObservableObject {
             }
             Task { await pushDeviceMetadata() }
         }
+    }
+
+    func setMotionTrackingEnabled(_ enabled: Bool) {
+        motionTrackingEnabled = enabled
+        stateStore.motionTrackingEnabled = enabled
+        guard enabled else { return }
+        Task {
+            _ = await motionManager.requestAuthorization()
+            if onboardingCompleted {
+                await syncMotionIfEnabled(syncRequestId: nil)
+            }
+        }
+    }
+
+    func setSyncWorkoutRoutes(_ enabled: Bool) {
+        syncWorkoutRoutes = enabled
+        stateStore.syncWorkoutRoutes = enabled
+    }
+
+    func setShareDeviceRuntime(_ enabled: Bool) {
+        shareDeviceRuntime = enabled
+        stateStore.shareDeviceRuntime = enabled
+        guard onboardingCompleted else { return }
+        Task { await pushDeviceMetadata() }
+    }
+
+    func toggleCalendarSelection(_ calendarId: String) {
+        let allIds = Set(availableCalendars.map(\.id))
+        var set = selectedCalendarIds.isEmpty ? allIds : Set(selectedCalendarIds)
+        if set.contains(calendarId) {
+            if set.count <= 1 {
+                showBanner("至少保留一个同步日历")
+                return
+            }
+            set.remove(calendarId)
+        } else {
+            set.insert(calendarId)
+        }
+        // 全选时恢复为空数组，使新增日历默认自动纳入同步
+        selectedCalendarIds = (!allIds.isEmpty && set == allIds) ? [] : Array(set).sorted()
+        stateStore.selectedCalendarIds = selectedCalendarIds
+        if onboardingCompleted && enabledCategories.contains(.schedule) {
+            Task { await syncScheduleIfEnabled(syncRequestId: nil) }
+        }
+    }
+
+    func syncScheduleManually() async {
+        guard enabledCategories.contains(.schedule) else { return }
+        let ok = await syncScheduleIfEnabled(syncRequestId: nil)
+        if ok {
+            showBanner("已同步日程与提醒事项")
+        }
+    }
+
+    func cancelActiveAlarm(id: String) async {
+        do {
+            try alarmManager.cancelAlarm(idString: id, stateStore: stateStore)
+            activeAlarms = alarmManager.activeAlarms
+            await syncAlarmsIfEnabled(syncRequestId: nil)
+            showBanner("已取消系统闹钟")
+        } catch {
+            showBanner(error.localizedDescription)
+        }
+    }
+
+    func clearContextSignals() async {
+        stateStore.pendingSignals = []
+        stateStore.recentSignalsCache = []
+        recentSignals = []
+        guard let credentials else { return }
+        try? await api.reportSignals(
+            credentials: credentials,
+            request: SignalsReportRequest(signals: [], clearAll: true)
+        )
+        showBanner("已清空场景信号记录")
     }
 
     func setRecordBriefVisits(_ enabled: Bool) {
@@ -436,17 +598,24 @@ final class SyncEngine: ObservableObject {
 
     func pushDeviceMetadata() async {
         guard let credentials else { return }
+        let runtime = shareDeviceRuntime ? DeviceRuntimeInspector.capture() : nil
         let payload = DevicePatchPayload(
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.5",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
             enabledCategories: enabledCategories.map(\.rawValue).sorted(),
             backfillProgress: backfillProgress,
-            backfillDone: backfillDone
+            backfillDone: backfillDone,
+            deviceTimezone: runtime?.deviceTimezone,
+            batteryLevel: runtime?.batteryLevel,
+            batteryState: runtime?.batteryState,
+            lowPowerMode: runtime?.lowPowerMode,
+            audioRoute: runtime?.audioRoute,
+            clearRuntime: shareDeviceRuntime ? nil : true
         )
         try? await api.patchDevice(credentials: credentials, payload: payload)
     }
@@ -499,6 +668,8 @@ final class SyncEngine: ObservableObject {
         let window = daysWindow ?? dynamicDaysWindow(minimum: 7)
         let healthCategories = enabledHealthCategories
         await flushRetryQueue(credentials: credentials)
+        await flushPendingSignals(credentials: credentials)
+        await drainPendingDeviceCommands()
         var locationUpdated = false
         let isManualTrigger = sourceLabel.contains("手动")
             || sourceLabel.contains("下拉")
@@ -513,6 +684,10 @@ final class SyncEngine: ObservableObject {
                 )
             }
         }
+        await syncMotionIfEnabled(syncRequestId: nil)
+        await syncAlarmsIfEnabled(syncRequestId: nil)
+        _ = await syncScheduleIfEnabled(syncRequestId: nil)
+        await pushDeviceMetadata()
 
         var needsEpochRecovery = false
         if healthCategories.isEmpty {
@@ -671,22 +846,40 @@ final class SyncEngine: ObservableObject {
         let targetCategories = requestedCategories.map { enabledCategories.intersection($0) } ?? enabledCategories
         let wantsLocation = (requestedCategories?.contains(.location) ?? enabledCategories.contains(.location))
             && enabledCategories.contains(.location)
-        let healthCategories = targetCategories.subtracting([.location])
+        let wantsAlarms = (requestedCategories?.contains(.alarms) ?? enabledCategories.contains(.alarms))
+            && enabledCategories.contains(.alarms)
+        let wantsSchedule = (requestedCategories?.contains(.schedule) ?? enabledCategories.contains(.schedule))
+            && enabledCategories.contains(.schedule)
+        let wantsMotion = (requestedCategories?.contains(.activity) ?? enabledCategories.contains(.activity))
+            && enabledCategories.contains(.activity)
+            && motionTrackingEnabled
+        let healthCategories = Set(targetCategories.filter(\.isHealthKitBacked))
 
-        // 纯位置刷新请求：即使设备锁屏或正在同步健康数据，也可直接通过 CoreLocation 单次定位完成，不触发锁屏提醒
-        if healthCategories.isEmpty {
-            guard wantsLocation else { return .lockedHandled }
-            let ok = await reportCurrentLocation(source: .onDemand, syncRequestId: syncRequestId)
-            if ok {
-                appendLog(
-                    source: "\(initiator) 请求位置",
-                    detail: lastLocationSummary.map { "静默刷新完成：\($0)" } ?? "静默位置刷新完成",
-                    status: "已完成",
-                    ok: true
-                )
-                return .uploaded
+        // 顺手消费待执行的下行写入指令与刷新锁屏可读的实时动作/系统闹钟
+        await drainPendingDeviceCommands()
+        if wantsMotion {
+            await syncMotionIfEnabled(syncRequestId: syncRequestId)
+        }
+        if wantsAlarms {
+            await syncAlarmsIfEnabled(syncRequestId: healthCategories.isEmpty ? syncRequestId : nil)
+        }
+
+        // 纯位置或纯闹钟刷新请求：即使设备锁屏或正在同步健康数据，也可直接后台完成，不触发锁屏提醒
+        if healthCategories.isEmpty && !wantsSchedule {
+            if wantsLocation {
+                let ok = await reportCurrentLocation(source: .onDemand, syncRequestId: syncRequestId)
+                if ok {
+                    appendLog(
+                        source: "\(initiator) 请求位置",
+                        detail: lastLocationSummary.map { "静默刷新完成：\($0)" } ?? "静默位置刷新完成",
+                        status: "已完成",
+                        ok: true
+                    )
+                    return .uploaded
+                }
+                return .failed
             }
-            return .failed
+            return wantsAlarms ? .uploaded : .lockedHandled
         }
 
         guard !isSyncing else { return .lockedHandled }
@@ -695,6 +888,46 @@ final class SyncEngine: ObservableObject {
 
         if wantsLocation {
             _ = await reportCurrentLocation(source: .onDemand, syncRequestId: syncRequestId)
+        }
+        if wantsSchedule {
+            if healthCategories.isEmpty && !UIApplication.shared.isProtectedDataAvailable {
+                guard notifyIfLocked else {
+                    appendLog(
+                        source: "\(initiator) 请求同步",
+                        detail: "手机处于锁屏状态，本次请求未开启解锁提醒",
+                        status: "等待解锁",
+                        ok: false
+                    )
+                    return .lockedHandled
+                }
+                let lockRes = try? await api.reportLocked(credentials: credentials, syncRequestId: syncRequestId)
+                let statusText: String = switch lockRes?.status {
+                case "skipped_dnd": "免打扰跳过"
+                case "skipped_cooldown": "冷却期跳过"
+                case "notified_user": "已发解锁提醒"
+                default: "等待解锁"
+                }
+                appendLog(
+                    source: "\(initiator) 请求同步",
+                    detail: lockRes?.note ?? "手机处于锁屏状态，已通知服务端处理",
+                    status: statusText,
+                    ok: false
+                )
+                return .lockedHandled
+            }
+            let scheduleOk = await syncScheduleIfEnabled(syncRequestId: healthCategories.isEmpty ? syncRequestId : nil)
+            if healthCategories.isEmpty {
+                if scheduleOk {
+                    appendLog(
+                        source: "\(initiator) 请求日程",
+                        detail: "静默同步日程与待办完成",
+                        status: "已完成",
+                        ok: true
+                    )
+                    return .uploaded
+                }
+                return .failed
+            }
         }
 
         let window = dynamicDaysWindow(minimum: 3)
@@ -1058,6 +1291,12 @@ final class SyncEngine: ObservableObject {
         lastLocationSummary = nil
         lastLocationUpdatedAt = nil
         lastUploadedLocation = nil
+        motionTrackingEnabled = false
+        syncWorkoutRoutes = true
+        shareDeviceRuntime = true
+        selectedCalendarIds = []
+        activeAlarms = []
+        recentSignals = []
         showBanner("已断开设备配对")
     }
 
@@ -1127,6 +1366,9 @@ final class SyncEngine: ObservableObject {
             syncRequestId: nil,
             overridePlaceLabel: nil
         )
+        // 借用低功耗位置唤醒窗口顺手刷新动作/久坐快照与待执行下行指令
+        await syncMotionIfEnabled(syncRequestId: nil)
+        await drainPendingDeviceCommands()
     }
 
     private func handleCapturedVisit(_ visit: CLVisit) async {
@@ -1307,6 +1549,199 @@ final class SyncEngine: ObservableObject {
         map[HealthCategory.location.rawValue] = now
         categoryLastSync = map
         stateStore.categoryLastSync = map
+    }
+
+    func handleRemoteCommandPush() async -> Bool {
+        let bgTask = beginBackgroundProtection(name: "HealthLensDeviceCommand")
+        defer { endBackgroundProtection(bgTask) }
+        return await drainPendingDeviceCommands()
+    }
+
+    @discardableResult
+    func drainPendingDeviceCommands() async -> Bool {
+        guard onboardingCompleted, let credentials, !isDrainingCommands else { return false }
+        isDrainingCommands = true
+        defer { isDrainingCommands = false }
+
+        guard let res = try? await api.fetchPendingCommands(credentials: credentials),
+              !res.commands.isEmpty else {
+            return false
+        }
+
+        var didExecuteAny = false
+        var shouldSyncSchedule = false
+        var shouldSyncAlarms = false
+
+        for cmd in res.commands {
+            if let cachedNativeId = stateStore.executedNativeId(for: cmd.id) {
+                try? await api.reportCommandResult(
+                    credentials: credentials,
+                    commandId: cmd.id,
+                    result: CommandResultRequest(
+                        status: "executed",
+                        result: ["nativeId": .string(cachedNativeId), "deduplicated": .bool(true)],
+                        error: nil
+                    )
+                )
+                continue
+            }
+
+            if cmd.category == "alarms" {
+                guard enabledCategories.contains(.alarms) else {
+                    try? await api.reportCommandResult(
+                        credentials: credentials,
+                        commandId: cmd.id,
+                        result: CommandResultRequest(status: "failed", result: nil, error: "手机端尚未开启「系统闹钟与倒计时」")
+                    )
+                    continue
+                }
+                do {
+                    let (nativeId, extra) = try await alarmManager.executeCommand(cmd, stateStore: stateStore)
+                    stateStore.recordExecutedCommand(commandId: cmd.id, nativeId: nativeId)
+                    try? await api.reportCommandResult(
+                        credentials: credentials,
+                        commandId: cmd.id,
+                        result: CommandResultRequest(status: "executed", result: extra, error: nil)
+                    )
+                    didExecuteAny = true
+                    shouldSyncAlarms = true
+                    let title = cmd.payload["title"]?.stringValue ?? "系统闹钟"
+                    appendLog(
+                        source: "\(cmd.initiator) 闹钟指令",
+                        detail: cmd.kind == "alarm_cancel" ? "已取消闹钟" : "已设定系统闹钟「\(title)」",
+                        status: "已完成",
+                        ok: true
+                    )
+                } catch {
+                    try? await api.reportCommandResult(
+                        credentials: credentials,
+                        commandId: cmd.id,
+                        result: CommandResultRequest(status: "failed", result: nil, error: error.localizedDescription)
+                    )
+                    appendLog(source: "\(cmd.initiator) 闹钟指令", detail: error.localizedDescription, status: "执行失败", ok: false)
+                }
+            } else if cmd.category == "schedule" {
+                guard enabledCategories.contains(.schedule) else {
+                    try? await api.reportCommandResult(
+                        credentials: credentials,
+                        commandId: cmd.id,
+                        result: CommandResultRequest(status: "failed", result: nil, error: "手机端尚未开启「日历与提醒事项」")
+                    )
+                    continue
+                }
+                do {
+                    let (nativeId, extra) = try await scheduleManager.executeCommand(cmd)
+                    stateStore.recordExecutedCommand(commandId: cmd.id, nativeId: nativeId)
+                    try? await api.reportCommandResult(
+                        credentials: credentials,
+                        commandId: cmd.id,
+                        result: CommandResultRequest(status: "executed", result: extra, error: nil)
+                    )
+                    didExecuteAny = true
+                    shouldSyncSchedule = true
+                    let title = cmd.payload["title"]?.stringValue ?? "日程与提醒"
+                    appendLog(
+                        source: "\(cmd.initiator) 日程写入",
+                        detail: "已写入系统日历/提醒事项「\(title)」",
+                        status: "已完成",
+                        ok: true
+                    )
+                } catch ScheduleAccessError.protectedDataLocked {
+                    try? await api.reportCommandResult(
+                        credentials: credentials,
+                        commandId: cmd.id,
+                        result: CommandResultRequest(status: "locked_pending", result: nil, error: "手机锁屏，解锁后自动写入")
+                    )
+                    appendLog(source: "\(cmd.initiator) 日程写入", detail: "手机锁屏暂无法写入系统日历，解锁后自动完成", status: "等待解锁", ok: false)
+                } catch {
+                    try? await api.reportCommandResult(
+                        credentials: credentials,
+                        commandId: cmd.id,
+                        result: CommandResultRequest(status: "failed", result: nil, error: error.localizedDescription)
+                    )
+                    appendLog(source: "\(cmd.initiator) 日程写入", detail: error.localizedDescription, status: "执行失败", ok: false)
+                }
+            }
+        }
+
+        if shouldSyncAlarms {
+            await syncAlarmsIfEnabled(syncRequestId: nil)
+        }
+        if shouldSyncSchedule {
+            _ = await syncScheduleIfEnabled(syncRequestId: nil)
+        }
+        return didExecuteAny
+    }
+
+    func syncMotionIfEnabled(syncRequestId: String?) async {
+        guard onboardingCompleted,
+              let credentials,
+              enabledCategories.contains(.activity),
+              motionTrackingEnabled else { return }
+        guard let snapshot = await motionManager.captureSnapshot(syncRequestId: syncRequestId) else { return }
+        try? await api.reportMotion(credentials: credentials, payload: snapshot)
+    }
+
+    @discardableResult
+    func syncScheduleIfEnabled(syncRequestId: String?) async -> Bool {
+        guard onboardingCompleted,
+              let credentials,
+              enabledCategories.contains(.schedule) else { return false }
+        do {
+            let payload = try await scheduleManager.collectSnapshot(
+                selectedCalendarIds: selectedCalendarIds,
+                syncRequestId: syncRequestId
+            )
+            try await api.syncSchedule(credentials: credentials, request: payload)
+            var map = categoryLastSync
+            map[HealthCategory.schedule.rawValue] = Date()
+            categoryLastSync = map
+            stateStore.categoryLastSync = map
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func syncAlarmsIfEnabled(syncRequestId: String?) async {
+        guard onboardingCompleted,
+              let credentials,
+              enabledCategories.contains(.alarms) else { return }
+        let list = alarmManager.loadCurrentAlarms(stateStore: stateStore)
+        activeAlarms = list
+        do {
+            try await api.syncAlarms(
+                credentials: credentials,
+                request: AlarmsSyncRequest(syncRequestId: syncRequestId, alarms: list, clearAll: nil)
+            )
+            var map = categoryLastSync
+            map[HealthCategory.alarms.rawValue] = Date()
+            categoryLastSync = map
+            stateStore.categoryLastSync = map
+        } catch {
+            // 忽略瞬态网络异常
+        }
+    }
+
+    private func flushPendingSignals(credentials: PairedCredentials) async {
+        guard enabledCategories.contains(.signals) else { return }
+        let queued = stateStore.pendingSignals
+        guard !queued.isEmpty else { return }
+        do {
+            try await api.reportSignals(
+                credentials: credentials,
+                request: SignalsReportRequest(signals: queued, clearAll: nil)
+            )
+            stateStore.pendingSignals = []
+            var map = categoryLastSync
+            map[HealthCategory.signals.rawValue] = Date()
+            categoryLastSync = map
+            stateStore.categoryLastSync = map
+        } catch APIClientError.unauthorized {
+            stateStore.pendingSignals = []
+        } catch {
+            // 保留离线队列待下次补传
+        }
     }
 
     private func flushPendingLocationReport(credentials: PairedCredentials) async {

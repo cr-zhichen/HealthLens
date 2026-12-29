@@ -210,3 +210,27 @@ export function isInDndWindow(
 	}
 	return currentMin >= start || currentMin < end;
 }
+
+/** 计算指定 IANA 时区在给定时间戳下的 UTC 偏移（单位：分钟），无效时区返回 null。 */
+export function timezoneOffsetMinutes(
+	timezone: string | null | undefined,
+	epochMs = Date.now(),
+): number | null {
+	const tz = timezone?.trim();
+	if (!tz) return null;
+	try {
+		const parts = new Intl.DateTimeFormat("en-CA", {
+			timeZone: tz,
+			hour: "2-digit",
+			timeZoneName: "longOffset",
+		}).formatToParts(new Date(epochMs));
+		const raw = parts.find((p) => p.type === "timeZoneName")?.value ?? "";
+		if (raw === "GMT" || raw === "UTC") return 0;
+		const m = /^GMT([+-])(\d{1,2}):(\d{2})$/.exec(raw);
+		if (!m) return null;
+		const sign = m[1] === "-" ? -1 : 1;
+		return sign * (Number(m[2]) * 60 + Number(m[3]));
+	} catch {
+		return null;
+	}
+}

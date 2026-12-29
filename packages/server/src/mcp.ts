@@ -9,11 +9,19 @@ import {
 	analyzeSleep,
 	analyzeWorkouts,
 	compareTrendsAndBaseline,
+	getDailyContextSummary,
 	getFreshnessInfo,
 	getHealthOverview,
+	getWorkoutDetail,
 	queryHealthRecords,
+	queryMedicationsSummary,
 	queryMetricSeries,
 } from "./analytics.ts";
+import {
+	enqueueDeviceCommand,
+	getDeviceAlarmsView,
+	getScheduleSnapshotView,
+} from "./context.ts";
 import { formatLocalIso } from "./http.ts";
 import { getLocationContext, sanitizeLocationPrecision } from "./location.ts";
 import { requestActiveSync } from "./sync.ts";
@@ -26,18 +34,20 @@ import type {
 	AgentGrantRow,
 	AppEnv,
 	CategoryId,
+	DeviceCommandRow,
 	LocationPrecision,
 	UserRow,
 } from "./types.ts";
 
-const MCP_INSTRUCTIONS = `健康透镜（HealthLens）是用户的自托管个人健康数据中心，所有统计计算均在服务端完成，仅返回当前授权范围内的健康指标与可选位置上下文。
+const MCP_INSTRUCTIONS = `健康透镜（HealthLens）是用户的自托管个人健康与生活上下文数据中心，所有统计计算均在服务端完成，仅返回当前授权范围内的健康指标、环境天气、日程待办、系统闹钟与场景信号。
 
 使用建议：
-1. 优先调用 get_health_overview 了解用户近期整体状态（睡眠、心率/HRV、活动、体征、运动、位置上下文及数据新鲜度）。
-2. 如需单独查看当前所在城市、行政区、自定义地点标签、街道地标或近期停留点，调用 get_location_context（需授权 location 分类；按授权精度返回 area / landmark / exact，未授精确坐标时不返回经纬度）。
-3. 如果返回的 freshness.isStale 为 true 且需要最新数据，可调用 request_data_sync 请求手机刷新（仅刷新位置可传 categories: ["location"]，锁屏也可后台获取），随后通过 get_sync_status 查询同步是否完成。
-4. 查询指标时间序列用 query_metric_series；深度分析睡眠用 analyze_sleep；分析运动训练用 analyze_workouts；对比周期变化与 90 天个人基线用 compare_trends_and_baseline；查看血压/血糖/体成分/症状/正念等离散记录用 query_health_records。
-5. 严格尊重用户的指标授权边界：未授权的分类不要反复请求。`;
+1. 优先调用 get_health_overview 了解用户近期整体状态（睡眠与作息规律度、心率/HRV、活动与实时久坐动作、体征、运动、位置与天气、近期日程/待办/闹钟/用药/场景信号及同步新鲜度）。
+2. 如需单独查看当前位置、天气/空气质量、近期停留点与每日环境历史，调用 get_location_context（需授权 location 分类；按授权精度返回 area / landmark / exact，未授精确坐标时不返回经纬度）。
+3. 如果返回的 freshness.isStale 为 true 且需要最新数据，可调用 request_data_sync 请求手机刷新（仅刷新位置传 ["location"]、仅刷新闹钟传 ["alarms"]，锁屏也可后台完成），随后通过 get_sync_status 查询同步或设备写入指令进度。
+4. 查询指标历史用 query_metric_series；深度睡眠与作息规律度用 analyze_sleep；运动列表用 analyze_workouts，单次训练配速分段/心率曲线/轨迹用 get_workout_detail；周期对比与 90 天基线用 compare_trends_and_baseline；离散样本（含心情标签与原因、心电图、听力图、心理量表）用 query_health_records；用药清单与依从率用 query_medications；聚合查询近期日程、待办、场景信号、闹钟与每日环境用 get_daily_context。
+5. 若已获授「允许写入日程、待办与系统闹钟」（canWriteDevice），可用 manage_schedule 写入/修改/完成/删除手机原生「日历」与「提醒事项」，用 manage_alarms 创建/修改/取消穿透静音与专注模式的 iOS AlarmKit 系统闹钟与倒计时（AlarmKit 仅管理健康透镜创建的闹钟）。
+6. 严格尊重用户的指标授权边界：未授权的分类或写权限不要反复请求。`;
 
 /** 递归移除对象中值为 null / undefined 的空字段，减少大模型读取无数据字段的 Token 消耗。 */
 function pruneNulls(value: unknown): unknown {
@@ -97,6 +107,7 @@ function buildMcpServer(
 		grant.location_precision,
 		allowedSet.has("location"),
 	);
+	const canWriteDevice = grant.can_write_device === 1;
 
 	async function touchUsage(): Promise<void> {
 		await env.DB.prepare(
@@ -129,7 +140,7 @@ function buildMcpServer(
 				allowedCategories,
 				date,
 				Date.now(),
-				{ locationPrecision },
+				{ locationPrecision, env },
 			);
 			return jsonTextResult({
 				authorizedCategories: allowedCategories,
@@ -387,26 +398,563 @@ function buildMcpServer(
 			const ctx = await getLocationContext(env.DB, user, {
 				precision: locationPrecision,
 				includeVisits: include_visits ?? true,
+				includeWeather: true,
+				env,
 			});
 			return jsonTextResult(ctx);
 		},
 	);
 
 	server.registerTool(
+		"get_workout_detail",
+		{
+			title: "获取单次运动深度详情",
+			description:
+				"按 workout_id 获取单次运动记录的详细元数据（RPE 吃力程度、室内/户外、当时温湿度）以及存储在归档中的每公里分段配速、心率序列与降采样户外路线。",
+			inputSchema: z.object({
+				workout_id: z
+					.string()
+					.min(1)
+					.describe("analyze_workouts 返回的运动记录 ID"),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ workout_id }) => {
+			await touchUsage();
+			if (!allowedSet.has("workouts")) {
+				return errorResult("当前授权未包含「运动记录」分类。");
+			}
+			const res = await getWorkoutDetail(env.DB, env.STORAGE, user, workout_id);
+			if (!res) {
+				return errorResult("未找到对应的运动记录。");
+			}
+			return jsonTextResult(res);
+		},
+	);
+
+	server.registerTool(
+		"query_medications",
+		{
+			title: "查询用药与补剂记录",
+			description:
+				"查询用户在苹果健康中追踪的药物/补剂清单、近期服用与漏服记录及依从率统计（需授权 medications 分类）。",
+			inputSchema: z.object({
+				days: z
+					.number()
+					.int()
+					.min(1)
+					.max(365)
+					.optional()
+					.describe("回溯天数，默认 30 天"),
+				include_archived: z
+					.boolean()
+					.optional()
+					.describe("是否包含已归档药物，默认 false"),
+				limit: z
+					.number()
+					.int()
+					.min(1)
+					.max(200)
+					.optional()
+					.describe("服药记录条数上限，默认 50"),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ days, include_archived, limit }) => {
+			await touchUsage();
+			if (!allowedSet.has("medications")) {
+				return errorResult("当前授权未包含「用药与补剂」分类。");
+			}
+			return jsonTextResult(
+				await queryMedicationsSummary(env.DB, user, {
+					days,
+					includeArchived: include_archived,
+					limit,
+				}),
+			);
+		},
+	);
+
+	server.registerTool(
+		"get_daily_context",
+		{
+			title: "获取日程、待办、闹钟、场景信号与每日环境",
+			description:
+				"按已授权范围聚合返回近期与未来日程、未完成待办提醒（schedule）、健康透镜系统闹钟（alarms）、快捷指令/随手记生活信号（signals）、实时动作与久坐状态（activity）及每日天气与空气质量历史（location）。",
+			inputSchema: z.object({
+				past_days: z
+					.number()
+					.int()
+					.min(0)
+					.max(30)
+					.optional()
+					.describe("回溯日程天数，默认 7 天"),
+				future_days: z
+					.number()
+					.int()
+					.min(1)
+					.max(30)
+					.optional()
+					.describe("前瞻日程天数，默认 7 天"),
+				env_days: z
+					.number()
+					.int()
+					.min(1)
+					.max(90)
+					.optional()
+					.describe("每日环境历史天数，默认 7 天"),
+				signal_days: z
+					.number()
+					.int()
+					.min(1)
+					.max(90)
+					.optional()
+					.describe("场景信号回溯天数，默认 7 天"),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ past_days, future_days, env_days, signal_days }) => {
+			await touchUsage();
+			const relevant: CategoryId[] = [
+				"schedule",
+				"alarms",
+				"signals",
+				"activity",
+				"location",
+			];
+			if (!relevant.some((c) => allowedSet.has(c))) {
+				return errorResult(
+					"当前授权未包含日程、闹钟、场景信号、活动或位置中的任意分类。",
+				);
+			}
+			return jsonTextResult(
+				await getDailyContextSummary(env.DB, user, allowedCategories, {
+					pastDays: past_days,
+					futureDays: future_days,
+					envDays: env_days,
+					signalDays: signal_days,
+				}),
+			);
+		},
+	);
+
+	server.registerTool(
+		"manage_schedule",
+		{
+			title: "读写手机原生「日历」与「提醒事项」",
+			description:
+				"查看或通过静默推送向用户 iPhone 原生「日历」和「提醒事项」写入、修改、完成或删除条目（写操作需同时授权 schedule 分类和「允许写入日程、待办与系统闹钟」权限）。",
+			inputSchema: z.object({
+				action: z
+					.enum([
+						"list",
+						"create_event",
+						"update_event",
+						"delete_event",
+						"create_reminder",
+						"update_reminder",
+						"complete_reminder",
+						"delete_reminder",
+					])
+					.describe("操作类型"),
+				event_id: z.string().optional().describe("修改或删除日历事件时的 ID"),
+				reminder_id: z
+					.string()
+					.optional()
+					.describe("修改、完成或删除提醒事项时的 ID"),
+				title: z.string().max(200).optional().describe("日程或提醒标题"),
+				start_iso: z
+					.string()
+					.optional()
+					.describe(
+						"日程开始时间（ISO-8601，含时区偏移如 2026-12-30T10:15:00+09:00）",
+					),
+				end_iso: z
+					.string()
+					.optional()
+					.describe("日程结束时间（ISO-8601）；省略时默认开始后 1 小时"),
+				due_iso: z
+					.string()
+					.optional()
+					.describe(
+						"提醒事项到期提醒时间（ISO-8601，可触发系统通知与 Apple Watch 震动）",
+					),
+				is_all_day: z.boolean().optional().describe("是否全天日程"),
+				location: z.string().max(240).optional().describe("地点说明"),
+				notes: z.string().max(600).optional().describe("备注"),
+				calendar_title: z
+					.string()
+					.max(120)
+					.optional()
+					.describe("目标日历名称（省略时用默认日历）"),
+				list_title: z
+					.string()
+					.max(120)
+					.optional()
+					.describe("目标提醒列表名称（省略时用默认列表）"),
+				priority: z
+					.number()
+					.int()
+					.min(0)
+					.max(9)
+					.optional()
+					.describe("提醒优先级（0 无，1 高，5 中，9 低）"),
+				completed: z
+					.boolean()
+					.optional()
+					.describe("complete_reminder 时的目标状态，默认 true"),
+				past_days: z
+					.number()
+					.int()
+					.min(0)
+					.max(30)
+					.optional()
+					.describe("list 时的回溯天数"),
+				future_days: z
+					.number()
+					.int()
+					.min(1)
+					.max(30)
+					.optional()
+					.describe("list 时的前瞻天数"),
+			}),
+			annotations: { readOnlyHint: false, openWorldHint: false },
+		},
+		async (args) => {
+			await touchUsage();
+			if (!allowedSet.has("schedule")) {
+				return errorResult("当前授权未包含「日历与提醒事项」分类。");
+			}
+			if (args.action === "list") {
+				return jsonTextResult(
+					await getScheduleSnapshotView(env.DB, user, {
+						pastDays: args.past_days ?? 7,
+						futureDays: args.future_days ?? 7,
+					}),
+				);
+			}
+			if (!canWriteDevice) {
+				return errorResult(
+					"当前应用没有写入日程与提醒事项的权限，请提醒用户在健康透镜控制台「AI 应用」中开启「允许写入日程、待办与系统闹钟」。",
+				);
+			}
+
+			const parseIso = (iso?: string): number | null => {
+				if (!iso) return null;
+				const ms = Date.parse(iso);
+				return Number.isFinite(ms) ? ms : null;
+			};
+
+			try {
+				if (args.action === "create_event" || args.action === "update_event") {
+					const startAt = parseIso(args.start_iso);
+					if (
+						args.action === "create_event" &&
+						(!args.title?.trim() || startAt === null)
+					) {
+						return errorResult(
+							"创建日程必须提供 title 与有效的 ISO-8601 start_iso。",
+						);
+					}
+					if (args.action === "update_event" && !args.event_id?.trim()) {
+						return errorResult("更新日程必须提供 event_id。");
+					}
+					const endAt =
+						parseIso(args.end_iso) ??
+						(startAt !== null ? startAt + 3_600_000 : null);
+					const res = await enqueueDeviceCommand(env, {
+						user,
+						grant,
+						initiatorLabel: grant.display_name,
+						category: "schedule",
+						kind: "calendar_upsert",
+						payload: {
+							...(args.event_id ? { eventId: args.event_id } : {}),
+							...(args.title ? { title: args.title.trim() } : {}),
+							...(startAt !== null ? { startAt } : {}),
+							...(endAt !== null ? { endAt } : {}),
+							...(args.is_all_day !== undefined
+								? { isAllDay: args.is_all_day }
+								: {}),
+							...(args.location !== undefined
+								? { location: args.location }
+								: {}),
+							...(args.notes !== undefined ? { notes: args.notes } : {}),
+							...(args.calendar_title
+								? { calendarTitle: args.calendar_title }
+								: {}),
+						},
+					});
+					return jsonTextResult(res);
+				}
+
+				if (args.action === "delete_event") {
+					if (!args.event_id?.trim()) {
+						return errorResult("删除日程必须提供 event_id。");
+					}
+					const res = await enqueueDeviceCommand(env, {
+						user,
+						grant,
+						initiatorLabel: grant.display_name,
+						category: "schedule",
+						kind: "calendar_delete",
+						payload: { eventId: args.event_id.trim() },
+					});
+					return jsonTextResult(res);
+				}
+
+				if (
+					args.action === "create_reminder" ||
+					args.action === "update_reminder"
+				) {
+					if (args.action === "create_reminder" && !args.title?.trim()) {
+						return errorResult("创建提醒事项必须提供 title。");
+					}
+					if (args.action === "update_reminder" && !args.reminder_id?.trim()) {
+						return errorResult("更新提醒事项必须提供 reminder_id。");
+					}
+					const dueAt = parseIso(args.due_iso);
+					if (args.due_iso && dueAt === null) {
+						return errorResult(
+							"due_iso 格式无效，请使用含时区的 ISO-8601 时间。",
+						);
+					}
+					const res = await enqueueDeviceCommand(env, {
+						user,
+						grant,
+						initiatorLabel: grant.display_name,
+						category: "schedule",
+						kind: "reminder_upsert",
+						payload: {
+							...(args.reminder_id ? { reminderId: args.reminder_id } : {}),
+							...(args.title ? { title: args.title.trim() } : {}),
+							...(dueAt !== null ? { dueAt, hasTime: true } : {}),
+							...(args.notes !== undefined ? { notes: args.notes } : {}),
+							...(args.list_title ? { listTitle: args.list_title } : {}),
+							...(args.priority !== undefined
+								? { priority: args.priority }
+								: {}),
+						},
+					});
+					return jsonTextResult(res);
+				}
+
+				if (args.action === "complete_reminder") {
+					if (!args.reminder_id?.trim()) {
+						return errorResult("完成提醒事项必须提供 reminder_id。");
+					}
+					const res = await enqueueDeviceCommand(env, {
+						user,
+						grant,
+						initiatorLabel: grant.display_name,
+						category: "schedule",
+						kind: "reminder_complete",
+						payload: {
+							reminderId: args.reminder_id.trim(),
+							completed: args.completed ?? true,
+						},
+					});
+					return jsonTextResult(res);
+				}
+
+				if (!args.reminder_id?.trim()) {
+					return errorResult("删除提醒事项必须提供 reminder_id。");
+				}
+				const res = await enqueueDeviceCommand(env, {
+					user,
+					grant,
+					initiatorLabel: grant.display_name,
+					category: "schedule",
+					kind: "reminder_delete",
+					payload: { reminderId: args.reminder_id.trim() },
+				});
+				return jsonTextResult(res);
+			} catch (err) {
+				return errorResult(
+					err instanceof Error ? err.message : "下发日程指令失败",
+				);
+			}
+		},
+	);
+
+	server.registerTool(
+		"manage_alarms",
+		{
+			title: "管理 iPhone 系统级强闹钟与倒计时（AlarmKit）",
+			description:
+				"查看、创建、修改或取消由健康透镜管理的 iOS AlarmKit 系统级闹钟与倒计时（可穿透静音和专注模式全音量响铃、显示全屏闹钟与灵动岛实时活动；仅管理健康透镜创建的闹钟，不改动系统自带「时钟」App 闹钟；写操作需授权 alarms 分类和「允许写入日程、待办与系统闹钟」权限）。",
+			inputSchema: z.object({
+				action: z
+					.enum(["list", "create", "update", "cancel"])
+					.describe("操作类型"),
+				alarm_id: z
+					.string()
+					.uuid()
+					.optional()
+					.describe("update / cancel 时的闹钟 UUID；create 时可省略自动生成"),
+				title: z
+					.string()
+					.max(160)
+					.optional()
+					.describe("闹钟或倒计时标题，如「10:00 退房去机场」"),
+				kind: z
+					.enum(["fixed", "relative", "timer"])
+					.optional()
+					.describe(
+						"fixed 定点单次闹钟、relative 按时分/每周重复闹钟、timer 倒计时",
+					),
+				fire_iso: z
+					.string()
+					.optional()
+					.describe("kind=fixed 时的响铃时间（ISO-8601，含时区偏移）"),
+				hour: z
+					.number()
+					.int()
+					.min(0)
+					.max(23)
+					.optional()
+					.describe("kind=relative 时的小时（0-23）"),
+				minute: z
+					.number()
+					.int()
+					.min(0)
+					.max(59)
+					.optional()
+					.describe("kind=relative 时的分钟（0-59）"),
+				weekdays: z
+					.array(z.number().int().min(1).max(7))
+					.max(7)
+					.optional()
+					.describe(
+						"kind=relative 时的每周重复日（1=周一 … 7=周日；空数组为单次）",
+					),
+				duration_sec: z
+					.number()
+					.int()
+					.min(5)
+					.max(86_400)
+					.optional()
+					.describe("kind=timer 时的倒计时秒数"),
+				snooze_sec: z
+					.number()
+					.int()
+					.min(60)
+					.max(3600)
+					.optional()
+					.describe("可选贪睡间隔秒数（如 540 表示 9 分钟）"),
+			}),
+			annotations: { readOnlyHint: false, openWorldHint: false },
+		},
+		async (args) => {
+			await touchUsage();
+			if (!allowedSet.has("alarms")) {
+				return errorResult("当前授权未包含「系统闹钟与倒计时」分类。");
+			}
+			if (args.action === "list") {
+				return jsonTextResult({
+					alarms: await getDeviceAlarmsView(env.DB, user),
+				});
+			}
+			if (!canWriteDevice) {
+				return errorResult(
+					"当前应用没有管理系统闹钟的权限，请提醒用户在健康透镜控制台「AI 应用」中开启「允许写入日程、待办与系统闹钟」。",
+				);
+			}
+			try {
+				if (args.action === "cancel") {
+					if (!args.alarm_id) {
+						return errorResult("取消闹钟必须提供 alarm_id。");
+					}
+					const res = await enqueueDeviceCommand(env, {
+						user,
+						grant,
+						initiatorLabel: grant.display_name,
+						category: "alarms",
+						kind: "alarm_cancel",
+						payload: { alarmId: args.alarm_id },
+					});
+					return jsonTextResult(res);
+				}
+
+				if (args.action === "update" && !args.alarm_id) {
+					return errorResult("更新闹钟必须提供 alarm_id。");
+				}
+				const kind =
+					args.kind ??
+					(args.duration_sec ? "timer" : args.fire_iso ? "fixed" : "relative");
+				const title = args.title?.trim() || "健康透镜闹钟";
+				const alarmId = args.alarm_id ?? crypto.randomUUID();
+				let fixedAt: number | null = null;
+				if (kind === "fixed") {
+					const parsed = args.fire_iso ? Date.parse(args.fire_iso) : Number.NaN;
+					if (!Number.isFinite(parsed)) {
+						return errorResult(
+							"定点闹钟（fixed）必须提供有效的 ISO-8601 fire_iso。",
+						);
+					}
+					fixedAt = parsed;
+				} else if (kind === "relative") {
+					if (args.hour === undefined || args.minute === undefined) {
+						return errorResult(
+							"相对时间闹钟（relative）必须提供 hour 与 minute。",
+						);
+					}
+				} else if (kind === "timer") {
+					if (!args.duration_sec) {
+						return errorResult("倒计时（timer）必须提供 duration_sec。");
+					}
+				}
+
+				const res = await enqueueDeviceCommand(env, {
+					user,
+					grant,
+					initiatorLabel: grant.display_name,
+					category: "alarms",
+					kind: "alarm_schedule",
+					payload: {
+						alarmId,
+						title,
+						kind,
+						...(fixedAt !== null ? { fixedAt } : {}),
+						...(args.hour !== undefined ? { hour: args.hour } : {}),
+						...(args.minute !== undefined ? { minute: args.minute } : {}),
+						...(args.weekdays ? { weekdays: args.weekdays } : {}),
+						...(args.duration_sec !== undefined
+							? { durationSec: args.duration_sec }
+							: {}),
+						...(args.snooze_sec !== undefined
+							? { snoozeSec: args.snooze_sec }
+							: {}),
+					},
+				});
+				return jsonTextResult({ alarmId, ...res });
+			} catch (err) {
+				return errorResult(
+					err instanceof Error ? err.message : "下发闹钟指令失败",
+				);
+			}
+		},
+	);
+
+	server.registerTool(
 		"get_sync_status",
 		{
-			title: "查询设备同步状态与刷新进度",
+			title: "查询设备同步状态、刷新进度与指令结果",
 			description:
-				"查看用户 iPhone 的上次同步时间、已开启的健康分类、推送通道状态，或按 sync_request_id 查询主动同步请求的最新进展。",
+				"查看用户 iPhone 的上次同步时间、已开启的数据分类、设备电源/时区状态、推送通道状态，或按 sync_request_id / command_id 查询主动同步请求或日程/闹钟写入指令的最新进展。",
 			inputSchema: z.object({
 				sync_request_id: z
 					.string()
 					.optional()
 					.describe("request_data_sync 返回的同步请求 ID"),
+				command_id: z
+					.string()
+					.optional()
+					.describe("manage_schedule 或 manage_alarms 返回的指令 ID"),
 			}),
 			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
-		async ({ sync_request_id }) => {
+		async ({ sync_request_id, command_id }) => {
 			await touchUsage();
 			const freshness = await getFreshnessInfo(env.DB, user.id, Date.now(), {
 				timezone: user.timezone,
@@ -442,11 +990,36 @@ function buildMcpServer(
 						}
 					: { id: sync_request_id, status: "not_found" };
 			}
+			let commandStatus: Record<string, unknown> | null = null;
+			if (command_id) {
+				const cmdRow = await env.DB.prepare(
+					"SELECT * FROM device_commands WHERE id = ? AND user_id = ?",
+				)
+					.bind(command_id, user.id)
+					.first<DeviceCommandRow>();
+				commandStatus = cmdRow
+					? {
+							id: cmdRow.id,
+							category: cmdRow.category,
+							kind: cmdRow.kind,
+							status: cmdRow.status,
+							result: cmdRow.result_json
+								? JSON.parse(cmdRow.result_json)
+								: null,
+							error: cmdRow.error_text,
+							createdAt: cmdRow.created_at,
+							createdLocal: formatLocalIso(cmdRow.created_at, user.timezone),
+							executedAt: cmdRow.executed_at,
+							executedLocal: formatLocalIso(cmdRow.executed_at, user.timezone),
+						}
+					: { id: command_id, status: "not_found" };
+			}
 			const locationFreshness = allowedSet.has("location")
 				? (
 						await getLocationContext(env.DB, user, {
 							precision: "area",
 							includeVisits: false,
+							includeWeather: false,
 						})
 					).freshness
 				: null;
@@ -457,9 +1030,11 @@ function buildMcpServer(
 					allowedCategories,
 					canRequestSync: grant.can_request_sync === 1,
 					canNotifyUser: grant.can_notify_user === 1,
+					canWriteDevice,
 					locationPrecision,
 				},
 				syncRequest: requestStatus,
+				deviceCommand: commandStatus,
 			});
 		},
 	);
@@ -520,6 +1095,8 @@ function buildMcpServer(
 			}
 			const isLocationOnly =
 				targetCategories.length === 1 && targetCategories[0] === "location";
+			const isAlarmsOnly =
+				targetCategories.length === 1 && targetCategories[0] === "alarms";
 			try {
 				const res = await requestActiveSync(env, {
 					user,
@@ -527,12 +1104,15 @@ function buildMcpServer(
 					initiatorLabel: grant.display_name,
 					maxAgeMinutes: max_age_minutes ?? 60,
 					categories: targetCategories,
-					notifyIfLocked: isLocationOnly ? false : (notify_if_locked ?? true),
+					notifyIfLocked:
+						isLocationOnly || isAlarmsOnly ? false : (notify_if_locked ?? true),
 					reason:
 						reason ??
 						(isLocationOnly
 							? "AI 查询需要最新位置上下文"
-							: "AI 查询需要最新健康数据"),
+							: isAlarmsOnly
+								? "AI 查询需要最新系统闹钟状态"
+								: "AI 查询需要最新健康数据"),
 				});
 				return jsonTextResult(res);
 			} catch (err) {

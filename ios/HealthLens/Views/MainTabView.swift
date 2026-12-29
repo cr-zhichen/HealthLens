@@ -219,11 +219,11 @@ private struct MetricsTabView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         SectionHeaderLabel(
                             title: "健康分类",
-                            trailing: "已开启 \(engine.enabledHealthCategories.count) / \(HealthCategory.healthCases.count)"
+                            trailing: "已开启 \(engine.enabledHealthCategories.count) / \(HealthCategory.healthKitCases.count)"
                         )
 
                         PanelCard {
-                            ForEach(Array(HealthCategory.healthCases.enumerated()), id: \.element.id) { idx, category in
+                            ForEach(Array(HealthCategory.healthKitCases.enumerated()), id: \.element.id) { idx, category in
                                 let enabled = engine.enabledCategories.contains(category)
                                 let expanded = expandedCategory == category
 
@@ -268,12 +268,75 @@ private struct MetricsTabView: View {
                                     .padding(.vertical, 11)
 
                                     if expanded {
-                                        Text(category.itemLabels.joined(separator: " · "))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineSpacing(4)
-                                            .padding(.horizontal, 16)
-                                            .padding(.bottom, 12)
+                                        VStack(alignment: .leading, spacing: 10) {
+                                            Text(category.itemLabels.joined(separator: " · "))
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineSpacing(4)
+
+                                            if category == .activity && enabled {
+                                                Divider()
+                                                HStack(spacing: 12) {
+                                                    VStack(alignment: .leading, spacing: 2) {
+                                                        Text("实时动作与锁屏步数")
+                                                            .font(.footnote.weight(.medium))
+                                                            .foregroundStyle(.primary)
+                                                        Text("识别久坐与乘车状态，并在锁屏后台刷新今日步数")
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                    Spacer(minLength: 8)
+                                                    Toggle("", isOn: Binding(
+                                                        get: { engine.motionTrackingEnabled },
+                                                        set: { engine.setMotionTrackingEnabled($0) }
+                                                    ))
+                                                    .labelsHidden()
+                                                    .tint(QuietPalette.toggleTint)
+                                                }
+                                            }
+
+                                            if category == .workouts && enabled {
+                                                Divider()
+                                                HStack(spacing: 12) {
+                                                    VStack(alignment: .leading, spacing: 2) {
+                                                        Text("同步户外运动路线轨迹")
+                                                            .font(.footnote.weight(.medium))
+                                                            .foregroundStyle(.primary)
+                                                        Text("上传每公里分段配速与运动路线供复盘")
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                    Spacer(minLength: 8)
+                                                    Toggle("", isOn: Binding(
+                                                        get: { engine.syncWorkoutRoutes },
+                                                        set: { engine.setSyncWorkoutRoutes($0) }
+                                                    ))
+                                                    .labelsHidden()
+                                                    .tint(QuietPalette.toggleTint)
+                                                }
+                                            }
+
+                                            if category == .medications && enabled {
+                                                Divider()
+                                                Button {
+                                                    Task { await engine.requestMedicationPermissions() }
+                                                } label: {
+                                                    HStack {
+                                                        Text("选择允许同步的药物")
+                                                            .font(.footnote.weight(.medium))
+                                                            .foregroundStyle(.primary)
+                                                        Spacer()
+                                                        Image(systemName: "chevron.right")
+                                                            .font(.system(size: 10, weight: .semibold))
+                                                            .foregroundStyle(.tertiary)
+                                                    }
+                                                    .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                        .padding(.horizontal, 16)
+                                        .padding(.bottom, 12)
                                     }
                                 }
                             }
@@ -283,6 +346,9 @@ private struct MetricsTabView: View {
                     }
 
                     locationSection
+                    scheduleSection
+                    alarmsSection
+                    signalsSection
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -452,6 +518,269 @@ private struct MetricsTabView: View {
         }
     }
 
+    @ViewBuilder
+    private var scheduleSection: some View {
+        let enabled = engine.enabledCategories.contains(.schedule)
+
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeaderLabel(title: "日历与提醒事项")
+
+            PanelCard {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(HealthCategory.schedule.displayName)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text(enabled ? engine.scheduleManager.statusDescription : "未开启")
+                            .font(.caption)
+                            .foregroundStyle(enabled ? .secondary : .tertiary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 10)
+                    Toggle("", isOn: Binding(
+                        get: { enabled },
+                        set: { engine.toggleCategory(.schedule, enabled: $0) }
+                    ))
+                    .labelsHidden()
+                    .tint(QuietPalette.toggleTint)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+
+                if enabled {
+                    if !engine.scheduleManager.isAnyAuthorized {
+                        Divider().padding(.leading, 16)
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            HStack {
+                                Text("前往系统设置开启日历与提醒事项权限")
+                                    .font(.subheadline)
+                                    .foregroundStyle(QuietPalette.warning)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Divider().padding(.leading, 16)
+                        Button {
+                            Task { await engine.syncScheduleManually() }
+                        } label: {
+                            HStack {
+                                Text("立即同步日程与待办")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text(syncSubtitle(for: .schedule, enabled: true))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if !engine.availableCalendars.isEmpty {
+                            Divider().padding(.leading, 16)
+                            ForEach(Array(engine.availableCalendars.prefix(8).enumerated()), id: \.element.id) { idx, cal in
+                                if idx > 0 {
+                                    Divider().padding(.leading, 16)
+                                }
+                                let isSelected = engine.selectedCalendarIds.isEmpty || engine.selectedCalendarIds.contains(cal.id)
+                                Button {
+                                    engine.toggleCalendarSelection(cal.id)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(cal.title)
+                                                .font(.footnote)
+                                                .foregroundStyle(.primary)
+                                            Text(cal.sourceTitle)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: isSelected ? "checkmark" : "circle")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(isSelected ? QuietPalette.statusOnline : .secondary)
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 9)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+
+            SectionFooterLabel(text: "同步前后 14 天日程与未完成待办，并支持已授权 AI 应用写入系统日历与提醒。")
+        }
+    }
+
+    @ViewBuilder
+    private var alarmsSection: some View {
+        let enabled = engine.enabledCategories.contains(.alarms)
+
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeaderLabel(title: "系统闹钟与倒计时")
+
+            PanelCard {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(HealthCategory.alarms.displayName)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text(enabled ? engine.alarmManager.statusDescription : "未开启")
+                            .font(.caption)
+                            .foregroundStyle(enabled ? .secondary : .tertiary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 10)
+                    Toggle("", isOn: Binding(
+                        get: { enabled },
+                        set: { engine.toggleCategory(.alarms, enabled: $0) }
+                    ))
+                    .labelsHidden()
+                    .tint(QuietPalette.toggleTint)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+
+                if enabled && !engine.activeAlarms.isEmpty {
+                    ForEach(engine.activeAlarms) { alarm in
+                        Divider().padding(.leading, 16)
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(alarm.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text(alarmSummaryText(alarm))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("取消闹钟") {
+                                Task { await engine.cancelActiveAlarm(id: alarm.id) }
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(QuietPalette.destructive)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
+                }
+            }
+
+            SectionFooterLabel(text: "创建可穿透静音与专注模式的系统闹钟，仅管理健康透镜创建的闹钟。")
+        }
+    }
+
+    @ViewBuilder
+    private var signalsSection: some View {
+        let enabled = engine.enabledCategories.contains(.signals)
+
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeaderLabel(title: "场景信号与随手记")
+
+            PanelCard {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(HealthCategory.signals.displayName)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text(enabled ? "可在系统「快捷指令」自动化与 Siri 中上报状态" : "未开启")
+                            .font(.caption)
+                            .foregroundStyle(enabled ? .secondary : .tertiary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 10)
+                    Toggle("", isOn: Binding(
+                        get: { enabled },
+                        set: { engine.toggleCategory(.signals, enabled: $0) }
+                    ))
+                    .labelsHidden()
+                    .tint(QuietPalette.toggleTint)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+
+                if enabled {
+                    ForEach(engine.recentSignals.prefix(5)) { sig in
+                        Divider().padding(.leading, 16)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sig.title)
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                if let val = sig.valueText, !val.isEmpty {
+                                    Text(val)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Text(Date(timeIntervalSince1970: Double(sig.recordedAt) / 1000.0), format: .dateTime.month().day().hour().minute())
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                    }
+
+                    if !engine.recentSignals.isEmpty {
+                        Divider().padding(.leading, 16)
+                        Button {
+                            Task { await engine.clearContextSignals() }
+                        } label: {
+                            HStack {
+                                Text("清空信号记录")
+                                    .font(.subheadline)
+                                    .foregroundStyle(QuietPalette.destructive)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            SectionFooterLabel(text: "在「快捷指令」中搜索健康透镜即可配置起床闹钟、专注模式或操作按钮随手记。")
+        }
+    }
+
+    private func alarmSummaryText(_ alarm: DeviceAlarmPayload) -> String {
+        if alarm.kind == "fixed", let ms = alarm.fixedAt {
+            let dt = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+            return dt.formatted(date: .abbreviated, time: .shortened)
+        }
+        if alarm.kind == "relative", let h = alarm.hour, let m = alarm.minute {
+            return String(format: "%02d:%02d", h, m)
+        }
+        if let dur = alarm.durationSec {
+            return "倒计时 \(max(1, dur / 60)) 分钟"
+        }
+        switch alarm.state {
+        case "countdown": return "倒计时中"
+        case "paused": return "已暂停"
+        case "alerting": return "响铃中"
+        default: return "已设定"
+        }
+    }
+
     private func locationSubtitle(enabled: Bool) -> String {
         guard enabled else { return "未开启" }
         if engine.locationAuthStatus == .denied || engine.locationAuthStatus == .restricted {
@@ -575,6 +904,28 @@ private struct SettingsTabView: View {
                         SectionHeaderLabel(title: "数据与设备")
 
                         PanelCard {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("附带设备运行状态")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.primary)
+                                    Text("同步时附带时区偏移、充电与低电量状态")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 10)
+                                Toggle("", isOn: Binding(
+                                    get: { engine.shareDeviceRuntime },
+                                    set: { engine.setShareDeviceRuntime($0) }
+                                ))
+                                .labelsHidden()
+                                .tint(QuietPalette.toggleTint)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+
+                            Divider().padding(.leading, 16)
+
                             Button {
                                 Task { await engine.reconcileLast30Days() }
                             } label: {

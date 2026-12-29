@@ -123,6 +123,29 @@ const HealthSampleInput = z.object({
 	payload: z.record(z.string(), z.unknown()).default({}),
 });
 
+const MedicationInput = z.object({
+	id: z.string().min(1).max(128),
+	displayName: z.string().min(1).max(160),
+	nickname: z.string().max(120).nullable().optional(),
+	generalForm: z.string().max(64).default("unknown"),
+	isArchived: z.boolean().default(false),
+	hasSchedule: z.boolean().default(false),
+});
+
+const MedicationLogInput = z.object({
+	id: z.string().min(1).max(128),
+	medicationId: z.string().min(1).max(128),
+	medicationName: z.string().min(1).max(160),
+	status: z.string().min(1).max(32),
+	scheduleType: z.string().min(1).max(32).default("schedule"),
+	scheduledAt: z.number().int().nullable().optional(),
+	loggedAt: z.number().int(),
+	localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+	doseQuantity: z.number().nullable().optional(),
+	scheduledQuantity: z.number().nullable().optional(),
+	unit: z.string().max(32).default(""),
+});
+
 const SyncUploadSchema = z.object({
 	batchId: z.string().min(4).max(128),
 	syncRequestId: z.string().min(1).max(128).nullable().optional(),
@@ -132,6 +155,8 @@ const SyncUploadSchema = z.object({
 	sleepSessions: z.array(SleepSessionInput).default([]),
 	workouts: z.array(WorkoutInput).default([]),
 	samples: z.array(HealthSampleInput).default([]),
+	medications: z.array(MedicationInput).default([]),
+	medicationLogs: z.array(MedicationLogInput).default([]),
 	deletedIds: z.array(z.string().min(1).max(128)).default([]),
 	reconcileDates: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).default([]),
 	workoutDetails: z.record(z.string(), z.unknown()).optional(),
@@ -255,9 +280,27 @@ export async function handleSyncUpload(
 		);
 		const workoutIdsIncluded = new Set(payload.workouts.map((w) => w.id));
 		const sampleIdsIncluded = new Set(payload.samples.map((s) => s.id));
+		const medLogIdsIncluded = new Set(payload.medicationLogs.map((l) => l.id));
 
 		for (const date of payload.reconcileDates) {
 			for (const cat of categories) {
+				if (cat === "medications") {
+					const existingMedLogs = await env.DB.prepare(
+						"SELECT id FROM medication_logs WHERE user_id = ? AND local_date = ? AND deleted_at IS NULL",
+					)
+						.bind(user.id, date)
+						.all<{ id: string }>();
+					for (const row of existingMedLogs.results) {
+						if (!medLogIdsIncluded.has(row.id)) {
+							reconcileDeletedCount++;
+							stmts.push(
+								env.DB.prepare(
+									"UPDATE medication_logs SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ?",
+								).bind(now, now, user.id, row.id),
+							);
+						}
+					}
+				}
 				if (cat === "sleep" && !sleepDatesIncluded.has(date)) {
 					const existingSleep = await env.DB.prepare(
 						"SELECT COUNT(*) AS cnt FROM sleep_sessions WHERE user_id = ? AND date = ? AND deleted_at IS NULL",
@@ -975,15 +1018,204 @@ export async function handleSyncUpload(
 		}
 	}
 
+	// 5b. Diff & Upsert medications & medication_logs
+	const dedupMeds = new Map<string, z.infer<typeof MedicationInput>>();
+	for (const med of payload.medications) {
+		dedupMeds.set(med.id, med);
+	}
+	const changedMeds: Array<z.infer<typeof MedicationInput>> = [];
+	if (dedupMeds.size > 0) {
+		const existingMedMap = new Map<
+			string,
+			{
+				id: string;
+				display_name: string;
+				nickname: string | null;
+				general_form: string;
+				is_archived: number;
+				has_schedule: number;
+				deleted_at: number | null;
+			}
+		>();
+		for (const ids of chunkArray([...dedupMeds.keys()])) {
+			const placeholders = ids.map(() => "?").join(",");
+			const rows = await env.DB.prepare(
+				`SELECT id, display_name, nickname, general_form, is_archived, has_schedule, deleted_at
+				 FROM medications
+				 WHERE user_id = ? AND id IN (${placeholders})`,
+			)
+				.bind(user.id, ...ids)
+				.all<{
+					id: string;
+					display_name: string;
+					nickname: string | null;
+					general_form: string;
+					is_archived: number;
+					has_schedule: number;
+					deleted_at: number | null;
+				}>();
+			for (const r of rows.results) existingMedMap.set(r.id, r);
+		}
+		for (const med of dedupMeds.values()) {
+			const isArchived = med.isArchived ? 1 : 0;
+			const hasSchedule = med.hasSchedule ? 1 : 0;
+			const prev = existingMedMap.get(med.id);
+			if (
+				prev &&
+				prev.deleted_at === null &&
+				prev.display_name === med.displayName &&
+				sameText(prev.nickname, med.nickname) &&
+				prev.general_form === med.generalForm &&
+				prev.is_archived === isArchived &&
+				prev.has_schedule === hasSchedule
+			) {
+				unchangedCount++;
+				continue;
+			}
+			changedMeds.push(med);
+			stmts.push(
+				env.DB.prepare(
+					`INSERT INTO medications (
+						id, user_id, display_name, nickname, general_form, is_archived, has_schedule, deleted_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+					ON CONFLICT(user_id, id) DO UPDATE SET
+						display_name = excluded.display_name,
+						nickname = excluded.nickname,
+						general_form = excluded.general_form,
+						is_archived = excluded.is_archived,
+						has_schedule = excluded.has_schedule,
+						deleted_at = NULL,
+						updated_at = excluded.updated_at`,
+				).bind(
+					med.id,
+					user.id,
+					med.displayName.trim(),
+					med.nickname?.trim() || null,
+					med.generalForm,
+					isArchived,
+					hasSchedule,
+					now,
+				),
+			);
+		}
+	}
+
+	const dedupMedLogs = new Map<string, z.infer<typeof MedicationLogInput>>();
+	for (const log of payload.medicationLogs) {
+		dedupMedLogs.set(log.id, log);
+	}
+	const changedMedLogs: Array<z.infer<typeof MedicationLogInput>> = [];
+	if (dedupMedLogs.size > 0) {
+		const existingLogMap = new Map<
+			string,
+			{
+				id: string;
+				medication_id: string;
+				medication_name: string;
+				status: string;
+				schedule_type: string;
+				scheduled_at: number | null;
+				logged_at: number;
+				local_date: string;
+				dose_quantity: number | null;
+				scheduled_quantity: number | null;
+				unit: string;
+				deleted_at: number | null;
+			}
+		>();
+		for (const ids of chunkArray([...dedupMedLogs.keys()])) {
+			const placeholders = ids.map(() => "?").join(",");
+			const rows = await env.DB.prepare(
+				`SELECT id, medication_id, medication_name, status, schedule_type, scheduled_at,
+				        logged_at, local_date, dose_quantity, scheduled_quantity, unit, deleted_at
+				 FROM medication_logs
+				 WHERE user_id = ? AND id IN (${placeholders})`,
+			)
+				.bind(user.id, ...ids)
+				.all<{
+					id: string;
+					medication_id: string;
+					medication_name: string;
+					status: string;
+					schedule_type: string;
+					scheduled_at: number | null;
+					logged_at: number;
+					local_date: string;
+					dose_quantity: number | null;
+					scheduled_quantity: number | null;
+					unit: string;
+					deleted_at: number | null;
+				}>();
+			for (const r of rows.results) existingLogMap.set(r.id, r);
+		}
+		for (const log of dedupMedLogs.values()) {
+			const prev = existingLogMap.get(log.id);
+			if (
+				prev &&
+				prev.deleted_at === null &&
+				prev.medication_id === log.medicationId &&
+				prev.medication_name === log.medicationName &&
+				prev.status === log.status &&
+				prev.schedule_type === log.scheduleType &&
+				sameNum(prev.scheduled_at, log.scheduledAt) &&
+				prev.logged_at === log.loggedAt &&
+				prev.local_date === log.localDate &&
+				sameNum(prev.dose_quantity, log.doseQuantity) &&
+				sameNum(prev.scheduled_quantity, log.scheduledQuantity) &&
+				prev.unit === log.unit
+			) {
+				unchangedCount++;
+				continue;
+			}
+			changedMedLogs.push(log);
+			stmts.push(
+				env.DB.prepare(
+					`INSERT INTO medication_logs (
+						id, user_id, medication_id, medication_name, status, schedule_type, scheduled_at,
+						logged_at, local_date, dose_quantity, scheduled_quantity, unit, deleted_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+					ON CONFLICT(user_id, id) DO UPDATE SET
+						medication_id = excluded.medication_id,
+						medication_name = excluded.medication_name,
+						status = excluded.status,
+						schedule_type = excluded.schedule_type,
+						scheduled_at = excluded.scheduled_at,
+						logged_at = excluded.logged_at,
+						local_date = excluded.local_date,
+						dose_quantity = excluded.dose_quantity,
+						scheduled_quantity = excluded.scheduled_quantity,
+						unit = excluded.unit,
+						deleted_at = NULL,
+						updated_at = excluded.updated_at`,
+				).bind(
+					log.id,
+					user.id,
+					log.medicationId,
+					log.medicationName.trim(),
+					log.status,
+					log.scheduleType,
+					log.scheduledAt ?? null,
+					log.loggedAt,
+					log.localDate,
+					log.doseQuantity ?? null,
+					log.scheduledQuantity ?? null,
+					log.unit,
+					now,
+				),
+			);
+		}
+	}
+
 	// 6. 删除同步（tombstone）：仅对库中仍存活的记录执行软删除并计入实际删除数
 	const uniqueDelIds = [...new Set(payload.deletedIds)];
 	const effectiveDeletedIds: string[] = [];
 	if (uniqueDelIds.length > 0) {
 		const activeWorkoutIds = new Set<string>();
 		const activeSampleIds = new Set<string>();
+		const activeMedLogIds = new Set<string>();
 		for (const ids of chunkArray(uniqueDelIds)) {
 			const placeholders = ids.map(() => "?").join(",");
-			const [wRows, sRows] = await Promise.all([
+			const [wRows, sRows, mRows] = await Promise.all([
 				env.DB.prepare(
 					`SELECT id FROM workouts WHERE user_id = ? AND deleted_at IS NULL AND id IN (${placeholders})`,
 				)
@@ -994,9 +1226,15 @@ export async function handleSyncUpload(
 				)
 					.bind(user.id, ...ids)
 					.all<{ id: string }>(),
+				env.DB.prepare(
+					`SELECT id FROM medication_logs WHERE user_id = ? AND deleted_at IS NULL AND id IN (${placeholders})`,
+				)
+					.bind(user.id, ...ids)
+					.all<{ id: string }>(),
 			]);
 			for (const r of wRows.results) activeWorkoutIds.add(r.id);
 			for (const r of sRows.results) activeSampleIds.add(r.id);
+			for (const r of mRows.results) activeMedLogIds.add(r.id);
 		}
 		for (const delId of uniqueDelIds) {
 			let touched = false;
@@ -1016,6 +1254,14 @@ export async function handleSyncUpload(
 					).bind(now, now, user.id, delId),
 				);
 			}
+			if (activeMedLogIds.has(delId)) {
+				touched = true;
+				stmts.push(
+					env.DB.prepare(
+						"UPDATE medication_logs SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+					).bind(now, now, user.id, delId),
+				);
+			}
 			if (touched) {
 				effectiveDeletedIds.push(delId);
 			}
@@ -1027,7 +1273,9 @@ export async function handleSyncUpload(
 		changedHourly.length +
 		changedSleeps.length +
 		changedWorkouts.length +
-		changedSamples.length;
+		changedSamples.length +
+		changedMeds.length +
+		changedMedLogs.length;
 	const effectiveDeletedCount =
 		effectiveDeletedIds.length + reconcileDeletedCount;
 	const hasEffectiveChanges =
@@ -1046,6 +1294,8 @@ export async function handleSyncUpload(
 			sleepSessions: changedSleeps,
 			workouts: changedWorkouts,
 			samples: changedSamples,
+			...(changedMeds.length > 0 ? { medications: changedMeds } : {}),
+			...(changedMedLogs.length > 0 ? { medicationLogs: changedMedLogs } : {}),
 			deletedIds: effectiveDeletedIds,
 			reconcileDates: payload.reconcileDates,
 			...(payload.workoutDetails
@@ -1270,9 +1520,12 @@ export async function requestActiveSync(
 		: [...CATEGORY_IDS];
 	const isLocationOnly =
 		requestedCats.length === 1 && requestedCats[0] === "location";
+	const isAlarmsOnly =
+		requestedCats.length === 1 && requestedCats[0] === "alarms";
 	const includesLocation = requestedCats.includes("location");
-	// 位置刷新可在锁屏状态通过 CoreLocation 直接完成，无需升级锁屏可见提醒
-	const effectiveNotifyIfLocked = isLocationOnly ? false : opts.notifyIfLocked;
+	// 位置与系统闹钟刷新可在锁屏状态直接完成，无需升级锁屏可见提醒
+	const effectiveNotifyIfLocked =
+		isLocationOnly || isAlarmsOnly ? false : opts.notifyIfLocked;
 
 	const device = opts.deviceId
 		? activeDevices.find((d) => d.id === opts.deviceId)

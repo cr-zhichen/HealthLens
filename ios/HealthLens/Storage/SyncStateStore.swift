@@ -334,6 +334,127 @@ final class SyncStateStore {
         pendingLocationReport = next
     }
 
+    var motionTrackingEnabled: Bool {
+        get { defaults.bool(forKey: prefix + "motion_tracking_enabled") }
+        set { defaults.set(newValue, forKey: prefix + "motion_tracking_enabled") }
+    }
+
+    var syncWorkoutRoutes: Bool {
+        get {
+            if defaults.object(forKey: prefix + "sync_workout_routes") == nil { return true }
+            return defaults.bool(forKey: prefix + "sync_workout_routes")
+        }
+        set { defaults.set(newValue, forKey: prefix + "sync_workout_routes") }
+    }
+
+    var shareDeviceRuntime: Bool {
+        get {
+            if defaults.object(forKey: prefix + "share_device_runtime") == nil { return true }
+            return defaults.bool(forKey: prefix + "share_device_runtime")
+        }
+        set { defaults.set(newValue, forKey: prefix + "share_device_runtime") }
+    }
+
+    var selectedCalendarIds: [String] {
+        get { defaults.stringArray(forKey: prefix + "selected_cal_ids") ?? [] }
+        set { defaults.set(newValue, forKey: prefix + "selected_cal_ids") }
+    }
+
+    var alarmMetadataMap: [String: StoredAlarmMeta] {
+        get {
+            guard let data = defaults.data(forKey: prefix + "alarm_meta_map"),
+                  let decoded = try? JSONDecoder().decode([String: StoredAlarmMeta].self, from: data) else {
+                return [:]
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: prefix + "alarm_meta_map")
+            }
+        }
+    }
+
+    /// 已执行下行指令幂等记录（commandId -> nativeId），上限 200 条，防止网络重试时重复写入日历或闹钟。
+    private struct ExecutedCommandRecord: Codable {
+        let commandId: String
+        let nativeId: String
+    }
+
+    private var executedCommandRecords: [ExecutedCommandRecord] {
+        get {
+            guard let data = defaults.data(forKey: prefix + "exec_cmd_records"),
+                  let decoded = try? JSONDecoder().decode([ExecutedCommandRecord].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            let capped = Array(newValue.suffix(200))
+            if let data = try? JSONEncoder().encode(capped) {
+                defaults.set(data, forKey: prefix + "exec_cmd_records")
+            }
+        }
+    }
+
+    func executedNativeId(for commandId: String) -> String? {
+        executedCommandRecords.first(where: { $0.commandId == commandId })?.nativeId
+    }
+
+    func recordExecutedCommand(commandId: String, nativeId: String) {
+        var list = executedCommandRecords
+        list.removeAll { $0.commandId == commandId }
+        list.append(ExecutedCommandRecord(commandId: commandId, nativeId: nativeId))
+        executedCommandRecords = list
+    }
+
+    var pendingSignals: [ContextSignalPayload] {
+        get {
+            guard let data = defaults.data(forKey: prefix + "pending_signals"),
+                  let decoded = try? JSONDecoder().decode([ContextSignalPayload].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            let capped = Array(newValue.suffix(100))
+            if let data = try? JSONEncoder().encode(capped) {
+                defaults.set(data, forKey: prefix + "pending_signals")
+            }
+        }
+    }
+
+    func enqueuePendingSignal(_ signal: ContextSignalPayload) {
+        var list = pendingSignals
+        if !list.contains(where: { $0.id == signal.id }) {
+            list.append(signal)
+            pendingSignals = list
+        }
+    }
+
+    var recentSignalsCache: [ContextSignalPayload] {
+        get {
+            guard let data = defaults.data(forKey: prefix + "recent_signals"),
+                  let decoded = try? JSONDecoder().decode([ContextSignalPayload].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            let capped = Array(newValue.prefix(20))
+            if let data = try? JSONEncoder().encode(capped) {
+                defaults.set(data, forKey: prefix + "recent_signals")
+            }
+        }
+    }
+
+    func recordRecentSignal(_ signal: ContextSignalPayload) {
+        var list = recentSignalsCache
+        list.removeAll { $0.id == signal.id }
+        list.insert(signal, at: 0)
+        recentSignalsCache = list
+    }
+
     func resetAll() {
         for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
             defaults.removeObject(forKey: key)

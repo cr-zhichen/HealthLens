@@ -41,6 +41,7 @@ final class PushNotificationManager: NSObject, UIApplicationDelegate, UNUserNoti
     private func registerBackgroundTasks() {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: "cn.ccrui.healthlens.refresh", using: nil) { task in
             let work = Task { @MainActor in
+                await SyncEngine.shared.drainPendingDeviceCommands()
                 await SyncEngine.shared.checkPendingRemoteRequests()
                 await SyncEngine.shared.syncNow(sourceLabel: "后台刷新同步")
                 SyncEngine.shared.scheduleBackgroundTasks()
@@ -119,14 +120,27 @@ final class PushNotificationManager: NSObject, UIApplicationDelegate, UNUserNoti
         )
     }
 
-    /// 处理 APNs 静默后台唤醒推送（content-available: 1）。
+    /// 处理 APNs 静默后台唤醒推送（content-available: 1），支持健康同步与下行设备指令。
     func application(
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         guard let hl = userInfo["hl"] as? [String: Any],
-              (hl["type"] as? String) == "sync_request",
+              let pushType = hl["type"] as? String else {
+            completionHandler(.noData)
+            return
+        }
+
+        if pushType == "device_command" {
+            Task { @MainActor in
+                let handled = await SyncEngine.shared.handleRemoteCommandPush()
+                completionHandler(handled ? .newData : .noData)
+            }
+            return
+        }
+
+        guard pushType == "sync_request",
               let reqId = hl["syncRequestId"] as? String else {
             completionHandler(.noData)
             return
@@ -176,6 +190,7 @@ final class PushNotificationManager: NSObject, UIApplicationDelegate, UNUserNoti
         SyncEngine.shared.healthKit.simulatedLocked = false
         #endif
         SyncEngine.shared.selectedTab = .sync
+        await SyncEngine.shared.drainPendingDeviceCommands()
         await SyncEngine.shared.enqueueOrRunSync(
             syncRequestId: reqId,
             sourceLabel: "\(initiator) 请求同步"

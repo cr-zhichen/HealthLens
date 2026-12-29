@@ -1,3 +1,5 @@
+import CoreLocation
+import CryptoKit
 import Foundation
 import HealthKit
 import UIKit
@@ -38,12 +40,33 @@ final class HealthKitManager {
 
     func requestReadAuthorization(
         for categories: Set<HealthCategory>,
-        shareTypes: Set<HKSampleType> = []
+        shareTypes: Set<HKSampleType> = [],
+        promptPerObject: Bool = false
     ) async throws {
         let readTypes = HealthKitCatalog.readTypes(for: categories)
         guard !readTypes.isEmpty || !shareTypes.isEmpty else { return }
         guard isAvailable else { throw HealthKitAccessError.unavailable }
-        try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
+        let standardTypes = readTypes.filter { !$0.requiresPerObjectAuthorization() }
+        let perObjectTypes = readTypes.filter { $0.requiresPerObjectAuthorization() }
+        if !standardTypes.isEmpty || !shareTypes.isEmpty {
+            try await store.requestAuthorization(toShare: shareTypes, read: standardTypes)
+        }
+        if promptPerObject {
+            for objType in perObjectTypes {
+                try? await store.requestPerObjectReadAuthorization(for: objType, predicate: nil)
+            }
+        }
+    }
+
+    /// 显式拉起苹果逐项药物授权选择器，仅在用户开启用药分类或点击「选择允许同步的药物」时调用。
+    func requestMedicationObjectAuthorization() async throws {
+        guard isAvailable else { throw HealthKitAccessError.unavailable }
+        if #available(iOS 26.0, *) {
+            try await store.requestPerObjectReadAuthorization(
+                for: HKObjectType.userAnnotatedMedicationType(),
+                predicate: nil
+            )
+        }
     }
 
     func setupBackgroundDelivery(
@@ -88,6 +111,11 @@ final class HealthKitManager {
         }
         if categories.contains(.cycle), let flow = HKObjectType.categoryType(forIdentifier: .menstrualFlow) {
             desiredTypes.append(flow)
+        }
+        if categories.contains(.medications) {
+            if #available(iOS 26.0, *) {
+                desiredTypes.append(HKObjectType.medicationDoseEventType())
+            }
         }
 
         let desiredSet = Set(desiredTypes)
@@ -211,7 +239,10 @@ final class HealthKitManager {
         var hourlyMetrics: [HourlyMetricPayload] = []
         var sleepSessions: [SleepSessionPayload] = []
         var workouts: [WorkoutPayload] = []
+        var workoutDetails: [String: WorkoutDetailPayload] = [:]
         var samples: [HealthSamplePayload] = []
+        var medications: [MedicationPayload] = []
+        var medicationLogs: [MedicationLogPayload] = []
         var deletedIds: [String] = []
         var pendingAnchors: [String: HKQueryAnchor] = [:]
 
@@ -237,7 +268,7 @@ final class HealthKitManager {
             sleepSessions.append(contentsOf: merged)
         }
 
-        // 3. 运动记录（Anchored Query 支持增量新增与删除 tombstone）
+        // 3. 运动记录（Anchored Query 支持增量新增、删除 tombstone 及近 90 天运动分段/路线详情）
         if categories.contains(.workouts) {
             let anchorKey = "workouts"
             let anchor = useAnchors ? stateStore.loadAnchor(for: anchorKey) : nil
@@ -249,15 +280,25 @@ final class HealthKitManager {
             )
             deletedIds.append(contentsOf: deleted)
             if let nextAnchor { pendingAnchors[anchorKey] = nextAnchor }
+            let detailCutoff = Date().addingTimeInterval(-90 * 86_400)
+            let includeRoutes = stateStore.syncWorkoutRoutes
             for obj in added {
                 if let workout = obj as? HKWorkout {
-                    let payload = try await buildWorkoutPayload(workout)
+                    let shouldCollectDetail = includeRecentHourly && workout.startDate >= detailCutoff
+                    let (payload, detail) = try await buildWorkoutPayload(
+                        workout,
+                        collectDetail: shouldCollectDetail,
+                        includeRoute: includeRoutes
+                    )
                     workouts.append(payload)
+                    if let detail {
+                        workoutDetails[payload.id] = detail
+                    }
                 }
             }
         }
 
-        // 4. 低频离散记录（血压、血糖、身体成分、正念、症状、生理周期、iOS 18 心情状态）
+        // 4. 低频离散记录（血压、心电图、听力图、正念、症状、生理周期、iOS 18 心情状态与心理量表）
         let discreteResult = try await collectDiscreteSamples(
             categories: categories,
             startDate: startDate,
@@ -269,6 +310,24 @@ final class HealthKitManager {
         deletedIds.append(contentsOf: discreteResult.deletedIds)
         for (k, v) in discreteResult.anchors {
             pendingAnchors[k] = v
+        }
+
+        // 5. 用药与补剂（iOS 26+ 原生 Medications API）
+        if categories.contains(.medications) {
+            if #available(iOS 26.0, *) {
+                let medResult = try await collectMedications(
+                    startDate: startDate,
+                    endDate: endDate,
+                    stateStore: stateStore,
+                    useAnchors: useAnchors
+                )
+                medications.append(contentsOf: medResult.medications)
+                medicationLogs.append(contentsOf: medResult.logs)
+                deletedIds.append(contentsOf: medResult.deletedIds)
+                if let nextAnchor = medResult.nextAnchor {
+                    pendingAnchors["med_doses"] = nextAnchor
+                }
+            }
         }
 
         // 正念日汇总分钟数（按完整时间窗口统计，避免增量锚点覆盖同日已有记录）
@@ -294,8 +353,11 @@ final class HealthKitManager {
             sleepSessions: filtered.sleepSessions,
             workouts: workouts,
             samples: samples,
+            medications: medications,
+            medicationLogs: medicationLogs,
             deletedIds: Array(Set(deletedIds)),
             reconcileDates: reconcileDates,
+            workoutDetails: workoutDetails.isEmpty ? nil : workoutDetails,
             backfillProgress: backfillProgress,
             backfillDone: backfillDone
         )
@@ -448,14 +510,21 @@ final class HealthKitManager {
         }
         var sessions = SleepStageMerger.mergeOvernightSessions(segments: segments)
 
-        // 为每晚睡眠补充夜间心率与 HRV
+        // 为每晚睡眠补充夜间心率、HRV、手腕温度与呼吸指标
+        let perMin = HKUnit.count().unitDivided(by: .minute())
         for i in sessions.indices {
             let s = sessions[i]
             let sStart = Date(timeIntervalSince1970: Double(s.startAt) / 1000.0)
             let sEnd = Date(timeIntervalSince1970: Double(s.endAt) / 1000.0)
-            let hr = await queryWindowStats(identifier: .heartRate, unit: HKUnit.count().unitDivided(by: .minute()), start: sStart, end: sEnd)
+            let hr = await queryWindowStats(identifier: .heartRate, unit: perMin, start: sStart, end: sEnd)
             let hrv = await queryWindowStats(identifier: .heartRateVariabilitySDNN, unit: .secondUnit(with: .milli), start: sStart, end: sEnd)
             let wrist = await queryWindowStats(identifier: .appleSleepingWristTemperature, unit: .degreeCelsius(), start: sStart, end: sEnd)
+            let resp = await queryWindowStats(identifier: .respiratoryRate, unit: perMin, start: sStart, end: sEnd)
+            var disturbances: Double? = s.breathingDisturbances
+            if #available(iOS 18.0, *) {
+                let bd = await queryWindowStats(identifier: .appleSleepingBreathingDisturbances, unit: .count(), start: sStart, end: sEnd)
+                if let val = bd.avg { disturbances = val.rounded(1) }
+            }
             sessions[i] = SleepSessionPayload(
                 id: s.id,
                 date: s.date,
@@ -473,8 +542,8 @@ final class HealthKitManager {
                 minHr: hr.min?.rounded(0),
                 avgHrv: hrv.avg?.rounded(0),
                 wristTempDelta: wrist.avg?.rounded(2),
-                respiratoryRate: s.respiratoryRate,
-                breathingDisturbances: s.breathingDisturbances,
+                respiratoryRate: resp.avg?.rounded(1),
+                breathingDisturbances: disturbances,
                 stages: s.stages
             )
         }
@@ -503,17 +572,85 @@ final class HealthKitManager {
         }
     }
 
-    private func buildWorkoutPayload(_ workout: HKWorkout) async throws -> WorkoutPayload {
+    private func buildWorkoutPayload(
+        _ workout: HKWorkout,
+        collectDetail: Bool,
+        includeRoute: Bool
+    ) async throws -> (WorkoutPayload, WorkoutDetailPayload?) {
         let bpm = HKUnit.count().unitDivided(by: .minute())
         let hr = await queryWindowStats(identifier: .heartRate, unit: bpm, start: workout.startDate, end: workout.endDate)
-        let hrZones = await queryWorkoutHrZones(start: workout.startDate, end: workout.endDate)
+        let hrSamples = await queryWorkoutHeartRateSamples(start: workout.startDate, end: workout.endDate)
+        let hrZones = Self.computeHrZones(from: hrSamples)
         let energyKcal = workout.statistics(for: HKQuantityType(.activeEnergyBurned))?
             .sumQuantity()?.doubleValue(for: .kilocalorie())
         let distM = workout.totalDistance?.doubleValue(for: .meter())
         let paceSecPerKm: Double? = (distM ?? 0) > 100 ? (workout.duration / ((distM ?? 1) / 1000.0)) : nil
         let (typeKey, label) = Self.mapWorkoutActivity(workout.workoutActivityType)
 
-        return WorkoutPayload(
+        var metadata: [String: AnyCodableValue] = [:]
+        if let isIndoor = workout.metadata?[HKMetadataKeyIndoorWorkout] as? Bool {
+            metadata["isIndoor"] = .bool(isIndoor)
+        }
+        var elevationM: Double?
+        if let eleQty = workout.metadata?[HKMetadataKeyElevationAscended] as? HKQuantity {
+            elevationM = eleQty.doubleValue(for: .meter()).rounded(1)
+        }
+        if let tempQty = workout.metadata?[HKMetadataKeyWeatherTemperature] as? HKQuantity {
+            metadata["weatherTempC"] = .number(tempQty.doubleValue(for: .degreeCelsius()).rounded(1))
+        }
+        if let humQty = workout.metadata?[HKMetadataKeyWeatherHumidity] as? HKQuantity {
+            let rawHum = humQty.doubleValue(for: .percent())
+            let pct = rawHum <= 1.0 ? rawHum * 100.0 : rawHum
+            metadata["weatherHumidityPct"] = .number(pct.rounded(0))
+        }
+
+        // 跑步/骑行功率、步幅与速度
+        let powerId: HKQuantityTypeIdentifier = workout.workoutActivityType == .cycling ? .cyclingPower : .runningPower
+        let powerStats = await queryWindowStats(identifier: powerId, unit: .watt(), start: workout.startDate, end: workout.endDate)
+        let strideStats = await queryWindowStats(identifier: .runningStrideLength, unit: .meter(), start: workout.startDate, end: workout.endDate)
+        if let stride = strideStats.avg {
+            metadata["avgStrideLengthM"] = .number(stride.rounded(2))
+            let speedStats = await queryWindowStats(identifier: .runningSpeed, unit: HKUnit.meter().unitDivided(by: .second()), start: workout.startDate, end: workout.endDate)
+            if let speed = speedStats.avg, stride > 0.2 {
+                let cadence = (speed / stride * 60.0).rounded(0)
+                metadata["avgCadenceSpm"] = .number(cadence)
+            }
+        }
+
+        // iOS 18+ 训练吃力程度评分（优先手动打分，其次系统估算）
+        if #available(iOS 18.0, *) {
+            if let effort = await queryWorkoutEffortScore(for: workout) {
+                metadata["effortScore"] = .number(effort.score.rounded(1))
+                metadata["effortSource"] = .string(effort.source)
+            }
+        }
+
+        var detailPayload: WorkoutDetailPayload?
+        if collectDetail {
+            let routeLocations = includeRoute ? await queryWorkoutRouteLocations(for: workout) : []
+            if !routeLocations.isEmpty {
+                metadata["hasRoute"] = .bool(true)
+            }
+            let splits = WorkoutSplitCalculator.computeKmSplits(
+                locations: routeLocations,
+                heartRates: hrSamples
+            )
+            let routePoints = WorkoutRouteDownsampler.downsample(
+                locations: routeLocations,
+                workoutStart: workout.startDate,
+                maxPoints: 300
+            )
+            let hrSeries = Self.downsampleHeartRateSeries(samples: hrSamples, workoutStart: workout.startDate, maxPoints: 120)
+            if !splits.isEmpty || !hrSeries.isEmpty || !routePoints.isEmpty {
+                detailPayload = WorkoutDetailPayload(
+                    splits: splits,
+                    heartRateSeries: hrSeries,
+                    routePoints: routePoints
+                )
+            }
+        }
+
+        let payload = WorkoutPayload(
             id: workout.uuid.uuidString.lowercased(),
             activityType: typeKey,
             activityLabel: label,
@@ -523,31 +660,93 @@ final class HealthKitManager {
             durationSec: workout.duration.rounded(),
             activeEnergyKcal: energyKcal?.rounded(1),
             totalDistanceM: distM?.rounded(1),
-            elevationAscendedM: nil,
+            elevationAscendedM: elevationM,
             avgHr: hr.avg?.rounded(0),
             maxHr: hr.max?.rounded(0),
             avgPaceSecPerKm: paceSecPerKm?.rounded(0),
-            avgPowerW: nil,
-            hrZones: hrZones
+            avgPowerW: powerStats.avg?.rounded(0),
+            hrZones: hrZones,
+            metadata: metadata
         )
+        return (payload, detailPayload)
     }
 
-    private func queryWorkoutHrZones(start: Date, end: Date) async -> [Double] {
+    @available(iOS 18.0, *)
+    private func queryWorkoutEffortScore(for workout: HKWorkout) async -> (score: Double, source: String)? {
+        let predicate = HKQuery.predicateForObject(with: workout.uuid)
+        let store = self.store
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            let q = HKWorkoutEffortRelationshipQuery(
+                predicate: predicate,
+                anchor: nil,
+                options: .mostRelevant
+            ) { query, relationships, _, _ in
+                // HKWorkoutEffortRelationshipQuery 为长运行查询，首次回调必须立即 stop 避免泄漏
+                store.stop(query)
+                guard !resumed else { return }
+                resumed = true
+                let samples = relationships?.first?.samples?.compactMap { $0 as? HKQuantitySample } ?? []
+                let manualType = HKQuantityType(.workoutEffortScore)
+                let estType = HKQuantityType(.estimatedWorkoutEffortScore)
+                let unit = HKUnit.appleEffortScore()
+                if let manual = samples.first(where: { $0.quantityType == manualType }) {
+                    continuation.resume(returning: (manual.quantity.doubleValue(for: unit), "manual"))
+                } else if let est = samples.first(where: { $0.quantityType == estType }) {
+                    continuation.resume(returning: (est.quantity.doubleValue(for: unit), "estimated"))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+            store.execute(q)
+        }
+    }
+
+    private func queryWorkoutRouteLocations(for workout: HKWorkout) async -> [CLLocation] {
+        let routeType = HKSeriesType.workoutRoute()
+        let predicate = HKQuery.predicateForObjects(from: workout)
+        let routes: [HKWorkoutRoute] = await withCheckedContinuation { continuation in
+            let q = HKSampleQuery(sampleType: routeType, predicate: predicate, limit: 10, sortDescriptors: nil) { _, res, _ in
+                continuation.resume(returning: (res as? [HKWorkoutRoute]) ?? [])
+            }
+            self.store.execute(q)
+        }
+        guard !routes.isEmpty else { return [] }
+        var all: [CLLocation] = []
+        for route in routes {
+            let descriptor = HKWorkoutRouteQueryDescriptor(route)
+            do {
+                for try await loc in descriptor.results(for: store) {
+                    all.append(loc)
+                }
+            } catch {
+                continue
+            }
+        }
+        return all.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    private func queryWorkoutHeartRateSamples(start: Date, end: Date) async -> [(date: Date, bpm: Double)] {
         guard let hrType = HKQuantityType.quantityType(forIdentifier: .heartRate) else {
-            return [0, 0, 0, 0, 0]
+            return []
         }
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
         let samples: [HKQuantitySample] = await withCheckedContinuation { continuation in
-            let q = HKSampleQuery(sampleType: hrType, predicate: predicate, limit: 2000, sortDescriptors: nil) { _, res, _ in
+            let q = HKSampleQuery(sampleType: hrType, predicate: predicate, limit: 3000, sortDescriptors: [sort]) { _, res, _ in
                 continuation.resume(returning: (res as? [HKQuantitySample]) ?? [])
             }
             self.store.execute(q)
         }
-        guard !samples.isEmpty else { return [0, 0, 0, 0, 0] }
         let bpm = HKUnit.count().unitDivided(by: .minute())
+        return samples.map { ($0.startDate, $0.quantity.doubleValue(for: bpm)) }
+    }
+
+    private static func computeHrZones(from samples: [(date: Date, bpm: Double)]) -> [Double] {
+        guard !samples.isEmpty else { return [0, 0, 0, 0, 0] }
         var buckets = [0, 0, 0, 0, 0]
         for s in samples {
-            let v = s.quantity.doubleValue(for: bpm)
+            let v = s.bpm
             if v < 115 { buckets[0] += 1 }
             else if v < 135 { buckets[1] += 1 }
             else if v < 155 { buckets[2] += 1 }
@@ -556,6 +755,33 @@ final class HealthKitManager {
         }
         let total = Double(samples.count)
         return buckets.map { (Double($0) / total * 100.0).rounded() }
+    }
+
+    private static func downsampleHeartRateSeries(
+        samples: [(date: Date, bpm: Double)],
+        workoutStart: Date,
+        maxPoints: Int = 120
+    ) -> [WorkoutHeartRatePoint] {
+        guard !samples.isEmpty, maxPoints > 0 else { return [] }
+        let selected: [(date: Date, bpm: Double)]
+        if samples.count <= maxPoints {
+            selected = samples
+        } else {
+            var out: [(date: Date, bpm: Double)] = []
+            out.reserveCapacity(maxPoints)
+            let lastIdx = samples.count - 1
+            for i in 0..<maxPoints {
+                let idx = Int((Double(i) * Double(lastIdx) / Double(maxPoints - 1)).rounded())
+                out.append(samples[min(lastIdx, max(0, idx))])
+            }
+            selected = out
+        }
+        return selected.map {
+            WorkoutHeartRatePoint(
+                tSec: max(0, Int($0.date.timeIntervalSince(workoutStart).rounded())),
+                bpm: $0.bpm.rounded()
+            )
+        }
     }
 
     private func collectDiscreteSamples(
@@ -603,12 +829,26 @@ final class HealthKitManager {
             }
         }
 
-        // 类别型离散样本（正念、症状、生理周期、心律事件）
+        // 类别型离散样本（正念、症状、生理周期、心律与有氧预警、听力/步态预警）
         var catQueries: [(HealthCategory, String, HKCategoryTypeIdentifier)] = []
         if categories.contains(.heart) {
             catQueries.append((.heart, "high_heart_rate_event", .highHeartRateEvent))
             catQueries.append((.heart, "low_heart_rate_event", .lowHeartRateEvent))
             catQueries.append((.heart, "irregular_heart_rhythm_event", .irregularHeartRhythmEvent))
+            catQueries.append((.heart, "low_cardio_fitness_event", .lowCardioFitnessEvent))
+            if #available(iOS 26.2, *) {
+                catQueries.append((.heart, "hypertension_event", .hypertensionEvent))
+            }
+        }
+        if categories.contains(.sleep) {
+            if #available(iOS 18.0, *) {
+                catQueries.append((.sleep, "sleep_apnea_event", .sleepApneaEvent))
+            }
+        }
+        if categories.contains(.hearingMobility) {
+            catQueries.append((.hearingMobility, "environmental_audio_exposure_event", .environmentalAudioExposureEvent))
+            catQueries.append((.hearingMobility, "headphone_audio_exposure_event", .headphoneAudioExposureEvent))
+            catQueries.append((.hearingMobility, "walking_steadiness_event", .appleWalkingSteadinessEvent))
         }
         if categories.contains(.mindfulness) {
             catQueries.append((.mindfulness, "mindful_session", .mindfulSession))
@@ -619,6 +859,24 @@ final class HealthKitManager {
             catQueries.append((.mindfulness, "symptom_sore_throat", .soreThroat))
             catQueries.append((.mindfulness, "symptom_nausea", .nausea))
             catQueries.append((.mindfulness, "symptom_shortness_of_breath", .shortnessOfBreath))
+            catQueries.append((.mindfulness, "symptom_palpitations", .rapidPoundingOrFlutteringHeartbeat))
+            catQueries.append((.mindfulness, "symptom_skipped_heartbeat", .skippedHeartbeat))
+            catQueries.append((.mindfulness, "symptom_chest_tightness", .chestTightnessOrPain))
+            catQueries.append((.mindfulness, "symptom_dizziness", .dizziness))
+            catQueries.append((.mindfulness, "symptom_abdominal_cramps", .abdominalCramps))
+            catQueries.append((.mindfulness, "symptom_bloating", .bloating))
+            catQueries.append((.mindfulness, "symptom_diarrhea", .diarrhea))
+            catQueries.append((.mindfulness, "symptom_constipation", .constipation))
+            catQueries.append((.mindfulness, "symptom_heartburn", .heartburn))
+            catQueries.append((.mindfulness, "symptom_lower_back_pain", .lowerBackPain))
+            catQueries.append((.mindfulness, "symptom_body_ache", .generalizedBodyAche))
+            catQueries.append((.mindfulness, "symptom_chills", .chills))
+            catQueries.append((.mindfulness, "symptom_runny_nose", .runnyNose))
+            catQueries.append((.mindfulness, "symptom_sinus_congestion", .sinusCongestion))
+            catQueries.append((.mindfulness, "symptom_sleep_changes", .sleepChanges))
+            catQueries.append((.mindfulness, "symptom_appetite_changes", .appetiteChanges))
+            catQueries.append((.mindfulness, "symptom_mood_changes", .moodChanges))
+            catQueries.append((.mindfulness, "symptom_night_sweats", .nightSweats))
         }
         if categories.contains(.cycle) {
             catQueries.append((.cycle, "menstrual_flow", .menstrualFlow))
@@ -657,7 +915,107 @@ final class HealthKitManager {
             }
         }
 
-        // iOS 18+ 心情状态（HKStateOfMind）
+        // 心电图摘要（HKElectrocardiogram，仅提取分类、平均心率与症状标记，不传原始电压波形）
+        if categories.contains(.heart) {
+            let key = "ecg"
+            let anchor = useAnchors ? stateStore.loadAnchor(for: key) : nil
+            let (added, deleted, next) = try await queryAnchored(
+                sampleType: HKObjectType.electrocardiogramType(),
+                anchor: anchor,
+                startDate: anchor == nil ? startDate : nil,
+                endDate: anchor == nil ? endDate : nil
+            )
+            deletedIds.append(contentsOf: deleted)
+            if let next { anchors[key] = next }
+            let bpm = HKUnit.count().unitDivided(by: .minute())
+            for case let ecg as HKElectrocardiogram in added {
+                let clsText = Self.mapEcgClassification(ecg.classification)
+                let symText = Self.mapEcgSymptoms(ecg.symptomsStatus)
+                let avgHr = ecg.averageHeartRate?.doubleValue(for: bpm).rounded(0)
+                var detail: [String: AnyCodableValue] = [
+                    "classification": .string(clsText),
+                    "symptomsStatus": .string(symText),
+                ]
+                if let avgHr { detail["avgHeartRateBpm"] = .number(avgHr) }
+                samples.append(HealthSamplePayload(
+                    id: ecg.uuid.uuidString.lowercased(),
+                    category: HealthCategory.heart.rawValue,
+                    type: "ecg",
+                    startAt: Int64(ecg.startDate.timeIntervalSince1970 * 1000),
+                    endAt: Int64(ecg.endDate.timeIntervalSince1970 * 1000),
+                    localDate: fmt.string(from: ecg.startDate),
+                    valueNum: avgHr,
+                    valueNum2: nil,
+                    valueText: clsText,
+                    unit: "bpm",
+                    sourceName: ecg.sourceRevision.source.name,
+                    payload: detail
+                ))
+            }
+        }
+
+        // 听力图测试摘要（HKAudiogramSample）
+        if categories.contains(.hearingMobility) {
+            let key = "audiogram"
+            let anchor = useAnchors ? stateStore.loadAnchor(for: key) : nil
+            let (added, deleted, next) = try await queryAnchored(
+                sampleType: HKObjectType.audiogramSampleType(),
+                anchor: anchor,
+                startDate: anchor == nil ? startDate : nil,
+                endDate: anchor == nil ? endDate : nil
+            )
+            deletedIds.append(contentsOf: deleted)
+            if let next { anchors[key] = next }
+            let hzUnit = HKUnit.hertz()
+            let dbhlUnit = HKUnit.decibelHearingLevel()
+            for case let audio as HKAudiogramSample in added {
+                var leftVals: [Double] = []
+                var rightVals: [Double] = []
+                var pointsOut: [AnyCodableValue] = []
+                for pt in audio.sensitivityPoints {
+                    let freqHz = pt.frequency.doubleValue(for: hzUnit).rounded(0)
+                    var leftDb: Double?
+                    var rightDb: Double?
+                    if #available(iOS 18.1, *) {
+                        for test in pt.tests {
+                            let val = test.sensitivity.doubleValue(for: dbhlUnit).rounded(1)
+                            if test.side == .left { leftDb = val }
+                            else if test.side == .right { rightDb = val }
+                        }
+                    } else {
+                        leftDb = pt.leftEarSensitivity?.doubleValue(for: dbhlUnit).rounded(1)
+                        rightDb = pt.rightEarSensitivity?.doubleValue(for: dbhlUnit).rounded(1)
+                    }
+                    if let l = leftDb { leftVals.append(l) }
+                    if let r = rightDb { rightVals.append(r) }
+                    var obj: [String: AnyCodableValue] = ["freqHz": .number(freqHz)]
+                    if let l = leftDb { obj["leftDbhl"] = .number(l) }
+                    if let r = rightDb { obj["rightDbhl"] = .number(r) }
+                    pointsOut.append(.object(obj))
+                }
+                let leftAvg = leftVals.isEmpty ? nil : (leftVals.reduce(0, +) / Double(leftVals.count)).rounded(1)
+                let rightAvg = rightVals.isEmpty ? nil : (rightVals.reduce(0, +) / Double(rightVals.count)).rounded(1)
+                var detail: [String: AnyCodableValue] = ["points": .array(pointsOut)]
+                if let leftAvg { detail["leftEarAvgDbhl"] = .number(leftAvg) }
+                if let rightAvg { detail["rightEarAvgDbhl"] = .number(rightAvg) }
+                samples.append(HealthSamplePayload(
+                    id: audio.uuid.uuidString.lowercased(),
+                    category: HealthCategory.hearingMobility.rawValue,
+                    type: "audiogram",
+                    startAt: Int64(audio.startDate.timeIntervalSince1970 * 1000),
+                    endAt: Int64(audio.endDate.timeIntervalSince1970 * 1000),
+                    localDate: fmt.string(from: audio.startDate),
+                    valueNum: leftAvg,
+                    valueNum2: rightAvg,
+                    valueText: "audiogram",
+                    unit: "dBHL",
+                    sourceName: audio.sourceRevision.source.name,
+                    payload: detail
+                ))
+            }
+        }
+
+        // iOS 18+ 心情状态（HKStateOfMind，含完整情绪标签与生活关联原因）与心理自评量表（GAD-7 / PHQ-9）
         if #available(iOS 18.0, *), categories.contains(.mindfulness) {
             let key = "state_of_mind"
             let anchor = useAnchors ? stateStore.loadAnchor(for: key) : nil
@@ -670,6 +1028,18 @@ final class HealthKitManager {
             deletedIds.append(contentsOf: deleted)
             if let next { anchors[key] = next }
             for case let som as HKStateOfMind in added {
+                let labels = som.labels.map(Self.mapStateOfMindLabel)
+                let associations = som.associations.map(Self.mapStateOfMindAssociation)
+                let valenceClass = Self.mapValenceClassification(som.valenceClassification)
+                var detail: [String: AnyCodableValue] = [
+                    "valenceClassification": .string(valenceClass),
+                ]
+                if !labels.isEmpty {
+                    detail["labels"] = .array(labels.map { .string($0) })
+                }
+                if !associations.isEmpty {
+                    detail["associations"] = .array(associations.map { .string($0) })
+                }
                 samples.append(HealthSamplePayload(
                     id: som.uuid.uuidString.lowercased(),
                     category: HealthCategory.mindfulness.rawValue,
@@ -681,12 +1051,298 @@ final class HealthKitManager {
                     valueNum2: nil,
                     valueText: som.kind == .dailyMood ? "daily_mood" : "momentary_emotion",
                     unit: "valence",
-                    sourceName: som.sourceRevision.source.name
+                    sourceName: som.sourceRevision.source.name,
+                    payload: detail
+                ))
+            }
+
+            // GAD-7 焦虑自评量表
+            let gadKey = "assessment_gad7"
+            let gadAnchor = useAnchors ? stateStore.loadAnchor(for: gadKey) : nil
+            let (gadAdded, gadDel, gadNext) = try await queryAnchored(
+                sampleType: HKScoredAssessmentType(.GAD7),
+                anchor: gadAnchor,
+                startDate: gadAnchor == nil ? startDate : nil,
+                endDate: gadAnchor == nil ? endDate : nil
+            )
+            deletedIds.append(contentsOf: gadDel)
+            if let gadNext { anchors[gadKey] = gadNext }
+            for case let gad as HKGAD7Assessment in gadAdded {
+                let riskText = Self.mapGad7Risk(gad.risk)
+                samples.append(HealthSamplePayload(
+                    id: gad.uuid.uuidString.lowercased(),
+                    category: HealthCategory.mindfulness.rawValue,
+                    type: "gad7_assessment",
+                    startAt: Int64(gad.startDate.timeIntervalSince1970 * 1000),
+                    endAt: Int64(gad.endDate.timeIntervalSince1970 * 1000),
+                    localDate: fmt.string(from: gad.startDate),
+                    valueNum: Double(gad.score),
+                    valueNum2: nil,
+                    valueText: riskText,
+                    unit: "分",
+                    sourceName: gad.sourceRevision.source.name,
+                    payload: [
+                        "risk": .string(riskText),
+                        "answers": .array(gad.answers.map { .number(Double($0.rawValue)) }),
+                    ]
+                ))
+            }
+
+            // PHQ-9 抑郁自评量表
+            let phqKey = "assessment_phq9"
+            let phqAnchor = useAnchors ? stateStore.loadAnchor(for: phqKey) : nil
+            let (phqAdded, phqDel, phqNext) = try await queryAnchored(
+                sampleType: HKScoredAssessmentType(.PHQ9),
+                anchor: phqAnchor,
+                startDate: phqAnchor == nil ? startDate : nil,
+                endDate: phqAnchor == nil ? endDate : nil
+            )
+            deletedIds.append(contentsOf: phqDel)
+            if let phqNext { anchors[phqKey] = phqNext }
+            for case let phq as HKPHQ9Assessment in phqAdded {
+                let riskText = Self.mapPhq9Risk(phq.risk)
+                samples.append(HealthSamplePayload(
+                    id: phq.uuid.uuidString.lowercased(),
+                    category: HealthCategory.mindfulness.rawValue,
+                    type: "phq9_assessment",
+                    startAt: Int64(phq.startDate.timeIntervalSince1970 * 1000),
+                    endAt: Int64(phq.endDate.timeIntervalSince1970 * 1000),
+                    localDate: fmt.string(from: phq.startDate),
+                    valueNum: Double(phq.score),
+                    valueNum2: nil,
+                    valueText: riskText,
+                    unit: "分",
+                    sourceName: phq.sourceRevision.source.name,
+                    payload: [
+                        "risk": .string(riskText),
+                        "answers": .array(phq.answers.map { .number(Double($0.rawValue)) }),
+                    ]
                 ))
             }
         }
 
         return (samples, deletedIds, anchors)
+    }
+
+    @available(iOS 26.0, *)
+    private func collectMedications(
+        startDate: Date,
+        endDate: Date,
+        stateStore: SyncStateStore,
+        useAnchors: Bool
+    ) async throws -> (
+        medications: [MedicationPayload],
+        logs: [MedicationLogPayload],
+        deletedIds: [String],
+        nextAnchor: HKQueryAnchor?
+    ) {
+        let annotated = (try? await HKUserAnnotatedMedicationQueryDescriptor().result(for: store)) ?? []
+        var byConcept: [HKHealthConceptIdentifier: (id: String, name: String)] = [:]
+        var medPayloads: [MedicationPayload] = []
+
+        for item in annotated {
+            let conceptId = item.medication.identifier
+            let stableId = Self.stableMedicationId(for: conceptId, fallbackName: item.medication.displayText)
+            let displayName = item.medication.displayText
+            byConcept[conceptId] = (stableId, item.nickname?.isEmpty == false ? "\(displayName)（\(item.nickname!)）" : displayName)
+            medPayloads.append(MedicationPayload(
+                id: stableId,
+                displayName: displayName,
+                nickname: item.nickname,
+                generalForm: item.medication.generalForm.rawValue,
+                isArchived: item.isArchived,
+                hasSchedule: item.hasSchedule
+            ))
+        }
+
+        let anchor = useAnchors ? stateStore.loadAnchor(for: "med_doses") : nil
+        let (added, deleted, nextAnchor) = try await queryAnchored(
+            sampleType: HKObjectType.medicationDoseEventType(),
+            anchor: anchor,
+            startDate: anchor == nil ? startDate : nil,
+            endDate: anchor == nil ? endDate : nil
+        )
+
+        let fmt = Self.ymdFormatter()
+        var logs: [MedicationLogPayload] = []
+        for case let ev as HKMedicationDoseEvent in added {
+            let info = byConcept[ev.medicationConceptIdentifier]
+            let medId = info?.id ?? Self.stableMedicationId(for: ev.medicationConceptIdentifier, fallbackName: "unknown")
+            let medName = info?.name ?? "已记录药物"
+            logs.append(MedicationLogPayload(
+                id: ev.uuid.uuidString.lowercased(),
+                medicationId: medId,
+                medicationName: medName,
+                status: Self.mapMedicationLogStatus(ev.logStatus),
+                scheduleType: ev.scheduleType == .schedule ? "schedule" : "as_needed",
+                scheduledAt: ev.scheduledDate.map { Int64($0.timeIntervalSince1970 * 1000) },
+                loggedAt: Int64(ev.startDate.timeIntervalSince1970 * 1000),
+                localDate: fmt.string(from: ev.startDate),
+                doseQuantity: ev.doseQuantity,
+                scheduledQuantity: ev.scheduledDoseQuantity,
+                unit: ev.unit.unitString
+            ))
+        }
+        return (medPayloads, logs, deleted, nextAnchor)
+    }
+
+    @available(iOS 26.0, *)
+    private static func stableMedicationId(
+        for identifier: HKHealthConceptIdentifier,
+        fallbackName: String
+    ) -> String {
+        let rawData: Data
+        if let archived = try? NSKeyedArchiver.archivedData(withRootObject: identifier, requiringSecureCoding: true) {
+            rawData = archived
+        } else {
+            rawData = Data("\(identifier.domain.rawValue):\(fallbackName)".utf8)
+        }
+        let digest = SHA256.hash(data: rawData)
+        let hex = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "med_\(hex)"
+    }
+
+    @available(iOS 26.0, *)
+    private static func mapMedicationLogStatus(_ status: HKMedicationDoseEvent.LogStatus) -> String {
+        switch status {
+        case .taken: return "taken"
+        case .skipped: return "skipped"
+        case .snoozed: return "snoozed"
+        case .notInteracted: return "not_interacted"
+        case .notificationNotSent: return "notification_not_sent"
+        case .notLogged: return "not_logged"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private static func mapEcgClassification(_ cls: HKElectrocardiogram.Classification) -> String {
+        switch cls {
+        case .sinusRhythm: return "sinus_rhythm"
+        case .atrialFibrillation: return "atrial_fibrillation"
+        case .inconclusiveLowHeartRate: return "inconclusive_low_hr"
+        case .inconclusiveHighHeartRate: return "inconclusive_high_hr"
+        case .inconclusivePoorReading: return "inconclusive_poor_reading"
+        case .inconclusiveOther: return "inconclusive_other"
+        case .notSet: return "not_set"
+        case .unrecognized: return "unrecognized"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private static func mapEcgSymptoms(_ status: HKElectrocardiogram.SymptomsStatus) -> String {
+        switch status {
+        case .none: return "none"
+        case .present: return "present"
+        case .notSet: return "not_set"
+        @unknown default: return "unknown"
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private static func mapValenceClassification(_ cls: HKStateOfMind.ValenceClassification) -> String {
+        switch cls {
+        case .veryUnpleasant: return "very_unpleasant"
+        case .unpleasant: return "unpleasant"
+        case .slightlyUnpleasant: return "slightly_unpleasant"
+        case .neutral: return "neutral"
+        case .slightlyPleasant: return "slightly_pleasant"
+        case .pleasant: return "pleasant"
+        case .veryPleasant: return "very_pleasant"
+        @unknown default: return "neutral"
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private static func mapStateOfMindLabel(_ label: HKStateOfMind.Label) -> String {
+        switch label {
+        case .amazed: return "amazed"
+        case .amused: return "amused"
+        case .angry: return "angry"
+        case .anxious: return "anxious"
+        case .ashamed: return "ashamed"
+        case .brave: return "brave"
+        case .calm: return "calm"
+        case .content: return "content"
+        case .disappointed: return "disappointed"
+        case .discouraged: return "discouraged"
+        case .disgusted: return "disgusted"
+        case .embarrassed: return "embarrassed"
+        case .excited: return "excited"
+        case .frustrated: return "frustrated"
+        case .grateful: return "grateful"
+        case .guilty: return "guilty"
+        case .happy: return "happy"
+        case .hopeless: return "hopeless"
+        case .irritated: return "irritated"
+        case .jealous: return "jealous"
+        case .joyful: return "joyful"
+        case .lonely: return "lonely"
+        case .passionate: return "passionate"
+        case .peaceful: return "peaceful"
+        case .proud: return "proud"
+        case .relieved: return "relieved"
+        case .sad: return "sad"
+        case .scared: return "scared"
+        case .stressed: return "stressed"
+        case .surprised: return "surprised"
+        case .worried: return "worried"
+        case .annoyed: return "annoyed"
+        case .confident: return "confident"
+        case .drained: return "drained"
+        case .hopeful: return "hopeful"
+        case .indifferent: return "indifferent"
+        case .overwhelmed: return "overwhelmed"
+        case .satisfied: return "satisfied"
+        @unknown default: return "label_\(label.rawValue)"
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private static func mapStateOfMindAssociation(_ assoc: HKStateOfMind.Association) -> String {
+        switch assoc {
+        case .community: return "community"
+        case .currentEvents: return "current_events"
+        case .dating: return "dating"
+        case .education: return "education"
+        case .family: return "family"
+        case .fitness: return "fitness"
+        case .friends: return "friends"
+        case .health: return "health"
+        case .hobbies: return "hobbies"
+        case .identity: return "identity"
+        case .money: return "money"
+        case .partner: return "partner"
+        case .selfCare: return "self_care"
+        case .spirituality: return "spirituality"
+        case .tasks: return "tasks"
+        case .travel: return "travel"
+        case .work: return "work"
+        case .weather: return "weather"
+        @unknown default: return "association_\(assoc.rawValue)"
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private static func mapGad7Risk(_ risk: HKGAD7Assessment.Risk) -> String {
+        switch risk {
+        case .noneToMinimal: return "none_to_minimal"
+        case .mild: return "mild"
+        case .moderate: return "moderate"
+        case .severe: return "severe"
+        @unknown default: return "unknown"
+        }
+    }
+
+    @available(iOS 18.0, *)
+    private static func mapPhq9Risk(_ risk: HKPHQ9Assessment.Risk) -> String {
+        switch risk {
+        case .noneToMinimal: return "none_to_minimal"
+        case .mild: return "mild"
+        case .moderate: return "moderate"
+        case .moderatelySevere: return "moderately_severe"
+        case .severe: return "severe"
+        @unknown default: return "unknown"
+        }
     }
 
     private func queryMindfulDailyMinutes(startDate: Date, endDate: Date) async throws -> [DailyMetricPayload] {

@@ -339,6 +339,7 @@ export function createTestHarness(
 		EMAIL: mockEmailBinding,
 		EMAIL_FROM: options.emailFrom,
 		ALLOW_REGISTRATION: options.allowRegistration ? "true" : undefined,
+		DISABLE_EXTERNAL_WEATHER: "true",
 		ASSETS: {
 			async fetch(input: RequestInfo | URL): Promise<Response> {
 				const url =

@@ -455,4 +455,94 @@ final class HealthLensCoreTests: XCTestCase {
         let cnBorder = ChinaCoordinateConverter.wgs84ToGcj02(latitude: 22.52, longitude: 114.10, isoCountryCode: "CN")
         XCTAssertNotEqual(cnBorder.latitude, 22.52)
     }
+
+    func testMotionActivitySummarizerComputesSedentaryMinutesIgnoringBriefJitter() {
+        let base = Date(timeIntervalSince1970: 1_798_500_000)
+        // 0m 步行 10 分钟 -> 10m 静止 40 分钟 -> 50m 短暂晃动 45 秒（噪点不应重置久坐）-> 50m45s 静止至今（90m）
+        let samples = [
+            MotionActivitySample(startDate: base, activity: "walking", confidence: "high"),
+            MotionActivitySample(startDate: base.addingTimeInterval(600), activity: "stationary", confidence: "high"),
+            MotionActivitySample(startDate: base.addingTimeInterval(3000), activity: "walking", confidence: "medium"),
+            MotionActivitySample(startDate: base.addingTimeInterval(3045), activity: "stationary", confidence: "high"),
+        ]
+        let now = base.addingTimeInterval(5400) // 90 分钟后
+        let summary = MotionActivitySummarizer.summarize(samples: samples, now: now)
+        XCTAssertEqual(summary.currentActivity, "stationary")
+        // 连续久坐从 t=10m 到 t=90m 应为 80 分钟
+        XCTAssertEqual(summary.stationaryMinutes, 80)
+        XCTAssertEqual(summary.walkingMinutes24h, 11)
+        XCTAssertEqual(summary.automotiveMinutes24h, 0)
+    }
+
+    func testWorkoutRouteDownsamplerAndSplitCalculator() {
+        let start = Date(timeIntervalSince1970: 1_798_500_000)
+        var locs: [CLLocation] = []
+        // 模拟 400 个航点，每点向北移动 ~6.5 米（总计约 2.6 公里）
+        for i in 0..<400 {
+            let lat = 31.2300 + Double(i) * 0.0000585
+            locs.append(CLLocation(
+                coordinate: CLLocationCoordinate2D(latitude: lat, longitude: 121.4737),
+                altitude: 10.0 + Double(i) * 0.05,
+                horizontalAccuracy: 5,
+                verticalAccuracy: 5,
+                timestamp: start.addingTimeInterval(Double(i) * 2.0)
+            ))
+        }
+        let downsampled = WorkoutRouteDownsampler.downsample(locations: locs, workoutStart: start, maxPoints: 300)
+        XCTAssertEqual(downsampled.count, 300)
+        XCTAssertEqual(downsampled.first?.tSec, 0)
+        XCTAssertEqual(downsampled.last?.tSec, 798)
+
+        let splits = WorkoutSplitCalculator.computeKmSplits(
+            locations: locs,
+            heartRates: [(start.addingTimeInterval(150), 152), (start.addingTimeInterval(500), 162)]
+        )
+        XCTAssertEqual(splits.count, 3) // 2 个整公里 + 1 个约 0.6km 余段
+        XCTAssertEqual(splits[0].index, 1)
+        XCTAssertEqual(splits[0].avgHr, 152)
+    }
+
+    func testCategoryPartitioningAndCommandIdempotencyStore() {
+        let hkCases = Set(HealthCategory.healthKitCases)
+        XCTAssertTrue(hkCases.contains(.medications))
+        XCTAssertFalse(hkCases.contains(.location))
+        XCTAssertFalse(hkCases.contains(.schedule))
+        XCTAssertFalse(hkCases.contains(.alarms))
+        XCTAssertFalse(hkCases.contains(.signals))
+        XCTAssertTrue(HealthKitCatalog.readTypes(for: [.location, .schedule, .alarms, .signals]).isEmpty)
+
+        let suiteName = "hl_cmd_test_\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = SyncStateStore(defaults: defaults, prefix: "t_")
+        store.recordExecutedCommand(commandId: "cmd-1", nativeId: "native-1")
+        XCTAssertEqual(store.executedNativeId(for: "cmd-1"), "native-1")
+
+        // 超过 100 条离线信号自动保留最新 100 条
+        for i in 0..<110 {
+            store.enqueuePendingSignal(ContextSignalPayload(
+                id: "sig-\(i)",
+                source: "shortcut",
+                signalKind: "custom",
+                title: "t-\(i)",
+                valueText: nil,
+                note: nil,
+                recordedAt: Int64(1000 + i),
+                localDate: "2026-12-29"
+            ))
+        }
+        XCTAssertEqual(store.pendingSignals.count, 100)
+        XCTAssertEqual(store.pendingSignals.first?.id, "sig-10")
+
+        // EventKit 原生 eventIdentifier 含冒号，提取基础 ID 时不得截断冒号前后的原生段，仅剥离 #occ: 后缀
+        XCTAssertEqual(
+            ScheduleManager.baseEventIdentifier(from: "STORE-123:EVENT-456"),
+            "STORE-123:EVENT-456"
+        )
+        XCTAssertEqual(
+            ScheduleManager.baseEventIdentifier(from: "STORE-123:EVENT-456#occ:1767000000000"),
+            "STORE-123:EVENT-456"
+        )
+    }
 }
