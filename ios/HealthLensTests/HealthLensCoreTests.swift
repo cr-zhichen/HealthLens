@@ -1,4 +1,5 @@
 import CoreLocation
+import HealthKit
 import MapKit
 import XCTest
 @testable import HealthLens
@@ -544,5 +545,44 @@ final class HealthLensCoreTests: XCTestCase {
             ScheduleManager.baseEventIdentifier(from: "STORE-123:EVENT-456#occ:1767000000000"),
             "STORE-123:EVENT-456"
         )
+    }
+
+    func testHealthKitAuthorizationValidationAcceptsAllCategories() async throws {
+        guard HKHealthStore.isHealthDataAvailable() else { return }
+        let store = HKHealthStore()
+
+        // 验证每个健康分类单独以及全部 11 类合并时，均不向标准授权接口传入禁止授权的类型（如 HKMedicationDoseEventType）
+        let casesToCheck: [Set<HealthCategory>] = HealthCategory.healthKitCases.map { [$0] }
+            + [Set(HealthCategory.healthKitCases)]
+
+        for categorySet in casesToCheck {
+            let readTypes = HealthKitCatalog.readTypes(for: categorySet)
+            let standardTypes = readTypes.filter { !$0.requiresPerObjectAuthorization() }
+            let perObjectTypes = readTypes.filter { $0.requiresPerObjectAuthorization() }
+
+            if #available(iOS 26.0, *) {
+                XCTAssertFalse(
+                    standardTypes.contains(HKObjectType.medicationDoseEventType()),
+                    "HKMedicationDoseEventType 不得传入标准授权请求"
+                )
+                XCTAssertFalse(
+                    perObjectTypes.contains(HKObjectType.medicationDoseEventType()),
+                    "HKMedicationDoseEventType 不得传入逐项授权请求"
+                )
+                if categorySet.contains(.medications) {
+                    XCTAssertEqual(perObjectTypes, [HKObjectType.userAnnotatedMedicationType()])
+                }
+            }
+
+            if !standardTypes.isEmpty {
+                // 调用真实 HealthKit 校验路径（与 requestAuthorization 共用 _validateAuthorizationRequestWithShareTypes:readTypes:）
+                _ = try await store.statusForAuthorizationRequest(toShare: [], read: standardTypes)
+            }
+        }
+
+        if #available(iOS 26.0, *) {
+            let medSampleTypes = HealthKitCatalog.queryableSampleTypes(for: [.medications])
+            XCTAssertTrue(medSampleTypes.contains(HKObjectType.medicationDoseEventType()))
+        }
     }
 }

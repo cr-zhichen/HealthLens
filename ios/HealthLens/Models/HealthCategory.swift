@@ -314,11 +314,23 @@ enum HealthKitCatalog {
         }
         if categories.contains(.medications) {
             if #available(iOS 26.0, *) {
-                types.insert(HKObjectType.medicationDoseEventType())
+                // HKMedicationDoseEventType 禁止显式传入 HealthKit 授权接口（readingAuthorizationAllowed == false），
+                // 仅需对 HKUserAnnotatedMedicationType 申请逐项授权，对应的服药记录读取权限会自动继承。
                 types.insert(HKObjectType.userAnnotatedMedicationType())
             }
         }
         return types
+    }
+
+    /// 返回可用于 HKSampleQuery 探测历史起点的样本类型（包含不直接传入授权接口、但可正常查询的用药剂量事件）。
+    static func queryableSampleTypes(for categories: Set<HealthCategory>) -> [HKSampleType] {
+        var sampleTypes = readTypes(for: categories).compactMap { $0 as? HKSampleType }
+        if categories.contains(.medications) {
+            if #available(iOS 26.0, *) {
+                sampleTypes.append(HKObjectType.medicationDoseEventType())
+            }
+        }
+        return sampleTypes
     }
 }
 
