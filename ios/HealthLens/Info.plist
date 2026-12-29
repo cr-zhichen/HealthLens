@@ -41,7 +41,7 @@
 	<key>NSHealthShareUsageDescription</key>
 	<string>健康透镜需要读取你选择的健康指标，并安全同步到你自托管的个人健康数据服务器。</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>健康透镜仅在模拟器验收环境中写入示例健康数据以验证同步流程。</string>
+	<string>连接第三方穿戴数据源后，健康透镜会将拉取到的步数、心率、睡眠与运动等记录同步写入系统「健康」。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>扫描网页控制台上的配对二维码以连接你的健康透镜服务器。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

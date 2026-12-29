@@ -82,22 +82,22 @@ export async function handleDataRoute(
 			contextSignals,
 		] = await Promise.all([
 			env.DB.prepare(
-				"SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count FROM metric_daily WHERE user_id = ? AND date >= ? ORDER BY date DESC, metric ASC",
+				"SELECT date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, source_provider, source_name FROM metric_daily WHERE user_id = ? AND date >= ? ORDER BY date DESC, metric ASC",
 			)
 				.bind(userId, startDate)
 				.all(),
 			env.DB.prepare(
-				"SELECT date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv, respiratory_rate, breathing_disturbances FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL AND date >= ? ORDER BY date DESC, is_primary DESC",
+				"SELECT date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec, efficiency, avg_hr, min_hr, avg_hrv, wrist_temp_delta, respiratory_rate, breathing_disturbances, source_provider, source_name, supplement_sources_json FROM sleep_sessions WHERE user_id = ? AND deleted_at IS NULL AND date >= ? ORDER BY date DESC, is_primary DESC",
 			)
 				.bind(userId, startDate)
 				.all(),
 			env.DB.prepare(
-				"SELECT id, local_date, activity_type, activity_label, start_at, end_at, duration_sec, active_energy_kcal, total_distance_m, elevation_ascended_m, avg_hr, max_hr, avg_power_w, metadata_json FROM workouts WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
+				"SELECT id, local_date, activity_type, activity_label, start_at, end_at, duration_sec, active_energy_kcal, total_distance_m, elevation_ascended_m, avg_hr, max_hr, avg_power_w, metadata_json, source_provider, source_name FROM workouts WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
 			)
 				.bind(userId, startDate)
 				.all(),
 			env.DB.prepare(
-				"SELECT id, local_date, category, type, start_at, value_num, value_num2, value_text, unit, payload_json FROM health_samples WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
+				"SELECT id, local_date, category, type, start_at, value_num, value_num2, value_text, unit, source_name, source_provider, payload_json FROM health_samples WHERE user_id = ? AND deleted_at IS NULL AND local_date >= ? ORDER BY start_at DESC",
 			)
 				.bind(userId, startDate)
 				.all(),
@@ -154,7 +154,7 @@ export async function handleDataRoute(
 		let filename: string;
 		if (format === "csv") {
 			const header =
-				"date,category,metric,unit,sum,avg,min,max,latest,sample_count";
+				"date,category,metric,unit,sum,avg,min,max,latest,sample_count,source_provider,source_name";
 			const rows = (metrics.results as Array<Record<string, unknown>>).map(
 				(r) =>
 					[
@@ -168,6 +168,8 @@ export async function handleDataRoute(
 						r.max_value,
 						r.latest_value,
 						r.sample_count,
+						r.source_provider,
+						r.source_name,
 					]
 						.map(csvEscape)
 						.join(","),

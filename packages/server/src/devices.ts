@@ -25,7 +25,9 @@ import {
 import {
 	CATEGORIES,
 	parseJsonCategories,
+	parseWearableSources,
 	sanitizeCategories,
+	sanitizeWearableSources,
 } from "./taxonomy.ts";
 import type { AppEnv, DeviceRow, SyncRequestRow, UserRow } from "./types.ts";
 
@@ -135,6 +137,7 @@ function serializeDevice(
 			includeTimezoneName: true,
 			nowMs,
 		}),
+		wearableSources: parseWearableSources(d.wearable_sources_json),
 		createdAt: d.created_at,
 	};
 }
@@ -272,6 +275,10 @@ export async function handleDevicesRoute(
 				: hasRuntimeUpdate
 					? now
 					: (auth.device.runtime_updated_at ?? null);
+			const wearableSourcesJson =
+				body.wearableSources !== undefined
+					? JSON.stringify(sanitizeWearableSources(body.wearableSources))
+					: (auth.device.wearable_sources_json ?? "[]");
 
 			await env.DB.prepare(
 				`UPDATE devices
@@ -280,7 +287,7 @@ export async function handleDevicesRoute(
 				     enabled_categories_json = ?, backfill_progress = ?, backfill_done = ?,
 				     device_timezone = ?, battery_level = ?, battery_state = ?,
 				     low_power_mode = ?, audio_route = ?, runtime_updated_at = ?,
-				     last_seen_at = ?
+				     wearable_sources_json = ?, last_seen_at = ?
 				 WHERE id = ?`,
 			)
 				.bind(
@@ -301,6 +308,7 @@ export async function handleDevicesRoute(
 					lowPowerMode,
 					audioRoute,
 					runtimeUpdatedAt,
+					wearableSourcesJson,
 					now,
 					auth.device.id,
 				)

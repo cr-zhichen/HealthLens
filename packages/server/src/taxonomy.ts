@@ -126,6 +126,7 @@ export const CATEGORIES: readonly CategoryMeta[] = [
 			"每日心情与情绪记录",
 			"身体症状记录",
 			"心理量表自评（PHQ-9 / GAD-7）",
+			"压力指数（第三方穿戴）",
 		],
 	},
 	{
@@ -542,6 +543,13 @@ export const METRICS: readonly MetricMeta[] = [
 		unit: "min",
 		mode: "sum",
 	},
+	{
+		key: "stress_score",
+		category: "mindfulness",
+		name: "压力指数",
+		unit: "分",
+		mode: "discrete",
+	},
 ] as const;
 
 export const METRIC_MAP = new Map<string, MetricMeta>(
@@ -599,4 +607,114 @@ export function metricCategoryOf(metric: string): CategoryId | null {
 
 export function categoryNameOf(id: CategoryId): string {
 	return CATEGORY_MAP.get(id)?.name ?? id;
+}
+
+export const WEARABLE_PROVIDER_NAMES: Record<string, string> = {
+	oppo: "OPPO 健康",
+	huawei: "华为运动健康",
+	xiaomi: "小米运动健康",
+	garmin: "Garmin Connect",
+	oura: "Oura",
+};
+
+export function normalizeProviderSlug(
+	provider: string | null | undefined,
+): string | null {
+	if (!provider) return null;
+	const slug = provider.trim().toLowerCase();
+	return /^[a-z0-9_-]{2,32}$/.test(slug) ? slug : null;
+}
+
+export function formatDataOrigin(
+	provider: string | null | undefined,
+	sourceName?: string | null,
+): import("./types.ts").DataOrigin | null {
+	const slug = normalizeProviderSlug(provider);
+	if (!slug) return null;
+	const cleanName = sourceName?.trim() || WEARABLE_PROVIDER_NAMES[slug] || slug;
+	return {
+		isThirdParty: true,
+		provider: slug,
+		sourceName: cleanName,
+	};
+}
+
+export function parseSupplementOrigins(
+	jsonText: string | null | undefined,
+): Record<string, import("./types.ts").DataOrigin> {
+	if (!jsonText) return {};
+	try {
+		const parsed = JSON.parse(jsonText);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			return {};
+		}
+		const out: Record<string, import("./types.ts").DataOrigin> = {};
+		for (const [field, val] of Object.entries(
+			parsed as Record<string, unknown>,
+		)) {
+			if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+			const obj = val as Record<string, unknown>;
+			const origin = formatDataOrigin(
+				typeof obj.provider === "string" ? obj.provider : null,
+				typeof obj.sourceName === "string" ? obj.sourceName : null,
+			);
+			if (origin) out[field] = origin;
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+export function sanitizeWearableSources(
+	input: unknown,
+): import("./types.ts").WearableSourceStatus[] {
+	if (!Array.isArray(input)) return [];
+	const out: import("./types.ts").WearableSourceStatus[] = [];
+	for (const item of input) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const obj = item as Record<string, unknown>;
+		const slug = normalizeProviderSlug(
+			typeof obj.provider === "string" ? obj.provider : null,
+		);
+		if (!slug) continue;
+		const status =
+			obj.status === "connected" ||
+			obj.status === "expired" ||
+			obj.status === "error"
+				? obj.status
+				: "connected";
+		out.push({
+			provider: slug,
+			sourceName:
+				(typeof obj.sourceName === "string" && obj.sourceName.trim()) ||
+				WEARABLE_PROVIDER_NAMES[slug] ||
+				slug,
+			accountLabel:
+				typeof obj.accountLabel === "string" && obj.accountLabel.trim()
+					? obj.accountLabel.trim().slice(0, 64)
+					: null,
+			status,
+			connectedAt:
+				typeof obj.connectedAt === "number" && Number.isFinite(obj.connectedAt)
+					? Math.round(obj.connectedAt)
+					: 0,
+			lastSyncAt:
+				typeof obj.lastSyncAt === "number" && Number.isFinite(obj.lastSyncAt)
+					? Math.round(obj.lastSyncAt)
+					: null,
+		});
+	}
+	return out;
+}
+
+export function parseWearableSources(
+	jsonText: string | null | undefined,
+): import("./types.ts").WearableSourceStatus[] {
+	if (!jsonText) return [];
+	try {
+		return sanitizeWearableSources(JSON.parse(jsonText));
+	} catch {
+		return [];
+	}
 }

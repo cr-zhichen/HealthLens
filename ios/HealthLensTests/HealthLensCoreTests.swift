@@ -585,4 +585,246 @@ final class HealthLensCoreTests: XCTestCase {
             XCTAssertTrue(medSampleTypes.contains(HKObjectType.medicationDoseEventType()))
         }
     }
+
+    func testOppoHealthSignerAndAccountCryptoWorkDeterministically() throws {
+        let secret = OppoHealthSigner.deriveHttpSecret()
+        XCTAssertFalse(secret.isEmpty)
+
+        let body = #"{"startTimestamp":1767000000000,"endTimestamp":1767086399999}"#
+        let h1 = OppoHealthSigner.buildSignedHeaders(
+            token: "tok_test",
+            tokenAuthId: "auth_test",
+            body: body,
+            nonce: "0123456789abcdef0123456789abcdef",
+            timestampMs: 1_767_000_000_000
+        )
+        let h2 = OppoHealthSigner.buildSignedHeaders(
+            token: "tok_test",
+            tokenAuthId: "auth_test",
+            body: body,
+            nonce: "0123456789abcdef0123456789abcdef",
+            timestampMs: 1_767_000_000_000
+        )
+        XCTAssertEqual(h1["signature"], h2["signature"])
+        XCTAssertFalse((h1["signature"] ?? "").isEmpty)
+        XCTAssertEqual(h1["appid"], OppoHealthSigner.appId)
+        XCTAssertEqual(h1["risk-sign"], "2")
+
+        // AES-CTR + RSA-OAEP-SHA1 envelope round-trip for both web (16B) and native (32B) keys
+        let sampleJson = #"{"hello":"healthlens","n":42}"#
+        for keySize in [16, 32] {
+            let env = try OppoAccountCrypto.makeEnvelope(plainText: sampleJson, keySize: keySize)
+            XCTAssertEqual(env.envelope.split(separator: ".").count, 3)
+            let opened = try OppoAccountCrypto.openEnvelope(envelope: env.envelope, key: env.key, iv: env.iv)
+            XCTAssertEqual(String(data: opened, encoding: .utf8), sampleJson)
+        }
+
+        let gz = try OppoAccountCrypto.gzipCompress(Data(sampleJson.utf8))
+        XCTAssertGreaterThan(gz.count, 10)
+        XCTAssertEqual(gz[0], 0x1F)
+        XCTAssertEqual(gz[1], 0x8B)
+    }
+
+    func testOppoPayloadParserUnitConversionsExpiryAndUnifiedBadge() {
+        XCTAssertEqual(
+            WearableSourceLabel.badgeText(for: WearableProviderDescriptor.oppo.displayName),
+            "第三方数据 · 来源：OPPO 健康"
+        )
+        XCTAssertTrue(OppoPayloadParser.isTokenExpired(response: ["errorCode": 10101]))
+        XCTAssertFalse(OppoPayloadParser.isTokenExpired(response: ["errorCode": 0]))
+
+        // 步数卡路里毫千卡 -> 千卡
+        let stepRecs = OppoPayloadParser.parseSteps([
+            [
+                "startTimestamp": 1_767_000_000_000,
+                "endTimestamp": 1_767_003_600_000,
+                "steps": 1200,
+                "distance": 860,
+                "calories": 54_000,
+            ],
+        ])
+        XCTAssertEqual(stepRecs.first { $0.identifier == .stepCount }?.value, 1200)
+        XCTAssertEqual(stepRecs.first { $0.identifier == .distanceWalkingRunning }?.value, 860)
+        XCTAssertEqual(stepRecs.first { $0.identifier == .activeEnergyBurned }?.value, 54.0)
+
+        // 体重克 -> 千克
+        let weightRecs = OppoPayloadParser.parseWeight([
+            ["measurementTime": 1_767_000_000_000, "weight": 68_500, "bodyFatRate": 18.5, "bmi": 22.1],
+        ])
+        XCTAssertEqual(weightRecs.first { $0.identifier == .bodyMass }?.value, 68.5)
+        XCTAssertEqual(weightRecs.first { $0.identifier == .bodyFatPercentage }?.value, 0.185)
+        XCTAssertEqual(weightRecs.first { $0.identifier == .bodyMassIndex }?.value, 22.1)
+
+        // 血氧 98 -> 0.98
+        let spo2Recs = OppoPayloadParser.parseBloodOxygen([
+            ["dataCreatedTimestamp": 1_767_000_000_000, "bloodOxygenSaturationValue": 98],
+        ])
+        XCTAssertEqual(spo2Recs.first?.value, 0.98)
+
+        // physical_mental_detail 内嵌 HRV 与压力兜底解析
+        let pmItems: [[String: Any]] = [
+            [
+                "startTimestamp": 1_767_000_000_000,
+                "dataList": [
+                    ["startTimeOffset": 0, "hrv": 52, "stress": 45],
+                    ["startTimeOffset": 300, "hrv": 60, "stress": 65],
+                ],
+            ],
+        ]
+        let hrvRecs = OppoPayloadParser.parseHrv([], physicalMentalItems: pmItems)
+        XCTAssertEqual(hrvRecs.count, 2)
+        XCTAssertEqual(hrvRecs[0].value, 52)
+        let stressParsed = OppoPayloadParser.parseStress(detailItems: [], statItems: [], physicalMentalItems: pmItems)
+        XCTAssertEqual(stressParsed.daily.count, 1)
+        XCTAssertEqual(stressParsed.daily[0].metric, "stress_score")
+        XCTAssertEqual(stressParsed.daily[0].avg, 55)
+        XCTAssertEqual(stressParsed.daily[0].sourceProvider, "oppo")
+        XCTAssertEqual(stressParsed.daily[0].sourceName, "OPPO 健康")
+
+        // 腕温绝对值 -> 相对个人均值温差
+        let wristParsed = OppoPayloadParser.parseWristTemperature([
+            ["startTimestamp": 1_767_000_000_000, "avgTemperature": 36.2],
+            ["startTimestamp": 1_767_086_400_000, "avgTemperature": 36.8],
+        ])
+        XCTAssertEqual(wristParsed.daily.count, 2)
+        XCTAssertEqual(wristParsed.daily[0].avg, -0.3)
+        XCTAssertEqual(wristParsed.daily[1].avg, 0.3)
+    }
+
+    func testWearableSupplementMergePreservesNativeAppleWatchValues() {
+        let nativeDaily = DailyMetricPayload(
+            date: "2026-12-29",
+            metric: "sleeping_wrist_temperature",
+            category: "sleep",
+            unit: "°C",
+            sum: nil,
+            avg: 0.15,
+            min: 0.15,
+            max: 0.15,
+            latest: 0.15,
+            sampleCount: 1
+        )
+        let nativeSleep = SleepSessionPayload(
+            id: "sleep:2026-12-29:primary",
+            date: "2026-12-29",
+            isPrimary: true,
+            startAt: 1000,
+            endAt: 2000,
+            inBedSec: 25200,
+            asleepSec: 23400,
+            deepSec: 5000,
+            remSec: 5000,
+            coreSec: 13400,
+            awakeSec: 1800,
+            efficiency: 92.9,
+            avgHr: 55,
+            minHr: 48,
+            avgHrv: 62,
+            wristTempDelta: 0.15, // Apple Watch 已有腕温
+            respiratoryRate: 14.5,
+            breathingDisturbances: nil, // 缺失，应由 OPPO 补充
+            stages: []
+        )
+
+        var supp = WearableSyncOutput.empty(for: .oppo)
+        supp.supplementDailyMetrics = [
+            // 与原生同日同指标 -> 不应覆盖
+            DailyMetricPayload(
+                date: "2026-12-29",
+                metric: "sleeping_wrist_temperature",
+                category: "sleep",
+                unit: "°C",
+                sum: nil,
+                avg: 0.99,
+                min: 0.99,
+                max: 0.99,
+                latest: 0.99,
+                sampleCount: 1,
+                sourceProvider: "oppo",
+                sourceName: "OPPO 健康"
+            ),
+            // 原生缺失的 stress_score -> 应补入
+            DailyMetricPayload(
+                date: "2026-12-29",
+                metric: "stress_score",
+                category: "mindfulness",
+                unit: "分",
+                sum: nil,
+                avg: 44,
+                min: 30,
+                max: 60,
+                latest: 40,
+                sampleCount: 5,
+                sourceProvider: "oppo",
+                sourceName: "OPPO 健康"
+            ),
+        ]
+        supp.supplementSleepFields["2026-12-29"] = WearableSleepSupplement(
+            date: "2026-12-29",
+            wristTempDelta: 0.99,
+            breathingDisturbances: 2.8,
+            provider: "oppo",
+            sourceName: "OPPO 健康"
+        )
+
+        let merged = HealthKitManager.mergeWearableSupplements(
+            dailyMetrics: [nativeDaily],
+            sleepSessions: [nativeSleep],
+            samples: [],
+            supplements: [supp]
+        )
+
+        XCTAssertEqual(merged.dailyMetrics.count, 2)
+        XCTAssertEqual(merged.dailyMetrics.first { $0.metric == "sleeping_wrist_temperature" }?.avg, 0.15)
+        XCTAssertNil(merged.dailyMetrics.first { $0.metric == "sleeping_wrist_temperature" }?.sourceProvider)
+        XCTAssertEqual(merged.dailyMetrics.first { $0.metric == "stress_score" }?.sourceProvider, "oppo")
+
+        let mergedSleep = merged.sleepSessions[0]
+        XCTAssertEqual(mergedSleep.wristTempDelta, 0.15) // 原生 Apple Watch 腕温未被覆盖
+        XCTAssertEqual(mergedSleep.breathingDisturbances, 2.8) // 缺失的呼吸紊乱已由 OPPO 补齐
+        XCTAssertNil(mergedSleep.supplementSources?["wristTempDelta"])
+        XCTAssertEqual(mergedSleep.supplementSources?["breathingDisturbances"]?.provider, "oppo")
+        XCTAssertEqual(mergedSleep.supplementSources?["breathingDisturbances"]?.sourceName, "OPPO 健康")
+    }
+
+    func testWearableHealthKitWriteTypesValidatedByRealHealthKit() async throws {
+        guard HKHealthStore.isHealthDataAvailable() else { return }
+        let store = HKHealthStore()
+
+        let allWriteTypes = WearableHealthKitWriter.writeTypes(for: Set(HealthCategory.healthKitCases))
+        XCTAssertFalse(allWriteTypes.isEmpty)
+
+        // 严禁包含任何苹果禁止第三方写入的类型
+        if let wristTemp = HKObjectType.quantityType(forIdentifier: .appleSleepingWristTemperature) {
+            XCTAssertFalse(allWriteTypes.contains(wristTemp))
+        }
+        XCTAssertFalse(allWriteTypes.contains(HKObjectType.electrocardiogramType()))
+        if let exTime = HKObjectType.quantityType(forIdentifier: .appleExerciseTime) {
+            XCTAssertFalse(allWriteTypes.contains(exTime))
+        }
+        if let standTime = HKObjectType.quantityType(forIdentifier: .appleStandTime) {
+            XCTAssertFalse(allWriteTypes.contains(standTime))
+        }
+        if #available(iOS 26.0, *) {
+            XCTAssertFalse(allWriteTypes.contains(HKObjectType.medicationDoseEventType()))
+        }
+
+        // 血压收缩压与舒张压必须成对出现
+        let vitalsWrite = WearableHealthKitWriter.writeTypes(for: [.vitals])
+        let sys = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .bloodPressureSystolic))
+        let dia = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .bloodPressureDiastolic))
+        XCTAssertTrue(vitalsWrite.contains(sys))
+        XCTAssertTrue(vitalsWrite.contains(dia))
+
+        // 逐个分类及全量合并均通过真实 HealthKit 写权限校验
+        let casesToCheck: [Set<HealthCategory>] = HealthCategory.healthKitCases.map { [$0] }
+            + [Set(HealthCategory.healthKitCases)]
+        for catSet in casesToCheck {
+            let shareTypes = WearableHealthKitWriter.writeTypes(for: catSet)
+            let readTypes = HealthKitCatalog.readTypes(for: catSet).filter { !$0.requiresPerObjectAuthorization() }
+            if !shareTypes.isEmpty || !readTypes.isEmpty {
+                _ = try await store.statusForAuthorizationRequest(toShare: shareTypes, read: readTypes)
+            }
+        }
+    }
 }

@@ -20,7 +20,9 @@ import {
 	CATEGORY_IDS,
 	isCategoryId,
 	metricCategoryOf,
+	normalizeProviderSlug,
 	parseJsonCategories,
+	parseSupplementOrigins,
 	sanitizeCategories,
 } from "./taxonomy.ts";
 import type {
@@ -44,6 +46,8 @@ const DailyMetricInput = z.object({
 	max: z.number().nullable().optional(),
 	latest: z.number().nullable().optional(),
 	sampleCount: z.number().int().min(0).default(1),
+	sourceProvider: z.string().max(32).nullable().optional(),
+	sourceName: z.string().max(120).nullable().optional(),
 });
 
 const HourlyMetricInput = z.object({
@@ -78,6 +82,17 @@ const SleepSessionInput = z.object({
 	wristTempDelta: z.number().nullable().optional(),
 	respiratoryRate: z.number().nullable().optional(),
 	breathingDisturbances: z.number().nullable().optional(),
+	sourceProvider: z.string().max(32).nullable().optional(),
+	sourceName: z.string().max(120).nullable().optional(),
+	supplementSources: z
+		.record(
+			z.string(),
+			z.object({
+				provider: z.string().min(1).max(32),
+				sourceName: z.string().max(120).nullable().optional(),
+			}),
+		)
+		.optional(),
 	stages: z
 		.array(
 			z.object({
@@ -106,6 +121,8 @@ const WorkoutInput = z.object({
 	avgPowerW: z.number().nullable().optional(),
 	hrZones: z.array(z.number()).length(5).default([0, 0, 0, 0, 0]),
 	metadata: z.record(z.string(), z.unknown()).default({}),
+	sourceProvider: z.string().max(32).nullable().optional(),
+	sourceName: z.string().max(120).nullable().optional(),
 });
 
 const HealthSampleInput = z.object({
@@ -120,6 +137,7 @@ const HealthSampleInput = z.object({
 	valueText: z.string().max(256).nullable().optional(),
 	unit: z.string().max(32).default(""),
 	sourceName: z.string().max(120).default(""),
+	sourceProvider: z.string().max(32).nullable().optional(),
 	payload: z.record(z.string(), z.unknown()).default({}),
 });
 
@@ -181,6 +199,37 @@ function sameText(
 	b: string | null | undefined,
 ): boolean {
 	return (a ?? null) === (b ?? null);
+}
+
+function resolveOriginFields(
+	provider: string | null | undefined,
+	sourceName: string | null | undefined,
+): { sourceProvider: string | null; sourceName: string | null } {
+	const slug = normalizeProviderSlug(provider);
+	if (!slug) return { sourceProvider: null, sourceName: null };
+	const cleanName = sourceName?.trim().slice(0, 120) || null;
+	return { sourceProvider: slug, sourceName: cleanName };
+}
+
+function normalizeSupplementSourcesJson(
+	input:
+		| Record<string, { provider: string; sourceName?: string | null }>
+		| undefined,
+): string {
+	if (!input) return "{}";
+	const keys = Object.keys(input).sort();
+	const out: Record<string, { provider: string; sourceName?: string }> = {};
+	for (const key of keys) {
+		const val = input[key];
+		if (!val) continue;
+		const slug = normalizeProviderSlug(val.provider);
+		if (!slug) continue;
+		const cleanName = val.sourceName?.trim().slice(0, 120);
+		out[key] = cleanName
+			? { provider: slug, sourceName: cleanName }
+			: { provider: slug };
+	}
+	return JSON.stringify(out);
 }
 
 function chunkArray<T>(items: readonly T[], size = 80): T[][] {
@@ -383,7 +432,7 @@ export async function handleSyncUpload(
 	if (dedupDaily.size > 0) {
 		const dates = [...dedupDaily.values()].map((e) => e.item.date).sort();
 		const existingDailyRows = await env.DB.prepare(
-			`SELECT date, metric, unit, sum_value, avg_value, min_value, max_value, latest_value
+			`SELECT date, metric, unit, sum_value, avg_value, min_value, max_value, latest_value, source_provider, source_name
 			 FROM metric_daily
 			 WHERE user_id = ? AND date >= ? AND date <= ?`,
 		)
@@ -397,12 +446,15 @@ export async function handleSyncUpload(
 				min_value: number | null;
 				max_value: number | null;
 				latest_value: number | null;
+				source_provider: string | null;
+				source_name: string | null;
 			}>();
 		const existingDailyMap = new Map(
 			existingDailyRows.results.map((r) => [`${r.date}::${r.metric}`, r]),
 		);
 		for (const [key, { item: m, cat }] of dedupDaily) {
 			const resolvedLatest = m.latest ?? m.avg ?? m.sum ?? null;
+			const origin = resolveOriginFields(m.sourceProvider, m.sourceName);
 			const prev = existingDailyMap.get(key);
 			if (
 				prev &&
@@ -411,7 +463,9 @@ export async function handleSyncUpload(
 				sameNum(prev.avg_value, m.avg) &&
 				sameNum(prev.min_value, m.min) &&
 				sameNum(prev.max_value, m.max) &&
-				sameNum(prev.latest_value, resolvedLatest)
+				sameNum(prev.latest_value, resolvedLatest) &&
+				sameText(prev.source_provider, origin.sourceProvider) &&
+				sameText(prev.source_name, origin.sourceName)
 			) {
 				unchangedCount++;
 				continue;
@@ -420,8 +474,8 @@ export async function handleSyncUpload(
 			stmts.push(
 				env.DB.prepare(
 					`INSERT INTO metric_daily (
-						user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+						user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, source_provider, source_name, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					ON CONFLICT(user_id, date, metric) DO UPDATE SET
 						unit = excluded.unit,
 						sum_value = excluded.sum_value,
@@ -430,6 +484,8 @@ export async function handleSyncUpload(
 						max_value = excluded.max_value,
 						latest_value = excluded.latest_value,
 						sample_count = excluded.sample_count,
+						source_provider = excluded.source_provider,
+						source_name = excluded.source_name,
 						updated_at = excluded.updated_at`,
 				).bind(
 					user.id,
@@ -443,6 +499,8 @@ export async function handleSyncUpload(
 					m.max ?? null,
 					resolvedLatest,
 					m.sampleCount,
+					origin.sourceProvider,
+					origin.sourceName,
 					now,
 				),
 			);
@@ -551,7 +609,8 @@ export async function handleSyncUpload(
 		const [existingSleepRows, existingSleepDurRows] = await Promise.all([
 			env.DB.prepare(
 				`SELECT id, date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec,
-				        efficiency, avg_hr, min_hr, avg_hrv, wrist_temp_delta, respiratory_rate, breathing_disturbances, stages_json
+				        efficiency, avg_hr, min_hr, avg_hrv, wrist_temp_delta, respiratory_rate, breathing_disturbances,
+				        stages_json, source_provider, source_name, supplement_sources_json
 				 FROM sleep_sessions
 				 WHERE user_id = ? AND date >= ? AND date <= ? AND deleted_at IS NULL`,
 			)
@@ -576,13 +635,21 @@ export async function handleSyncUpload(
 					respiratory_rate: number | null;
 					breathing_disturbances: number | null;
 					stages_json: string;
+					source_provider: string | null;
+					source_name: string | null;
+					supplement_sources_json: string;
 				}>(),
 			env.DB.prepare(
-				`SELECT date, sum_value FROM metric_daily
+				`SELECT date, sum_value, source_provider, source_name FROM metric_daily
 				 WHERE user_id = ? AND metric = 'sleep_duration' AND date >= ? AND date <= ?`,
 			)
 				.bind(user.id, sleepDates[0], sleepDates[sleepDates.length - 1])
-				.all<{ date: string; sum_value: number | null }>(),
+				.all<{
+					date: string;
+					sum_value: number | null;
+					source_provider: string | null;
+					source_name: string | null;
+				}>(),
 		]);
 		const existingSleepByDate = new Map<
 			string,
@@ -594,22 +661,71 @@ export async function handleSyncUpload(
 			existingSleepByDate.set(row.date, list);
 		}
 		const existingSleepDurMap = new Map(
-			existingSleepDurRows.results.map((r) => [r.date, r.sum_value]),
+			existingSleepDurRows.results.map((r) => [r.date, r]),
 		);
 
 		for (const [date, daySessions] of sleepByDate) {
-			const normalizedIncoming = daySessions
-				.map((s) => ({
-					raw: s,
-					id: s.id
-						? `${user.id}:${s.id}`
-						: `${user.id}:sleep:${s.date}:${s.startAt}`,
-					isPrimary: s.isPrimary !== false ? 1 : 0,
-					stagesJson: JSON.stringify(s.stages),
-				}))
-				.sort((a, b) => a.id.localeCompare(b.id));
 			const prevDay = (existingSleepByDate.get(date) ?? [])
 				.slice()
+				.sort((a, b) => a.id.localeCompare(b.id));
+			const prevById = new Map(prevDay.map((p) => [p.id, p]));
+			const isReconciledDate = payload.reconcileDates.includes(date);
+
+			const normalizedIncoming = daySessions
+				.map((s) => {
+					const origin = resolveOriginFields(s.sourceProvider, s.sourceName);
+					const id = s.id
+						? `${user.id}:${s.id}`
+						: `${user.id}:sleep:${s.date}:${s.startAt}`;
+					const prevRow = !isReconciledDate ? prevById.get(id) : undefined;
+					const prevSupp = prevRow
+						? parseSupplementOrigins(prevRow.supplement_sources_json)
+						: {};
+					let wristTempDelta = s.wristTempDelta ?? null;
+					let breathingDisturbances = s.breathingDisturbances ?? null;
+					const mergedSupp: Record<
+						string,
+						{ provider: string; sourceName?: string | null }
+					> = { ...(s.supplementSources ?? {}) };
+
+					// 保留已有的 Path B 第三方睡眠补充字段，防止非强制/锁屏/节流同步因未携带补充数据而覆盖为 NULL
+					if (
+						wristTempDelta === null &&
+						prevRow?.wrist_temp_delta != null &&
+						prevSupp.wristTempDelta
+					) {
+						wristTempDelta = prevRow.wrist_temp_delta;
+						mergedSupp.wristTempDelta = {
+							provider: prevSupp.wristTempDelta.provider,
+							sourceName: prevSupp.wristTempDelta.sourceName,
+						};
+					}
+					if (
+						breathingDisturbances === null &&
+						prevRow?.breathing_disturbances != null &&
+						prevSupp.breathingDisturbances
+					) {
+						breathingDisturbances = prevRow.breathing_disturbances;
+						mergedSupp.breathingDisturbances = {
+							provider: prevSupp.breathingDisturbances.provider,
+							sourceName: prevSupp.breathingDisturbances.sourceName,
+						};
+					}
+
+					return {
+						raw: {
+							...s,
+							wristTempDelta,
+							breathingDisturbances,
+						},
+						id,
+						isPrimary: s.isPrimary !== false ? 1 : 0,
+						stagesJson: JSON.stringify(s.stages),
+						sourceProvider: origin.sourceProvider,
+						sourceName: origin.sourceName,
+						supplementSourcesJson: normalizeSupplementSourcesJson(mergedSupp),
+					};
+				})
 				.sort((a, b) => a.id.localeCompare(b.id));
 
 			let dayUnchanged = prevDay.length === normalizedIncoming.length;
@@ -640,7 +756,10 @@ export async function handleSyncUpload(
 							prev.breathing_disturbances,
 							inc.raw.breathingDisturbances,
 						) ||
-						prev.stages_json !== inc.stagesJson
+						prev.stages_json !== inc.stagesJson ||
+						!sameText(prev.source_provider, inc.sourceProvider) ||
+						!sameText(prev.source_name, inc.sourceName) ||
+						prev.supplement_sources_json !== inc.supplementSourcesJson
 					) {
 						dayUnchanged = false;
 						break;
@@ -648,7 +767,13 @@ export async function handleSyncUpload(
 					if (inc.isPrimary === 1) {
 						const expectedHours =
 							Math.round((inc.raw.asleepSec / 3600) * 100) / 100;
-						if (!sameNum(existingSleepDurMap.get(date), expectedHours)) {
+						const prevDur = existingSleepDurMap.get(date);
+						if (
+							!prevDur ||
+							!sameNum(prevDur.sum_value, expectedHours) ||
+							!sameText(prevDur.source_provider, inc.sourceProvider) ||
+							!sameText(prevDur.source_name, inc.sourceName)
+						) {
 							dayUnchanged = false;
 							break;
 						}
@@ -674,8 +799,8 @@ export async function handleSyncUpload(
 						`INSERT INTO sleep_sessions (
 							id, user_id, date, is_primary, start_at, end_at, in_bed_sec, asleep_sec, deep_sec, rem_sec, core_sec, awake_sec,
 							efficiency, avg_hr, min_hr, avg_hrv, wrist_temp_delta, respiratory_rate, breathing_disturbances,
-							stages_json, source_device_id, deleted_at, updated_at
-						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+							stages_json, source_device_id, source_provider, source_name, supplement_sources_json, deleted_at, updated_at
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
 						ON CONFLICT(user_id, id) DO UPDATE SET
 							date = excluded.date,
 							is_primary = excluded.is_primary,
@@ -696,6 +821,9 @@ export async function handleSyncUpload(
 							breathing_disturbances = excluded.breathing_disturbances,
 							stages_json = excluded.stages_json,
 							source_device_id = excluded.source_device_id,
+							source_provider = excluded.source_provider,
+							source_name = excluded.source_name,
+							supplement_sources_json = excluded.supplement_sources_json,
 							deleted_at = NULL,
 							updated_at = excluded.updated_at`,
 					).bind(
@@ -720,6 +848,9 @@ export async function handleSyncUpload(
 						s.breathingDisturbances ?? null,
 						inc.stagesJson,
 						device.id,
+						inc.sourceProvider,
+						inc.sourceName,
+						inc.supplementSourcesJson,
 						now,
 					),
 				);
@@ -729,14 +860,16 @@ export async function handleSyncUpload(
 					stmts.push(
 						env.DB.prepare(
 							`INSERT INTO metric_daily (
-								user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, updated_at
-							) VALUES (?, ?, 'sleep_duration', 'sleep', '小时', ?, ?, ?, ?, ?, 1, ?)
+								user_id, date, metric, category, unit, sum_value, avg_value, min_value, max_value, latest_value, sample_count, source_provider, source_name, updated_at
+							) VALUES (?, ?, 'sleep_duration', 'sleep', '小时', ?, ?, ?, ?, ?, 1, ?, ?, ?)
 							ON CONFLICT(user_id, date, metric) DO UPDATE SET
 								sum_value = excluded.sum_value,
 								avg_value = excluded.avg_value,
 								min_value = excluded.min_value,
 								max_value = excluded.max_value,
 								latest_value = excluded.latest_value,
+								source_provider = excluded.source_provider,
+								source_name = excluded.source_name,
 								updated_at = excluded.updated_at`,
 						).bind(
 							user.id,
@@ -746,6 +879,8 @@ export async function handleSyncUpload(
 							sleepHours,
 							sleepHours,
 							sleepHours,
+							inc.sourceProvider,
+							inc.sourceName,
 							now,
 						),
 					);
@@ -780,6 +915,8 @@ export async function handleSyncUpload(
 				avg_power_w: number | null;
 				hr_zones_json: string;
 				metadata_json: string;
+				source_provider: string | null;
+				source_name: string | null;
 				deleted_at: number | null;
 			}
 		>();
@@ -788,7 +925,8 @@ export async function handleSyncUpload(
 			const rows = await env.DB.prepare(
 				`SELECT id, activity_type, activity_label, start_at, end_at, local_date, duration_sec,
 				        active_energy_kcal, total_distance_m, elevation_ascended_m, avg_hr, max_hr,
-				        avg_pace_sec_per_km, avg_power_w, hr_zones_json, metadata_json, deleted_at
+				        avg_pace_sec_per_km, avg_power_w, hr_zones_json, metadata_json,
+				        source_provider, source_name, deleted_at
 				 FROM workouts
 				 WHERE user_id = ? AND id IN (${placeholders})`,
 			)
@@ -810,6 +948,8 @@ export async function handleSyncUpload(
 					avg_power_w: number | null;
 					hr_zones_json: string;
 					metadata_json: string;
+					source_provider: string | null;
+					source_name: string | null;
 					deleted_at: number | null;
 				}>();
 			for (const r of rows.results) {
@@ -825,6 +965,7 @@ export async function handleSyncUpload(
 			const detailKey = detailKeys.get(w.id) ?? null;
 			const hrZonesJson = JSON.stringify(w.hrZones);
 			const metadataJson = JSON.stringify(w.metadata);
+			const origin = resolveOriginFields(w.sourceProvider, w.sourceName);
 			const prev = existingWorkoutMap.get(w.id);
 			if (
 				prev &&
@@ -844,7 +985,9 @@ export async function handleSyncUpload(
 				sameNum(prev.avg_pace_sec_per_km, w.avgPaceSecPerKm) &&
 				sameNum(prev.avg_power_w, w.avgPowerW) &&
 				prev.hr_zones_json === hrZonesJson &&
-				prev.metadata_json === metadataJson
+				prev.metadata_json === metadataJson &&
+				sameText(prev.source_provider, origin.sourceProvider) &&
+				sameText(prev.source_name, origin.sourceName)
 			) {
 				unchangedCount++;
 				continue;
@@ -856,8 +999,8 @@ export async function handleSyncUpload(
 						id, user_id, activity_type, activity_label, start_at, end_at, local_date, duration_sec,
 						active_energy_kcal, total_distance_m, elevation_ascended_m, avg_hr, max_hr,
 						avg_pace_sec_per_km, avg_power_w, hr_zones_json, metadata_json, detail_r2_key,
-						source_device_id, deleted_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+						source_device_id, source_provider, source_name, deleted_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
 					ON CONFLICT(user_id, id) DO UPDATE SET
 						activity_type = excluded.activity_type,
 						activity_label = excluded.activity_label,
@@ -875,6 +1018,8 @@ export async function handleSyncUpload(
 						hr_zones_json = excluded.hr_zones_json,
 						metadata_json = excluded.metadata_json,
 						detail_r2_key = COALESCE(excluded.detail_r2_key, workouts.detail_r2_key),
+						source_provider = excluded.source_provider,
+						source_name = excluded.source_name,
 						deleted_at = NULL,
 						updated_at = excluded.updated_at`,
 				).bind(
@@ -897,6 +1042,8 @@ export async function handleSyncUpload(
 					metadataJson,
 					detailKey,
 					device.id,
+					origin.sourceProvider,
+					origin.sourceName,
 					now,
 				),
 			);
@@ -925,6 +1072,7 @@ export async function handleSyncUpload(
 				value_text: string | null;
 				unit: string;
 				source_name: string;
+				source_provider: string | null;
 				payload_json: string;
 				deleted_at: number | null;
 			}
@@ -933,7 +1081,7 @@ export async function handleSyncUpload(
 			const placeholders = ids.map(() => "?").join(",");
 			const rows = await env.DB.prepare(
 				`SELECT id, category, type, start_at, end_at, local_date, value_num, value_num2,
-				        value_text, unit, source_name, payload_json, deleted_at
+				        value_text, unit, source_name, source_provider, payload_json, deleted_at
 				 FROM health_samples
 				 WHERE user_id = ? AND id IN (${placeholders})`,
 			)
@@ -950,6 +1098,7 @@ export async function handleSyncUpload(
 					value_text: string | null;
 					unit: string;
 					source_name: string;
+					source_provider: string | null;
 					payload_json: string;
 					deleted_at: number | null;
 				}>();
@@ -960,6 +1109,7 @@ export async function handleSyncUpload(
 
 		for (const sample of dedupSamples.values()) {
 			const payloadJson = JSON.stringify(sample.payload);
+			const sourceProvider = normalizeProviderSlug(sample.sourceProvider);
 			const prev = existingSampleMap.get(sample.id);
 			if (
 				prev &&
@@ -974,6 +1124,7 @@ export async function handleSyncUpload(
 				sameText(prev.value_text, sample.valueText) &&
 				prev.unit === sample.unit &&
 				prev.source_name === sample.sourceName &&
+				sameText(prev.source_provider, sourceProvider) &&
 				prev.payload_json === payloadJson
 			) {
 				unchangedCount++;
@@ -984,8 +1135,8 @@ export async function handleSyncUpload(
 				env.DB.prepare(
 					`INSERT INTO health_samples (
 						id, user_id, category, type, start_at, end_at, local_date,
-						value_num, value_num2, value_text, unit, source_name, payload_json, deleted_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+						value_num, value_num2, value_text, unit, source_name, source_provider, payload_json, deleted_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
 					ON CONFLICT(user_id, id) DO UPDATE SET
 						start_at = excluded.start_at,
 						end_at = excluded.end_at,
@@ -995,6 +1146,7 @@ export async function handleSyncUpload(
 						value_text = excluded.value_text,
 						unit = excluded.unit,
 						source_name = excluded.source_name,
+						source_provider = excluded.source_provider,
 						payload_json = excluded.payload_json,
 						deleted_at = NULL,
 						updated_at = excluded.updated_at`,
@@ -1011,6 +1163,7 @@ export async function handleSyncUpload(
 					sample.valueText ?? null,
 					sample.unit,
 					sample.sourceName,
+					sourceProvider,
 					payloadJson,
 					now,
 				),

@@ -28,6 +28,9 @@ final class SyncEngine: ObservableObject {
     let scheduleManager = ScheduleManager()
     let alarmManager = AlarmKitManager()
     let motionManager = MotionContextManager()
+    let oppoProvider = OppoHealthProvider()
+    lazy var wearableWriter = WearableHealthKitWriter(store: healthKit.store)
+    private var wearableProviders: [WearableCloudProvider] { [oppoProvider] }
 
     @Published var credentials: PairedCredentials?
     @Published var onboardingCompleted: Bool
@@ -58,6 +61,8 @@ final class SyncEngine: ObservableObject {
     @Published var availableCalendars: [CalendarSourceOption] = []
     @Published var activeAlarms: [DeviceAlarmPayload] = []
     @Published var recentSignals: [ContextSignalPayload] = []
+    @Published var wearableSources: [WearableSourceStatusPayload] = []
+    @Published var isSyncingWearable: Bool = false
 
     private var apnsToken: String?
     private var apnsEnv: String = "production"
@@ -99,6 +104,7 @@ final class SyncEngine: ObservableObject {
         self.recentSignals = stateStore.recentSignalsCache
         self.availableCalendars = scheduleManager.availableEventCalendars()
         self.activeAlarms = alarmManager.loadCurrentAlarms(stateStore: stateStore)
+        self.wearableSources = [oppoProvider].compactMap { $0.currentStatus() }
         bindLocationCallbacks()
     }
 
@@ -272,7 +278,7 @@ final class SyncEngine: ObservableObject {
             deviceName: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.1"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"
         )
         let res = try await api.exchangePairing(serverURL: normalizedURL, request: req)
         let creds = PairedCredentials(
@@ -293,10 +299,13 @@ final class SyncEngine: ObservableObject {
         promptPerObject: Bool = false
     ) async throws {
         #if targetEnvironment(simulator)
-        let shareTypes = includeSimulatorWrite ? SimulatorSampleSeeder.writeTypes : Set<HKSampleType>()
+        var shareTypes = includeSimulatorWrite ? SimulatorSampleSeeder.writeTypes : Set<HKSampleType>()
         #else
-        let shareTypes = Set<HKSampleType>()
+        var shareTypes = Set<HKSampleType>()
         #endif
+        if wearableSources.contains(where: { $0.status == "connected" }) {
+            shareTypes.formUnion(WearableHealthKitWriter.writeTypes(for: enabledHealthCategories))
+        }
         if !enabledHealthCategories.isEmpty || !shareTypes.isEmpty {
             try await healthKit.requestReadAuthorization(
                 for: enabledHealthCategories,
@@ -596,6 +605,89 @@ final class SyncEngine: ObservableObject {
         Task { await pushDeviceMetadata() }
     }
 
+    func refreshWearableStatuses() {
+        wearableSources = wearableProviders.compactMap { $0.currentStatus() }
+    }
+
+    func handleWearableConnected(_ status: WearableSourceStatusPayload) async {
+        refreshWearableStatuses()
+        do {
+            try await wearableWriter.requestWriteAuthorization(for: enabledHealthCategories)
+        } catch {
+            showBanner(error.localizedDescription)
+        }
+        await pushDeviceMetadata()
+        showBanner("已连接 \(status.sourceName)，正在首次同步近期数据")
+        await syncNow(sourceLabel: "同步\(status.sourceName)", daysWindow: 30, forceWearablePull: true)
+    }
+
+    func syncWearableManually() async {
+        guard !wearableSources.isEmpty else { return }
+        await syncNow(sourceLabel: "手动同步穿戴数据", daysWindow: 7, forceWearablePull: true)
+    }
+
+    func disconnectWearable(providerId: String) async {
+        if let provider = wearableProviders.first(where: { $0.descriptor.id == providerId }) {
+            let name = provider.descriptor.displayName
+            provider.disconnect()
+            refreshWearableStatuses()
+            await pushDeviceMetadata()
+            showBanner("已断开 \(name)")
+        }
+    }
+
+    private func pullAndBridgeWearables(
+        categories: Set<HealthCategory>,
+        days: Int,
+        force: Bool
+    ) async -> [WearableSyncOutput] {
+        let connected = wearableProviders.filter { $0.connectionState == .connected }
+        guard !connected.isEmpty else { return [] }
+        isSyncingWearable = true
+        defer {
+            isSyncingWearable = false
+            refreshWearableStatuses()
+        }
+        var outputs: [WearableSyncOutput] = []
+        for provider in connected {
+            do {
+                let output = try await provider.pullData(
+                    categories: categories,
+                    days: days,
+                    force: force
+                )
+                if output.pathACount > 0 {
+                    _ = await wearableWriter.write(output)
+                }
+                if output.pathBCount > 0 {
+                    outputs.append(output)
+                }
+            } catch WearableProviderError.sessionExpired(let sourceName) {
+                refreshWearableStatuses()
+                await pushDeviceMetadata()
+                appendLog(
+                    source: "\(sourceName) 同步",
+                    detail: "\(sourceName)登录已过期，请前往设置重新验证",
+                    status: "需重新验证",
+                    ok: false
+                )
+                if force {
+                    showBanner("\(sourceName)登录已过期，请前往设置重新验证")
+                }
+            } catch {
+                if force {
+                    appendLog(
+                        source: "\(provider.descriptor.displayName) 同步",
+                        detail: error.localizedDescription,
+                        status: "拉取失败",
+                        ok: false
+                    )
+                }
+            }
+        }
+        return outputs
+    }
+
     func pushDeviceMetadata() async {
         guard let credentials else { return }
         let runtime = shareDeviceRuntime ? DeviceRuntimeInspector.capture() : nil
@@ -603,7 +695,7 @@ final class SyncEngine: ObservableObject {
             name: deviceName,
             deviceModel: UIDevice.current.model,
             systemVersion: UIDevice.current.systemVersion,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.1",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0",
             apnsToken: apnsToken,
             apnsEnv: apnsEnv,
             notificationAuth: notificationAuth,
@@ -615,7 +707,8 @@ final class SyncEngine: ObservableObject {
             batteryState: runtime?.batteryState,
             lowPowerMode: runtime?.lowPowerMode,
             audioRoute: runtime?.audioRoute,
-            clearRuntime: shareDeviceRuntime ? nil : true
+            clearRuntime: shareDeviceRuntime ? nil : true,
+            wearableSources: wearableSources
         )
         try? await api.patchDevice(credentials: credentials, payload: payload)
     }
@@ -636,13 +729,15 @@ final class SyncEngine: ObservableObject {
         syncRequestId: String? = nil,
         sourceLabel: String = "手动立即同步",
         daysWindow: Int? = nil,
-        reconcile: Bool = false
+        reconcile: Bool = false,
+        forceWearablePull: Bool = false
     ) async {
         await performSync(
             syncRequestId: syncRequestId,
             sourceLabel: sourceLabel,
             daysWindow: daysWindow,
             reconcile: reconcile,
+            forceWearablePull: forceWearablePull,
             allowEpochRecovery: true
         )
     }
@@ -652,6 +747,7 @@ final class SyncEngine: ObservableObject {
         sourceLabel: String,
         daysWindow: Int?,
         reconcile: Bool,
+        forceWearablePull: Bool,
         allowEpochRecovery: Bool
     ) async {
         guard let credentials else { return }
@@ -718,6 +814,11 @@ final class SyncEngine: ObservableObject {
 
             var recentSucceeded = false
             do {
+                let wearableSupplements = await pullAndBridgeWearables(
+                    categories: healthCategories,
+                    days: min(window, 30),
+                    force: forceWearablePull || isManualTrigger
+                )
                 let collected = try await healthKit.collectBatch(
                     categories: healthCategories,
                     startDate: start,
@@ -728,7 +829,8 @@ final class SyncEngine: ObservableObject {
                     reconcileDates: reconcileDates,
                     backfillProgress: backfillProgress,
                     backfillDone: backfillDone,
-                    filterUnchangedAggregates: !reconcile
+                    filterUnchangedAggregates: !reconcile,
+                    wearableSupplements: wearableSupplements
                 )
                 do {
                     let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
@@ -816,6 +918,7 @@ final class SyncEngine: ObservableObject {
                 sourceLabel: sourceLabel,
                 daysWindow: max(window, 30),
                 reconcile: false,
+                forceWearablePull: forceWearablePull,
                 allowEpochRecovery: false
             )
             return
@@ -933,6 +1036,9 @@ final class SyncEngine: ObservableObject {
         let window = dynamicDaysWindow(minimum: 3)
         let start = Calendar.current.date(byAdding: .day, value: -window, to: Date()) ?? Date().addingTimeInterval(-Double(window) * 86400)
         do {
+            let wearableSupplements: [WearableSyncOutput] = UIApplication.shared.isProtectedDataAvailable
+                ? await pullAndBridgeWearables(categories: healthCategories, days: min(window, 30), force: false)
+                : []
             let collected = try await healthKit.collectBatch(
                 categories: healthCategories,
                 startDate: start,
@@ -940,7 +1046,8 @@ final class SyncEngine: ObservableObject {
                 stateStore: stateStore,
                 useAnchors: true,
                 syncRequestId: syncRequestId,
-                filterUnchangedAggregates: true
+                filterUnchangedAggregates: true,
+                wearableSupplements: wearableSupplements
             )
             let res = try await api.uploadBatch(credentials: credentials, batch: collected.batch)
             let epochChanged = applyServerDataEpoch(res.dataEpoch)
@@ -957,7 +1064,8 @@ final class SyncEngine: ObservableObject {
                     stateStore: stateStore,
                     useAnchors: false,
                     syncRequestId: syncRequestId,
-                    filterUnchangedAggregates: false
+                    filterUnchangedAggregates: false,
+                    wearableSupplements: wearableSupplements
                 )
                 let recoveryRes = try await api.uploadBatch(credentials: credentials, batch: recoveryCollected.batch)
                 for (k, anchor) in recoveryCollected.pendingAnchors {

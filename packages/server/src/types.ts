@@ -29,6 +29,21 @@ export type CategoryId =
 
 export type LocationPrecision = "area" | "landmark" | "exact";
 
+export interface DataOrigin {
+	isThirdParty: true;
+	provider: string;
+	sourceName: string;
+}
+
+export interface WearableSourceStatus {
+	provider: string;
+	sourceName: string;
+	accountLabel?: string | null;
+	status: "connected" | "expired" | "error";
+	connectedAt: number;
+	lastSyncAt?: number | null;
+}
+
 export interface NearbyPlaceItem {
 	name: string;
 	category?: string | null;
@@ -78,6 +93,7 @@ export interface DeviceRow {
 	low_power_mode?: number | null;
 	audio_route?: string | null;
 	runtime_updated_at?: number | null;
+	wearable_sources_json?: string;
 	created_at: number;
 }
 
