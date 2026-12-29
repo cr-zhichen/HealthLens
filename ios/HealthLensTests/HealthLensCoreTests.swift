@@ -1123,4 +1123,59 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertEqual(mergedMixed[0].deepSec, 0)
         XCTAssertEqual(mergedMixed[0].coreSec, 7200)
     }
+
+    func testCancellationDetectionAndInflatedPartialReportReset() {
+        let cancelErr = CancellationError()
+        let urlCancel = URLError(.cancelled)
+        let nsCancel = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+        let offlineErr = URLError(.notConnectedToInternet)
+
+        XCTAssertTrue(SyncEngine.isCancellationError(cancelErr))
+        XCTAssertTrue(SyncEngine.isCancellationError(urlCancel))
+        XCTAssertTrue(SyncEngine.isCancellationError(nsCancel))
+        XCTAssertFalse(SyncEngine.isCancellationError(offlineErr))
+
+        XCTAssertTrue(OppoHealthProvider.isCancellation(cancelErr))
+        XCTAssertTrue(OppoHealthProvider.isCancellation(urlCancel))
+        XCTAssertTrue(OppoHealthProvider.isCancellation(nsCancel))
+        XCTAssertFalse(OppoHealthProvider.isCancellation(offlineErr))
+
+        // 当此前尚未完成任何版本化数据集时（如旧版中断导致的虚增部分报告），首次完整同步应重置为真实统计
+        let inflatedPartial = WearableSyncReport(
+            providerId: "oppo",
+            sourceName: "OPPO 健康",
+            syncedAtMs: 1_000,
+            historyComplete: false,
+            earliestDate: "2026-12-23",
+            latestDate: "2026-12-29",
+            totalWrittenToHealthKit: 43_434,
+            totalDirectSupplements: 0,
+            totalUnauthorizedSkipped: 0,
+            lastRunWrittenCount: 4_826,
+            lastRunSupplementCount: 0,
+            groups: []
+        )
+        let cleanFull = WearableSyncReport(
+            providerId: "oppo",
+            sourceName: "OPPO 健康",
+            syncedAtMs: 2_000,
+            historyComplete: true,
+            earliestDate: "2024-06-01",
+            latestDate: "2026-12-29",
+            totalWrittenToHealthKit: 6_200,
+            totalDirectSupplements: 480,
+            totalUnauthorizedSkipped: 0,
+            lastRunWrittenCount: 6_200,
+            lastRunSupplementCount: 480,
+            groups: []
+        )
+        let replaced = WearableSyncReport.merging(
+            previous: inflatedPartial,
+            currentRun: cleanFull,
+            resetHistory: true
+        )
+        XCTAssertEqual(replaced.totalWrittenToHealthKit, 6_200)
+        XCTAssertEqual(replaced.earliestDate, "2024-06-01")
+        XCTAssertTrue(replaced.historyComplete)
+    }
 }

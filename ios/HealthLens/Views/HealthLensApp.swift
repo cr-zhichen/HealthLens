@@ -71,6 +71,7 @@ struct HealthLensApp: App {
             .task {
                 if engine.onboardingCompleted {
                     engine.restoreBackgroundServicesOnLaunch()
+                    await engine.handleAppBecameActive()
                 }
             }
         }

@@ -1719,6 +1719,13 @@ final class OppoHealthProvider: WearableCloudProvider {
     private static let detailChunkSize = 40
     private static let maxDetailConcurrency = 6
 
+    nonisolated static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+    }
+
     init(
         store: OppoKeychainSessionStore = OppoKeychainSessionStore(),
         stateStore: SyncStateStore = SyncStateStore()
@@ -1841,6 +1848,7 @@ final class OppoHealthProvider: WearableCloudProvider {
             stateStore.clearWearableState(providerId: descriptor.id)
         }
         var cursorState = stateStore.loadWearableCursorState(providerId: descriptor.id)
+        let hadCompletedAnyDatasetBefore = !cursorState.completedDatasets.isEmpty
 
         // 自动后台增量同步在历史已完成且 10 分钟内已同步过时直接复用缓存，减少重复请求
         if !force, !forceFullHistory, cursorState.historyComplete,
@@ -1981,6 +1989,9 @@ final class OppoHealthProvider: WearableCloudProvider {
         }
 
         func handleSessionExpiredIfNeeded(_ error: Error) throws {
+            if Self.isCancellation(error) {
+                throw CancellationError()
+            }
             if let wErr = error as? WearableProviderError, case .sessionExpired = wErr {
                 session.status = .expired
                 try? store.saveSession(session)
@@ -3002,7 +3013,7 @@ final class OppoHealthProvider: WearableCloudProvider {
         let finalReport = WearableSyncReport.merging(
             previous: previousReport,
             currentRun: runReport,
-            resetHistory: forceFullHistory
+            resetHistory: forceFullHistory || !hadCompletedAnyDatasetBefore
         )
         stateStore.saveWearableSyncReport(finalReport, providerId: descriptor.id)
 
@@ -3070,6 +3081,7 @@ final class OppoHealthProvider: WearableCloudProvider {
         maxConcurrency: Int
     ) async throws -> (items: [[String: Any]], okCount: Int, lastError: (Int, String)?) {
         guard !versions.isEmpty else { return ([], 0, nil) }
+        try Task.checkCancellation()
         guard let url = URL(string: OppoHealthSigner.host + dataPath) else {
             throw WearableProviderError.networkUnavailable
         }
@@ -3334,6 +3346,9 @@ final class OppoHealthProvider: WearableCloudProvider {
         do {
             (data, _) = try await urlSession.data(for: req)
         } catch {
+            if Self.isCancellation(error) {
+                throw CancellationError()
+            }
             throw WearableProviderError.networkUnavailable
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
