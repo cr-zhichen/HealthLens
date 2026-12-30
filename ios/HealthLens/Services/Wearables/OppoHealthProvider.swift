@@ -543,6 +543,29 @@ final class OppoAuthSession {
         return nil
     }
 
+    private static func intValue(_ raw: Any?) -> Int? {
+        if let n = raw as? Int { return n }
+        if let n = raw as? NSNumber { return n.intValue }
+        if let s = raw as? String { return Int(s) }
+        return nil
+    }
+
+    private static func int64Value(_ raw: Any?) -> Int64? {
+        if let n = raw as? Int64 { return n }
+        if let n = raw as? NSNumber { return n.int64Value }
+        if let s = raw as? String { return Int64(s) }
+        return nil
+    }
+
+    static func maskPhone(_ phone: String) -> String {
+        let digits = phone.filter(\.isNumber)
+        guard digits.count >= 7 else { return phone }
+        return "\(digits.prefix(3))****\(digits.suffix(4))"
+    }
+}
+
+/// 纯函数 OPPO 云端响应解析器（无网络/HealthKit 依赖，便于单元测试直接覆盖换算与去重逻辑）。
+enum OppoPayloadParser {
     private static let debugSensitiveKeyTokens: [String] = [
         "ssoid", "usertagid", "deviceid", "token", "mac", "imei",
         "serial", "phone", "mobile", "account", "userid", "openid", "encryptkey",
@@ -590,29 +613,6 @@ final class OppoAuthSession {
         return keys.sorted()
     }
 
-    private static func intValue(_ raw: Any?) -> Int? {
-        if let n = raw as? Int { return n }
-        if let n = raw as? NSNumber { return n.intValue }
-        if let s = raw as? String { return Int(s) }
-        return nil
-    }
-
-    private static func int64Value(_ raw: Any?) -> Int64? {
-        if let n = raw as? Int64 { return n }
-        if let n = raw as? NSNumber { return n.int64Value }
-        if let s = raw as? String { return Int64(s) }
-        return nil
-    }
-
-    static func maskPhone(_ phone: String) -> String {
-        let digits = phone.filter(\.isNumber)
-        guard digits.count >= 7 else { return phone }
-        return "\(digits.prefix(3))****\(digits.suffix(4))"
-    }
-}
-
-/// 纯函数 OPPO 云端响应解析器（无网络/HealthKit 依赖，便于单元测试直接覆盖换算与去重逻辑）。
-enum OppoPayloadParser {
     static let providerId = WearableProviderDescriptor.oppo.id
     static let sourceName = WearableProviderDescriptor.oppo.displayName
 
