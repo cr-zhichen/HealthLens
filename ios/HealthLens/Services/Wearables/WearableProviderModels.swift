@@ -347,6 +347,7 @@ struct WearableDatasetCursorState: Codable, Equatable, Sendable {
     var versionWatermarks: [String: Int64] = [:]
     var completedDatasets: Set<String> = []
     var coveredStepDays: Set<String> = []
+    var oppoSleepStages: [Int: Int]?
     var coveredSleepDays: Set<String> = []
     var historyComplete: Bool = false
     var lastFullSyncCompletedAtMs: Int64? = nil
