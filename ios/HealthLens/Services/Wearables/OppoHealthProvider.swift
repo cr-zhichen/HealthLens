@@ -1017,15 +1017,25 @@ enum OppoPayloadParser {
         return out
     }
 
-    static func parseSleep(
-        statusItems: [[String: Any]],
-        dayStatItems: [[String: Any]],
-        excludingCoveredDays: Set<String> = []
-    ) -> [WearableCategoryRecord] {
-        var out: [WearableCategoryRecord] = []
-        var coveredDays = excludingCoveredDays
-        let fmt = ymdFormatter()
+    struct SleepSegment: Hashable {
+        let startMs: Int64
+        let endMs: Int64
+        let code: Int
 
+        func record(stage: Int) -> WearableCategoryRecord {
+            WearableCategoryRecord(
+                syncIdentifier: "oppo:sleep:\(startMs):\(endMs):\(code)",
+                syncVersion: 2,
+                identifier: .sleepAnalysis,
+                value: stage,
+                start: Date(timeIntervalSince1970: Double(startMs) / 1000),
+                end: Date(timeIntervalSince1970: Double(endMs) / 1000)
+            )
+        }
+    }
+
+    static func sleepSegments(_ statusItems: [[String: Any]]) -> [SleepSegment] {
+        var out: [SleepSegment] = []
         // 优先解析精细睡眠阶段明细
         for item in statusItems {
             var nestedStages: [[String: Any]]?
@@ -1063,21 +1073,28 @@ enum OppoPayloadParser {
                 guard let rawState = intValue(
                     seg["sleepStatus"] ?? seg["sleepState"] ?? seg["status"] ?? seg["stage"] ?? seg["sleepType"] ?? seg["type"]
                 ) else { continue }
-                let hkStage = mapOppoSleepStage(rawState)
-                let start = Date(timeIntervalSince1970: Double(startMs) / 1000.0)
-                let end = Date(timeIntervalSince1970: Double(endMs) / 1000.0)
-                coveredDays.insert(fmt.string(from: end))
-                out.append(WearableCategoryRecord(
-                    syncIdentifier: "oppo:sleep:\(startMs):\(endMs):\(rawState)",
-                    identifier: .sleepAnalysis,
-                    value: hkStage.rawValue,
-                    start: start,
-                    end: end
-                ))
+                out.append(SleepSegment(startMs: startMs, endMs: endMs, code: rawState))
             }
         }
+        return out
+    }
 
-        // 无阶段明细的天，回退使用每日睡眠统计（同日按最大总睡眠时长去重）构造连续阶段分段
+    static func hasCalibratedCoreSleepStages(_ stageMap: [Int: Int]) -> Bool {
+        let stages = Set(stageMap.values)
+        return stages.contains(HKCategoryValueSleepAnalysis.asleepDeep.rawValue)
+            && stages.contains(HKCategoryValueSleepAnalysis.asleepCore.rawValue)
+            && stages.contains(HKCategoryValueSleepAnalysis.asleepREM.rawValue)
+    }
+
+    static func parseSleep(
+        segments: [SleepSegment] = [],
+        dayStatItems: [[String: Any]],
+        excludingCoveredDays: Set<String> = [],
+        stageMap: inout [Int: Int]
+    ) -> [WearableCategoryRecord] {
+        var out: [WearableCategoryRecord] = []
+        var coveredDays = excludingCoveredDays
+        let fmt = ymdFormatter()
         struct SleepDaySummary {
             let dayKey: String
             let bedMs: Int64
@@ -1146,7 +1163,6 @@ enum OppoPayloadParser {
 
             let endDate = Date(timeIntervalSince1970: Double(wakeMs) / 1000.0)
             let dayKey = fmt.string(from: endDate)
-            if coveredDays.contains(dayKey) { continue }
 
             let deepMin = normMin(rawDeep)
             let remMin = normMin(rawRem)
@@ -1173,7 +1189,45 @@ enum OppoPayloadParser {
             bestByDay[dayKey] = candidate
         }
 
-        for dayKey in bestByDay.keys.sorted() {
+        // 分段可能跨午夜或跨请求批次。按睡眠窗口汇总，午睡不并入夜间分期。
+        let ordered = Set(segments).sorted { $0.startMs < $1.startMs }
+        var votes: [Int: [Int: Set<String>]] = [:]
+        var first = 0
+        for i in ordered.indices {
+            if i + 1 < ordered.count, ordered[i + 1].startMs - ordered[i].endMs < 3_600_000 { continue }
+            let session = ordered[first...i]
+            first = i + 1
+            let day = fmt.string(from: Date(timeIntervalSince1970: Double(ordered[i].endMs) / 1000))
+            coveredDays.insert(day)
+            guard let stat = bestByDay[day], stat.deepMin > 0, stat.remMin > 0, stat.coreMin > 0 else { continue }
+            let targets: [HKCategoryValueSleepAnalysis: Int] = [
+                .asleepDeep: stat.deepMin, .asleepCore: stat.coreMin, .asleepREM: stat.remMin, .awake: stat.awakeMin,
+            ]
+            var durations: [Int: Int64] = [:]
+            for seg in session { durations[seg.code, default: 0] += seg.endMs - seg.startMs }
+            // 只接受整晚各分期均能一一对应的样本，不能用时长排名猜状态码。
+            var matches: [Int: Int] = [:]
+            for (stage, minutes) in targets where minutes > 0 {
+                let codes = durations.filter { abs($0.value - Int64(minutes) * 60_000) <= 60_000 }
+                if codes.count == 1, let code = codes.keys.first { matches[code] = stage.rawValue }
+            }
+            guard matches.count == durations.count, matches.count == targets.values.filter({ $0 > 0 }).count else { continue }
+            for (code, value) in matches { votes[code, default: [:]][value, default: []].insert(day) }
+        }
+        // 至少两个不同日期独立确认；有歧义的编码不写入健康。
+        for (code, counts) in votes {
+            if counts.count == 1, let (value, days) = counts.first, days.count >= 2 {
+                stageMap[code] = value
+            } else if let prior = stageMap[code], counts.keys.contains(where: { $0 != prior }) {
+                stageMap.removeValue(forKey: code)
+            }
+        }
+        for seg in ordered {
+            if let stage = stageMap[seg.code] { out.append(seg.record(stage: stage)) }
+        }
+
+        // 无阶段明细的天，回退使用每日睡眠统计。
+        for dayKey in bestByDay.keys.sorted() where !coveredDays.contains(dayKey) {
             guard let summary = bestByDay[dayKey] else { continue }
             var cursor = Date(timeIntervalSince1970: Double(summary.bedMs) / 1000.0)
             let blocks: [(HKCategoryValueSleepAnalysis, Int, String)] = [
@@ -1644,16 +1698,6 @@ enum OppoPayloadParser {
             ))
         }
         return out
-    }
-
-    private static func mapOppoSleepStage(_ code: Int) -> HKCategoryValueSleepAnalysis {
-        switch code {
-        case 1: return .asleepDeep
-        case 2: return .asleepCore
-        case 3: return .asleepREM
-        case 4, 0: return .awake
-        default: return .asleepUnspecified
-        }
     }
 
     private static func mapOppoSportType(_ code: Int) -> HKWorkoutActivityType {
@@ -2561,34 +2605,26 @@ final class OppoHealthProvider: WearableCloudProvider {
             ])
             await emitProgress(phaseIndex: pIdx, subProgress: 0.05, title: "正在同步睡眠历史数据")
 
-            var coveredSleepDays = cursorState.coveredSleepDays
-            let localYmd = HealthKitManager.ymdFormatter()
-
-            try await streamVersionedDataset(
+            // 旧水位对应错误分期。只重读睡眠，不删除已有样本；同一标识用更高版本覆盖。
+            if cursorState.oppoSleepStages == nil {
+                for key in ["sleep_status", "sleep_day_stat", "sleep_stat"] {
+                    cursorState.versionWatermarks.removeValue(forKey: key)
+                    cursorState.completedDatasets.remove(key)
+                }
+            }
+            var segments: [OppoPayloadParser.SleepSegment] = []
+            let statusResult = try await streamVersionedDataset(
                 datasetKey: "sleep_status",
                 versionPath: "v3/c2s/health/sleep/querySleepStatusVersionList",
                 dataPath: "v5/c2s/health/sleep/querySleepStatusData",
                 phaseIndex: pIdx,
                 phaseBase: 0.05,
                 phaseSpan: 0.35,
-                label: "睡眠阶段明细"
+                label: "睡眠阶段明细",
+                deferWatermarkCommit: true
             ) { chunkItems in
-                let recs = OppoPayloadParser.parseSleep(statusItems: chunkItems, dayStatItems: [])
-                var out = WearableSyncOutput.empty(for: descriptor)
-                out.categoryRecords = recs
-                let summary = await flushAndRecord(
-                    group: .sleep,
-                    chunk: out,
-                    recordDatesList: recs.map { OppoPayloadParser.beijingYmd(from: $0.end) }
-                )
-                if summary.skippedUnauthorizedCount == 0 && summary.failedCount == 0 {
-                    for rec in recs {
-                        let wakeDay = localYmd.string(from: rec.end)
-                        coveredSleepDays.insert(wakeDay)
-                        cursorState.coveredSleepDays.insert(wakeDay)
-                    }
-                }
-                return summary
+                segments.append(contentsOf: OppoPayloadParser.sleepSegments(chunkItems))
+                return WearableWriteSummary(writtenCount: 0, skippedUnauthorizedCount: 0, failedCount: 0)
             }
 
             var accumulatedSleepDayStats: [[String: Any]] = []
@@ -2626,19 +2662,35 @@ final class OppoHealthProvider: WearableCloudProvider {
                 try handleSessionExpiredIfNeeded(error)
             }
 
-            let fallbackSleepRecs = OppoPayloadParser.parseSleep(
-                statusItems: [],
+            var stageMap = cursorState.oppoSleepStages ?? [:]
+            let sleepRecords = OppoPayloadParser.parseSleep(
+                segments: segments,
                 dayStatItems: accumulatedSleepDayStats + sleepStatItems,
-                excludingCoveredDays: coveredSleepDays
+                excludingCoveredDays: cursorState.coveredSleepDays,
+                stageMap: &stageMap
             )
-            var sleepFallbackOut = WearableSyncOutput.empty(for: descriptor)
-            sleepFallbackOut.categoryRecords = fallbackSleepRecs
+            var sleepOutput = WearableSyncOutput.empty(for: descriptor)
+            sleepOutput.categoryRecords = sleepRecords
+            let localYmd = HealthKitManager.ymdFormatter()
             let sleepSummary = await flushAndRecord(
                 group: .sleep,
-                chunk: sleepFallbackOut,
-                recordDatesList: fallbackSleepRecs.map { OppoPayloadParser.beijingYmd(from: $0.end) }
+                chunk: sleepOutput,
+                recordDatesList: sleepRecords.map { localYmd.string(from: $0.end) }
             )
-            if sleepSummary.skippedUnauthorizedCount == 0 && sleepSummary.failedCount == 0 {
+            // 有分段但尚未校准出核心分期（深/浅/REM）时暂不推进水位；已校准后允许跳过非四分期码（如独立午睡码）；
+            // 首次同步无分段时不固化空映射，待后续出现分段时再拉齐日统计校准。
+            let hasCalibratedCoreStages = OppoPayloadParser.hasCalibratedCoreSleepStages(stageMap)
+            if !segments.isEmpty && !hasCalibratedCoreStages {
+                cursorState.completedDatasets.remove("sleep_status")
+            } else if sleepSummary.skippedUnauthorizedCount == 0 && sleepSummary.failedCount == 0 && statusResult.completed {
+                if hasCalibratedCoreStages {
+                    cursorState.oppoSleepStages = stageMap
+                }
+                if let maxVer = statusResult.maxVersion { cursorState.versionWatermarks["sleep_status"] = maxVer }
+                cursorState.completedDatasets.insert("sleep_status")
+                for rec in sleepRecords where rec.syncIdentifier.hasPrefix("oppo:sleep:") {
+                    cursorState.coveredSleepDays.insert(localYmd.string(from: rec.end))
+                }
                 if let maxVer = sleepDayStatRes.maxVersion {
                     cursorState.versionWatermarks["sleep_day_stat"] = max(
                         cursorState.versionWatermarks["sleep_day_stat"] ?? 0,

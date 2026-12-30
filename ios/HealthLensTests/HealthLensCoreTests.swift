@@ -911,12 +911,13 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertEqual(ymdSteps.first { $0.identifier == .stepCount }?.value, 5432)
 
         // 5. 睡眠日统计兼容仅返回 YYYYMMDD + totalSleepTime，且同日保留最大总睡眠时长
+        var sleepRecsMap: [Int: Int] = [:]
         let sleepRecs = OppoPayloadParser.parseSleep(
-            statusItems: [],
             dayStatItems: [
                 ["date": 20261229, "totalSleepTime": 240, "totalDeepSleepTime": 60, "totalREMSleepTime": 60, "totalLightSleepTime": 120],
                 ["date": 20261229, "totalSleepTime": 420, "totalDeepSleepTime": 100, "totalREMSleepTime": 90, "totalLightSleepTime": 230],
-            ]
+            ],
+            stageMap: &sleepRecsMap
         )
         let totalMinutes = sleepRecs.reduce(0.0) { $0 + $1.end.timeIntervalSince($1.start) / 60.0 }
         XCTAssertEqual(totalMinutes, 420, accuracy: 0.1)
@@ -929,6 +930,47 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertEqual(clamped.start, dayStart)
         XCTAssertEqual(clamped.end, now)
         XCTAssertNil(WearableHealthKitWriter.clampInterval(start: now.addingTimeInterval(120), end: now.addingTimeInterval(3600), now: now))
+    }
+
+    func testSleepCalibrationReplacesOnlyConfirmedSegments() {
+        let base: Int64 = 1_767_000_000_000
+        var segments: [OppoPayloadParser.SleepSegment] = []
+        var stats: [[String: Any]] = []
+        for night in 0..<2 {
+            let start = base + Int64(night) * 86_400_000
+            var cursor = start
+            for (code, minutes) in [(4, 100), (2, 80), (4, 130 + night), (1, 95), (3, 5)] {
+                let end = cursor + Int64(minutes) * 60_000
+                segments += OppoPayloadParser.sleepSegments([[
+                    "startTimestamp": cursor, "endTimestamp": end, "sleepStatus": code,
+                ]])
+                cursor = end
+            }
+            stats.append([
+                "startTimestamp": start, "endTimestamp": cursor, "totalSleepTime": 405 + night,
+                "totalLightSleepTime": 230 + night, "totalDeepSleepTime": 80,
+                "totalREMSleepTime": 95, "totalAwakeTime": 5,
+            ])
+        }
+        var map: [Int: Int] = [:]
+        let uncertain = OppoPayloadParser.parseSleep(segments: segments, dayStatItems: [stats[0]], stageMap: &map)
+        XCTAssertTrue(uncertain.isEmpty)
+        XCTAssertFalse(OppoPayloadParser.hasCalibratedCoreSleepStages(map))
+        let result = OppoPayloadParser.parseSleep(segments: segments + segments, dayStatItems: stats, stageMap: &map)
+        XCTAssertTrue(OppoPayloadParser.hasCalibratedCoreSleepStages(map))
+        XCTAssertEqual(result.count, 10)
+        XCTAssertEqual(result.first?.syncIdentifier, "oppo:sleep:1767000000000:1767006000000:4")
+        XCTAssertEqual(result.first?.syncVersion, 2)
+        XCTAssertEqual(result.prefix(5).map(\.value), [
+            HKCategoryValueSleepAnalysis.asleepCore.rawValue, HKCategoryValueSleepAnalysis.asleepDeep.rawValue,
+            HKCategoryValueSleepAnalysis.asleepCore.rawValue, HKCategoryValueSleepAnalysis.asleepREM.rawValue,
+            HKCategoryValueSleepAnalysis.awake.rawValue,
+        ])
+        let nap = OppoPayloadParser.SleepSegment(startMs: base, endMs: base + 1_200_000, code: 4)
+        let unknown = OppoPayloadParser.SleepSegment(startMs: nap.endMs, endMs: nap.endMs + 60_000, code: 99)
+        let incremental = OppoPayloadParser.parseSleep(segments: [nap, unknown], dayStatItems: [], stageMap: &map)
+        XCTAssertEqual(incremental.map(\.value), [HKCategoryValueSleepAnalysis.asleepCore.rawValue])
+        XCTAssertTrue(OppoPayloadParser.hasCalibratedCoreSleepStages(map))
     }
 
     func testOppoHistoricalDeduplicationReportMergingAndSupplementSlicing() throws {
@@ -946,13 +988,14 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertEqual(fallbackStepValues, [8450])
 
         // 2. 睡眠跨分块防重复：已由 sleep_status 覆盖的日期跳过后续日统计兜底
+        var sleepFallbackMap: [Int: Int] = [:]
         let sleepFallback = OppoPayloadParser.parseSleep(
-            statusItems: [],
             dayStatItems: [
                 ["date": 20261229, "totalSleepTime": 420, "totalDeepSleepTime": 100, "totalREMSleepTime": 90, "totalLightSleepTime": 230],
                 ["date": 20261228, "totalSleepTime": 390, "totalDeepSleepTime": 90, "totalREMSleepTime": 80, "totalLightSleepTime": 220],
             ],
-            excludingCoveredDays: ["2026-12-29"]
+            excludingCoveredDays: ["2026-12-29"],
+            stageMap: &sleepFallbackMap
         )
         let sleepMinutes = sleepFallback.reduce(0.0) { $0 + $1.end.timeIntervalSince($1.start) / 60.0 }
         XCTAssertEqual(sleepMinutes, 390, accuracy: 0.1)
@@ -1078,8 +1121,8 @@ final class HealthLensCoreTests: XCTestCase {
         // 3. 睡眠整行秒/分钟识别：totalSleepTime=26040s 与 totalAwakeTime=259s 统一按秒换算（清醒约 4 分钟而非 4 小时 19 分）
         let sleepStartMs: Int64 = 1_767_000_000_000
         let sleepEndMs: Int64 = sleepStartMs + (26_040 + 259) * 1000
+        var secSleepMap: [Int: Int] = [:]
         let secSleep = OppoPayloadParser.parseSleep(
-            statusItems: [],
             dayStatItems: [[
                 "startTimestamp": sleepStartMs,
                 "endTimestamp": sleepEndMs,
@@ -1088,7 +1131,8 @@ final class HealthLensCoreTests: XCTestCase {
                 "totalREMSleepTime": 4_260,
                 "totalLightSleepTime": 17_160,
                 "totalAwakeTime": 259,
-            ]]
+            ]],
+            stageMap: &secSleepMap
         )
         let awakeMins = secSleep
             .filter { $0.value == HKCategoryValueSleepAnalysis.awake.rawValue }
@@ -1102,14 +1146,15 @@ final class HealthLensCoreTests: XCTestCase {
         // 短小睡 22 分钟若字段为秒数 1320（<= 1440），依据起止时间跨度识别为秒，不会放大成 22 小时
         let napStartMs: Int64 = 1_767_030_000_000
         let napEndMs: Int64 = napStartMs + 22 * 60 * 1000
+        var napRecsMap: [Int: Int] = [:]
         let napRecs = OppoPayloadParser.parseSleep(
-            statusItems: [],
             dayStatItems: [[
                 "startTimestamp": napStartMs,
                 "endTimestamp": napEndMs,
                 "totalSleepTime": 1_320,
                 "totalLightSleepTime": 1_320,
-            ]]
+            ]],
+            stageMap: &napRecsMap
         )
         let napMins = napRecs.reduce(0.0) { $0 + $1.end.timeIntervalSince($1.start) / 60.0 }
         XCTAssertEqual(napMins, 22.0, accuracy: 1.0)
