@@ -543,6 +543,53 @@ final class OppoAuthSession {
         return nil
     }
 
+    private static let debugSensitiveKeyTokens: [String] = [
+        "ssoid", "usertagid", "deviceid", "token", "mac", "imei",
+        "serial", "phone", "mobile", "account", "userid", "openid", "encryptkey",
+    ]
+
+    static func sanitizeDebugValue(_ value: Any, maxArrayItems: Int = 3) -> Any {
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in dict {
+                let normalized = k.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
+                if debugSensitiveKeyTokens.contains(where: { normalized.contains($0) }) {
+                    out[k] = "<redacted>"
+                } else {
+                    out[k] = sanitizeDebugValue(v, maxArrayItems: maxArrayItems)
+                }
+            }
+            return out
+        }
+        if let arr = value as? [Any] {
+            var out = arr.prefix(maxArrayItems).map { sanitizeDebugValue($0, maxArrayItems: maxArrayItems) }
+            if arr.count > maxArrayItems {
+                out.append("<truncated \(arr.count - maxArrayItems) more items>")
+            }
+            return out
+        }
+        return value
+    }
+
+    static func collectDebugKeys(from items: [[String: Any]]) -> [String] {
+        var keys = Set<String>()
+        for item in items {
+            for (k, v) in item {
+                keys.insert(k)
+                if let subArr = v as? [[String: Any]], let first = subArr.first {
+                    for subKey in first.keys {
+                        keys.insert("\(k)[].\(subKey)")
+                    }
+                } else if let subDict = v as? [String: Any] {
+                    for subKey in subDict.keys {
+                        keys.insert("\(k).\(subKey)")
+                    }
+                }
+            }
+        }
+        return keys.sorted()
+    }
+
     private static func intValue(_ raw: Any?) -> Int? {
         if let n = raw as? Int { return n }
         if let n = raw as? NSNumber { return n.intValue }
@@ -3463,6 +3510,211 @@ final class OppoHealthProvider: WearableCloudProvider {
         let todayStart = cal.startOfDay(for: Date())
         let target = cal.date(byAdding: .day, value: -daysAgo, to: todayStart) ?? todayStart
         return Int64(target.timeIntervalSince1970 * 1000)
+    }
+
+    struct DebugDatasetSummary: Identifiable, Sendable {
+        let id: String
+        let title: String
+        let versionCount: Int
+        let sampleCount: Int
+        let keys: [String]
+        let errorNote: String?
+    }
+
+    struct DebugSampleDump: Sendable {
+        let jsonText: String
+        let fileURL: URL
+        let summaries: [DebugDatasetSummary]
+    }
+
+    /// 开发调试：按需拉取 OPPO 云端关键指标的最新 1–2 条原始脱敏样例与字段键名，导出为 JSON 文件。
+    func exportDebugSampleDump(onProgress: (@Sendable (String) -> Void)? = nil) async throws -> DebugSampleDump {
+        guard var session = store.loadSession(),
+              !session.token.isEmpty,
+              !session.tokenAuthId.isEmpty else {
+            throw WearableProviderError.notConnected
+        }
+        let token = session.token
+        let tokenAuthId = session.tokenAuthId
+
+        var payloadDatasets: [String: Any] = [:]
+        var summaries: [DebugDatasetSummary] = []
+
+        func recordDataset(
+            key: String,
+            title: String,
+            versionCount: Int,
+            items: [[String: Any]],
+            rawBody: Any?,
+            error: (Int, String)?
+        ) {
+            let sliced = Array(items.prefix(2))
+            let keys = OppoPayloadParser.collectDebugKeys(from: sliced)
+            var entry: [String: Any] = [
+                "title": title,
+                "versionCount": versionCount,
+                "sampleCount": items.count,
+                "keys": keys,
+                "samples": sliced.map { OppoPayloadParser.sanitizeDebugValue($0) },
+            ]
+            if sliced.isEmpty, let rawBody {
+                entry["rawBody"] = OppoPayloadParser.sanitizeDebugValue(rawBody)
+            }
+            var errorNote: String?
+            if let error {
+                let msg = error.1.isEmpty ? "code=\(error.0)" : "code=\(error.0) \(error.1)"
+                entry["error"] = msg
+                errorNote = msg
+            }
+            payloadDatasets[key] = entry
+            summaries.append(DebugDatasetSummary(
+                id: key,
+                title: title,
+                versionCount: versionCount,
+                sampleCount: items.count,
+                keys: keys,
+                errorNote: errorNote
+            ))
+        }
+
+        // 1. 腕温统计（优先最新窗口，空则回退 0/0 游标）
+        onProgress?("正在抓取腕温统计…")
+        do {
+            let verRes = try await fetchVersions(
+                path: "v4/c2s/health/wrist/temperature/queryWristTemperatureStatVersion",
+                sinceMs: 0,
+                token: token,
+                tokenAuthId: tokenAuthId
+            )
+            var items: [[String: Any]] = []
+            var rawBody: Any?
+            var lastErr = verRes.lastError
+            if let maxVer = verRes.versions.max() {
+                let minRecent = verRes.versions.suffix(2).first ?? maxVer
+                var resp = try await postCloudRaw(
+                    path: "v5/c2s/health/wrist/temperature/pullStatVersionPageData",
+                    body: ["startModifiedTimestamp": minRecent, "endModifiedTimestamp": maxVer],
+                    token: token,
+                    tokenAuthId: tokenAuthId
+                )
+                rawBody = resp["body"]
+                if OppoPayloadParser.isApiOk(response: resp) {
+                    items = OppoPayloadParser.extractRecords(from: resp["body"])
+                } else {
+                    lastErr = extractCloudError(resp)
+                }
+                if items.isEmpty {
+                    resp = try await postCloudRaw(
+                        path: "v5/c2s/health/wrist/temperature/pullStatVersionPageData",
+                        body: ["startModifiedTimestamp": 0, "endModifiedTimestamp": 0],
+                        token: token,
+                        tokenAuthId: tokenAuthId
+                    )
+                    rawBody = resp["body"]
+                    if OppoPayloadParser.isApiOk(response: resp) {
+                        items = OppoPayloadParser.extractRecords(from: resp["body"])
+                    } else {
+                        lastErr = extractCloudError(resp)
+                    }
+                }
+            }
+            recordDataset(
+                key: "wrist_temperature_stat",
+                title: "腕温统计",
+                versionCount: verRes.versions.count,
+                items: items,
+                rawBody: rawBody,
+                error: lastErr
+            )
+        } catch {
+            if let wErr = error as? WearableProviderError, case .sessionExpired = wErr {
+                session.status = .expired
+                try? store.saveSession(session)
+                throw wErr
+            }
+            recordDataset(key: "wrist_temperature_stat", title: "腕温统计", versionCount: 0, items: [], rawBody: nil, error: (-1, error.localizedDescription))
+        }
+
+        // 2. 其他版本化详情数据集（仅拉最新 2 个版本）
+        let detailSpecs: [(key: String, title: String, verPath: String, dataPath: String, queryFlag: Int?)] = [
+            ("wrist_temperature_detail", "腕温明细", "v4/c2s/health/wrist/temperature/queryWristTemperatureDetailVersion", "v5/c2s/health/wrist/temperature/queryWristTemperatureDetailData", nil),
+            ("ecg", "心电图 ECG", "v3/c2s/health/cardiogram/queryCardiogramVersion", "v3/c2s/health/cardiogram/queryCardiogramData", nil),
+            ("sleep_status", "睡眠阶段明细", "v3/c2s/health/sleep/querySleepStatusVersionList", "v5/c2s/health/sleep/querySleepStatusData", nil),
+            ("sleep_day_stat", "睡眠日统计", "v3/c2s/health/sleep/querySleepDayStatVersion", "v5/c2s/health/sleep/querySleepDayStatData", 1),
+            ("snore_osa_sum", "鼾声 OSA 汇总", "v5/c2s/health/snore/queryOsaModelSumVersion", "v5/c2s/health/snore/queryOsaModelSumData", nil),
+            ("snore_stat", "鼾声统计", "v5/c2s/health/snore/querySnoreStatVersion", "v5/c2s/health/snore/querySnoreStatData", nil),
+            ("heart_rate_warning", "心率预警", "v3/c2s/health/heartRate/queryHeartRateWarningDetailVersionList", "v5/c2s/health/heartRate/queryHeartRateWarningDetailData", nil),
+            ("atrial_fibril_warning", "房颤预警", "v1/c2s/health/atrialFibril/queryAtrialWarningDetailVersion", "v5/c2s/health/atrialFibril/queryAtrialWarningDetailData", nil),
+            ("physical_mental_detail", "身心/压力/HRV 明细", "v4/c2s/health/physical/mental/queryPhysicalMentalHealthDetailVersion", "v5/c2s/health/physical/mental/queryPhysicalMentalHealthDetailData", 1),
+        ]
+
+        for spec in detailSpecs {
+            try Task.checkCancellation()
+            onProgress?("正在抓取\(spec.title)…")
+            do {
+                let verRes = try await fetchVersions(
+                    path: spec.verPath,
+                    sinceMs: 0,
+                    token: token,
+                    tokenAuthId: tokenAuthId
+                )
+                let recentVersions = Array(verRes.versions.suffix(2))
+                var items: [[String: Any]] = []
+                var rawBody: Any?
+                var lastErr = verRes.lastError
+                for ver in recentVersions.reversed() {
+                    var reqBody: [String: Any] = ["modifiedTimestamp": ver]
+                    if let qf = spec.queryFlag { reqBody["queryFlag"] = qf }
+                    let resp = try await postCloudRaw(
+                        path: spec.dataPath,
+                        body: reqBody,
+                        token: token,
+                        tokenAuthId: tokenAuthId
+                    )
+                    if rawBody == nil { rawBody = resp["body"] }
+                    if OppoPayloadParser.isApiOk(response: resp) {
+                        items.append(contentsOf: OppoPayloadParser.extractRecords(from: resp["body"]))
+                    } else {
+                        lastErr = extractCloudError(resp)
+                    }
+                }
+                recordDataset(
+                    key: spec.key,
+                    title: spec.title,
+                    versionCount: verRes.versions.count,
+                    items: items,
+                    rawBody: rawBody,
+                    error: lastErr
+                )
+            } catch {
+                if let wErr = error as? WearableProviderError, case .sessionExpired = wErr {
+                    session.status = .expired
+                    try? store.saveSession(session)
+                    throw wErr
+                }
+                recordDataset(key: spec.key, title: spec.title, versionCount: 0, items: [], rawBody: nil, error: (-1, error.localizedDescription))
+            }
+        }
+
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let root: [String: Any] = [
+            "generatedAt": iso.string(from: Date()),
+            "provider": descriptor.id,
+            "note": "仅用于字段键名与单位调试，敏感标识已自动脱敏。",
+            "datasets": payloadDatasets,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        let jsonText = String(data: data, encoding: .utf8) ?? "{}"
+
+        let stampFmt = DateFormatter()
+        stampFmt.dateFormat = "yyyyMMdd-HHmmss"
+        stampFmt.locale = Locale(identifier: "en_US_POSIX")
+        let fileName = "oppo-debug-sample-\(stampFmt.string(from: Date())).json"
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        try data.write(to: fileURL, options: .atomic)
+
+        return DebugSampleDump(jsonText: jsonText, fileURL: fileURL, summaries: summaries)
     }
 
     private func mergeSleepSupplement(

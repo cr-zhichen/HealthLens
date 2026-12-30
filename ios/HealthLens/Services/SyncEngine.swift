@@ -739,6 +739,10 @@ final class SyncEngine: ObservableObject {
         )
     }
 
+    func exportOppoDebugSample(onProgress: (@Sendable (String) -> Void)? = nil) async throws -> OppoHealthProvider.DebugSampleDump {
+        try await oppoProvider.exportDebugSampleDump(onProgress: onProgress)
+    }
+
     func resyncWearableFullHistory(providerId: String = WearableProviderDescriptor.oppo.id) async {
         guard let provider = wearableProviders.first(where: { $0.descriptor.id == providerId }) else { return }
         provider.resetHistoryCursors()

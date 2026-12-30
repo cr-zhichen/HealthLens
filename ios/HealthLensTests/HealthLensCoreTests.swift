@@ -1062,6 +1062,34 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertEqual(merged.groups.first?.latestDate, "2026-12-30")
     }
 
+    func testOppoDebugSanitizerRedactsSensitiveFieldsAndCollectsKeys() {
+        let raw: [String: Any] = [
+            "ssoid": "user-secret-1",
+            "deviceId": "dev-secret-2",
+            "wristTempOffset": -30,
+            "dataList": [
+                ["tempValue": 36.4, "user_tag_id": "tag-secret"],
+                ["tempValue": 36.5],
+                ["tempValue": 36.6],
+                ["tempValue": 36.7],
+            ],
+        ]
+        let sanitized = OppoPayloadParser.sanitizeDebugValue(raw, maxArrayItems: 3) as? [String: Any]
+        XCTAssertEqual(sanitized?["ssoid"] as? String, "<redacted>")
+        XCTAssertEqual(sanitized?["deviceId"] as? String, "<redacted>")
+        XCTAssertEqual(sanitized?["wristTempOffset"] as? Int, -30)
+        let list = sanitized?["dataList"] as? [Any]
+        XCTAssertEqual(list?.count, 4)
+        let firstItem = list?.first as? [String: Any]
+        XCTAssertEqual(firstItem?["user_tag_id"] as? String, "<redacted>")
+        XCTAssertEqual(firstItem?["tempValue"] as? Double, 36.4)
+        XCTAssertEqual(list?.last as? String, "<truncated 1 more items>")
+
+        let keys = OppoPayloadParser.collectDebugKeys(from: [raw])
+        XCTAssertTrue(keys.contains("wristTempOffset"))
+        XCTAssertTrue(keys.contains("dataList[].tempValue"))
+    }
+
     func testOppoHistoricalDeduplicationReportMergingAndSupplementSlicing() throws {
         // 1. 步数防双计：已被精细步数覆盖的日期跳过日统计，更早历史日期保留日统计兜底
         let intraday = OppoPayloadParser.parseStepsWithDays([
