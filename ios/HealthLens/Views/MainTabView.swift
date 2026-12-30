@@ -1,5 +1,6 @@
 import CoreLocation
 import SwiftUI
+import UIKit
 
 struct MainTabView: View {
     @EnvironmentObject private var engine: SyncEngine
@@ -887,6 +888,7 @@ private struct SettingsTabView: View {
     @State private var showDisconnectSheet = false
     @State private var showOppoLoginSheet = false
     @State private var showDisconnectOppoSheet = false
+    @State private var showOppoDebugSheet = false
     @State private var showResyncHistoryConfirm = false
     @State private var showWearableBreakdown = true
 
@@ -1097,6 +1099,10 @@ private struct SettingsTabView: View {
                 OppoLoginSheet { status in
                     await engine.handleWearableConnected(status)
                 }
+            }
+            .sheet(isPresented: $showOppoDebugSheet) {
+                OppoDebugDumpSheet()
+                    .environmentObject(engine)
             }
         }
     }
@@ -1346,6 +1352,26 @@ private struct SettingsTabView: View {
                     Divider().padding(.leading, 16)
 
                     Button {
+                        showOppoDebugSheet = true
+                    } label: {
+                        HStack {
+                            Text("导出原始样例数据")
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Divider().padding(.leading, 16)
+
+                    Button {
                         showDisconnectOppoSheet = true
                     } label: {
                         HStack {
@@ -1447,5 +1473,122 @@ private struct SettingsTabView: View {
         case .unsupported:
             return "当前环境不支持远程唤醒，打开 App 或手机解锁后台刷新时仍会自动同步。"
         }
+    }
+}
+
+
+private struct OppoDebugDumpSheet: View {
+    @EnvironmentObject private var engine: SyncEngine
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var isLoading = false
+    @State private var progressText = "准备抓取 OPPO 原始样例…"
+    @State private var dump: OppoHealthProvider.DebugSampleDump?
+    @State private var errorMessage: String?
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isLoading {
+                    Section {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text(progressText)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 6)
+                    }
+                } else if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                        Button("重新抓取") {
+                            Task { await runDump() }
+                        }
+                    }
+                } else if let dump {
+                    Section {
+                        ShareLink(item: dump.fileURL) {
+                            Label("保存或分享 JSON", systemImage: "square.and.arrow.up")
+                        }
+                        Button {
+                            UIPasteboard.general.string = dump.jsonText
+                            copied = true
+                        } label: {
+                            Label(copied ? "已复制 JSON" : "复制 JSON", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        }
+                    } footer: {
+                        Text("仅包含各指标最新 1–2 条样例与键名，账号和设备标识已自动脱敏。")
+                    }
+
+                    Section("抓取结果") {
+                        ForEach(dump.summaries) { item in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(item.title)
+                                        .font(.subheadline.weight(.medium))
+                                    Spacer()
+                                    Text("版本 \(item.versionCount) · 样例 \(item.sampleCount)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if !item.keys.isEmpty {
+                                    Text(item.keys.joined(separator: ", "))
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(3)
+                                }
+                                if let err = item.errorNote {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("导出原始样例")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                if dump != nil && !isLoading {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("重新抓取") {
+                            Task { await runDump() }
+                        }
+                    }
+                }
+            }
+            .task {
+                if dump == nil && !isLoading {
+                    await runDump()
+                }
+            }
+        }
+    }
+
+    private func runDump() async {
+        isLoading = true
+        errorMessage = nil
+        copied = false
+        progressText = "准备抓取 OPPO 原始样例…"
+        do {
+            let result = try await engine.exportOppoDebugSample { status in
+                Task { @MainActor in
+                    self.progressText = status
+                }
+            }
+            dump = result
+        } catch {
+            errorMessage = "抓取失败：\(error.localizedDescription)。请确认网络正常且 OPPO 健康已连接后重试。"
+        }
+        isLoading = false
     }
 }
