@@ -1200,19 +1200,37 @@ enum OppoPayloadParser {
             let day = fmt.string(from: Date(timeIntervalSince1970: Double(ordered[i].endMs) / 1000))
             coveredDays.insert(day)
             guard let stat = bestByDay[day], stat.deepMin > 0, stat.remMin > 0, stat.coreMin > 0 else { continue }
-            let targets: [HKCategoryValueSleepAnalysis: Int] = [
-                .asleepDeep: stat.deepMin, .asleepCore: stat.coreMin, .asleepREM: stat.remMin, .awake: stat.awakeMin,
-            ]
             var durations: [Int: Int64] = [:]
             for seg in session { durations[seg.code, default: 0] += seg.endMs - seg.startMs }
-            // 只接受整晚各分期均能一一对应的样本，不能用时长排名猜状态码。
-            var matches: [Int: Int] = [:]
-            for (stage, minutes) in targets where minutes > 0 {
-                let codes = durations.filter { abs($0.value - Int64(minutes) * 60_000) <= 60_000 }
-                if codes.count == 1, let code = codes.keys.first { matches[code] = stage.rawValue }
+            // 核心分期（深睡/浅睡/REM）在合理舍入容差内双向唯一匹配即可投票，不被额外状态码（如短暂清醒/辅助态）或微小舍入差整晚拒收。
+            let coreTargets: [(HKCategoryValueSleepAnalysis, Int)] = [
+                (.asleepDeep, stat.deepMin),
+                (.asleepCore, stat.coreMin),
+                (.asleepREM, stat.remMin),
+            ]
+            var coreMatches: [Int: Int] = [:]
+            var coreStages = Set<Int>()
+            for (stage, minutes) in coreTargets {
+                let targetMs = Int64(minutes) * 60_000
+                let tolMs = max(Int64(180_000), Int64(Double(targetMs) * 0.03))
+                let codes = durations.filter { abs($0.value - targetMs) <= tolMs }
+                if codes.count == 1, let code = codes.keys.first, coreMatches[code] == nil {
+                    coreMatches[code] = stage.rawValue
+                    coreStages.insert(stage.rawValue)
+                }
             }
-            guard matches.count == durations.count, matches.count == targets.values.filter({ $0 > 0 }).count else { continue }
-            for (code, value) in matches { votes[code, default: [:]][value, default: []].insert(day) }
+            guard coreMatches.count == 3, coreStages.count == 3 else { continue }
+            for (code, value) in coreMatches { votes[code, default: [:]][value, default: []].insert(day) }
+            // 清醒独立在剩余状态码中匹配，未命中不影响深/浅/REM 校准。
+            if stat.awakeMin >= 3 {
+                let targetMs = Int64(stat.awakeMin) * 60_000
+                let tolMs = max(Int64(120_000), Int64(Double(targetMs) * 0.05))
+                let remaining = durations.filter { coreMatches[$0.key] == nil }
+                let codes = remaining.filter { abs($0.value - targetMs) <= tolMs }
+                if codes.count == 1, let code = codes.keys.first {
+                    votes[code, default: [:]][HKCategoryValueSleepAnalysis.awake.rawValue, default: []].insert(day)
+                }
+            }
         }
         // 至少两个不同日期独立确认；有歧义的编码不写入健康。
         for (code, counts) in votes {
