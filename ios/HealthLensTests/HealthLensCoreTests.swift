@@ -971,6 +971,95 @@ final class HealthLensCoreTests: XCTestCase {
         let incremental = OppoPayloadParser.parseSleep(segments: [nap, unknown], dayStatItems: [], stageMap: &map)
         XCTAssertEqual(incremental.map(\.value), [HKCategoryValueSleepAnalysis.asleepCore.rawValue])
         XCTAssertTrue(OppoPayloadParser.hasCalibratedCoreSleepStages(map))
+
+        // 含额外状态码（如 30 秒短暂清醒/辅助态）且分段与日统计有 2 分钟舍入差时，仍应稳定校准出深/浅/REM 核心分期
+        var noisySegments: [OppoPayloadParser.SleepSegment] = []
+        var noisyStats: [[String: Any]] = []
+        for night in 0..<2 {
+            let start = base + Int64(night + 5) * 86_400_000
+            var cursor = start
+            // code 4=浅睡 228m(差2m), 1=深睡 82m(差2m), 3=REM 94m(差1m), 0=30s额外状态码(未入日统计)
+            let blocks: [(Int, Int64)] = [
+                (4, 100 * 60_000), (1, 82 * 60_000), (0, 30_000),
+                (4, Int64(128 + night) * 60_000), (3, 94 * 60_000),
+            ]
+            for (code, durMs) in blocks {
+                let end = cursor + durMs
+                noisySegments.append(.init(startMs: cursor, endMs: end, code: code))
+                cursor = end
+            }
+            noisyStats.append([
+                "startTimestamp": start, "endTimestamp": cursor, "totalSleepTime": 405 + night,
+                "totalLightSleepTime": 230 + night, "totalDeepSleepTime": 80,
+                "totalREMSleepTime": 95, "totalAwakeTime": 0,
+            ])
+        }
+        var noisyMap: [Int: Int] = [:]
+        let noisyOut = OppoPayloadParser.parseSleep(segments: noisySegments, dayStatItems: noisyStats, stageMap: &noisyMap)
+        XCTAssertTrue(OppoPayloadParser.hasCalibratedCoreSleepStages(noisyMap))
+        XCTAssertEqual(noisyMap[4], HKCategoryValueSleepAnalysis.asleepCore.rawValue)
+        XCTAssertEqual(noisyMap[1], HKCategoryValueSleepAnalysis.asleepDeep.rawValue)
+        XCTAssertEqual(noisyMap[3], HKCategoryValueSleepAnalysis.asleepREM.rawValue)
+        XCTAssertNil(noisyMap[0])
+        XCTAssertEqual(noisyOut.count, 8)
+    }
+
+    func testWearableSyncReportMergingDropsStaleFutureDates() {
+        let nowMs: Int64 = 1_798_645_200_000 // 2026-12-30 UTC
+        let prev = WearableSyncReport(
+            providerId: "oppo_health",
+            sourceName: "OPPO 健康",
+            syncedAtMs: nowMs - 3_600_000,
+            historyComplete: false,
+            earliestDate: "2025-04-03",
+            latestDate: "2029-07-22",
+            totalWrittenToHealthKit: 100,
+            totalDirectSupplements: 10,
+            totalUnauthorizedSkipped: 0,
+            lastRunWrittenCount: 100,
+            lastRunSupplementCount: 10,
+            groups: [
+                WearableMetricGroupSummary(
+                    id: WearableMetricGroupId.supplements.rawValue,
+                    title: "其他补充指标",
+                    destination: "direct",
+                    fetchedCount: 10,
+                    writtenCount: 10,
+                    unauthorizedCount: 0,
+                    earliestDate: "2025-04-03",
+                    latestDate: "2029-07-22"
+                ),
+            ]
+        )
+        let current = WearableSyncReport(
+            providerId: "oppo_health",
+            sourceName: "OPPO 健康",
+            syncedAtMs: nowMs,
+            historyComplete: true,
+            earliestDate: "2026-12-29",
+            latestDate: "2026-12-30",
+            totalWrittenToHealthKit: 5,
+            totalDirectSupplements: 10,
+            totalUnauthorizedSkipped: 0,
+            lastRunWrittenCount: 5,
+            lastRunSupplementCount: 0,
+            groups: [
+                WearableMetricGroupSummary(
+                    id: WearableMetricGroupId.supplements.rawValue,
+                    title: "其他补充指标",
+                    destination: "direct",
+                    fetchedCount: 10,
+                    writtenCount: 10,
+                    unauthorizedCount: 0,
+                    earliestDate: "2026-12-29",
+                    latestDate: "2026-12-30"
+                ),
+            ]
+        )
+        let merged = WearableSyncReport.merging(previous: prev, currentRun: current, resetHistory: false)
+        XCTAssertEqual(merged.earliestDate, "2025-04-03")
+        XCTAssertEqual(merged.latestDate, "2026-12-30")
+        XCTAssertEqual(merged.groups.first?.latestDate, "2026-12-30")
     }
 
     func testOppoHistoricalDeduplicationReportMergingAndSupplementSlicing() throws {

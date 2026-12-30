@@ -242,21 +242,64 @@ struct WearableSyncReport: Codable, Equatable, Sendable {
     let lastRunSupplementCount: Int
     let groups: [WearableMetricGroupSummary]
 
+    static func maxAllowedDateString(syncedAtMs: Int64) -> String? {
+        guard syncedAtMs > 0 else { return nil }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        // 留 1 天时区宽限，拦截明显漂移的未来脏日期（如旧版偏移误差遗留的 2029-xx-xx）。
+        return f.string(from: Date(timeIntervalSince1970: Double(syncedAtMs) / 1000.0 + 86_400))
+    }
+
+    static func sanitizeDateString(_ date: String?, maxValidDate: String?) -> String? {
+        guard let d = date, !d.isEmpty else { return nil }
+        if let ceiling = maxValidDate, d > ceiling { return nil }
+        return d
+    }
+
+    private static func sanitizeGroup(_ g: WearableMetricGroupSummary, maxValidDate: String?) -> WearableMetricGroupSummary {
+        WearableMetricGroupSummary(
+            id: g.id,
+            title: g.title,
+            destination: g.destination,
+            fetchedCount: g.fetchedCount,
+            writtenCount: g.writtenCount,
+            unauthorizedCount: g.unauthorizedCount,
+            earliestDate: sanitizeDateString(g.earliestDate, maxValidDate: maxValidDate),
+            latestDate: sanitizeDateString(g.latestDate, maxValidDate: maxValidDate)
+        )
+    }
+
     static func merging(
         previous: WearableSyncReport?,
         currentRun: WearableSyncReport,
         resetHistory: Bool
     ) -> WearableSyncReport {
+        let maxValidDate = maxAllowedDateString(syncedAtMs: currentRun.syncedAtMs)
         if resetHistory || previous == nil {
-            return currentRun
+            return WearableSyncReport(
+                providerId: currentRun.providerId,
+                sourceName: currentRun.sourceName,
+                syncedAtMs: currentRun.syncedAtMs,
+                historyComplete: currentRun.historyComplete,
+                earliestDate: sanitizeDateString(currentRun.earliestDate, maxValidDate: maxValidDate),
+                latestDate: sanitizeDateString(currentRun.latestDate, maxValidDate: maxValidDate),
+                totalWrittenToHealthKit: currentRun.totalWrittenToHealthKit,
+                totalDirectSupplements: currentRun.totalDirectSupplements,
+                totalUnauthorizedSkipped: currentRun.totalUnauthorizedSkipped,
+                lastRunWrittenCount: currentRun.lastRunWrittenCount,
+                lastRunSupplementCount: currentRun.lastRunSupplementCount,
+                groups: currentRun.groups.map { sanitizeGroup($0, maxValidDate: maxValidDate) }
+            )
         }
         guard let prev = previous else { return currentRun }
 
         var prevById: [String: WearableMetricGroupSummary] = [:]
-        for g in prev.groups { prevById[g.id] = g }
+        for g in prev.groups { prevById[g.id] = sanitizeGroup(g, maxValidDate: maxValidDate) }
 
         var currentById: [String: WearableMetricGroupSummary] = [:]
-        for g in currentRun.groups { currentById[g.id] = g }
+        for g in currentRun.groups { currentById[g.id] = sanitizeGroup(g, maxValidDate: maxValidDate) }
 
         let orderedIds = WearableMetricGroupId.allCases.map(\.rawValue)
         var mergedGroups: [WearableMetricGroupSummary] = []
@@ -304,8 +347,14 @@ struct WearableSyncReport: Codable, Equatable, Sendable {
             sourceName: currentRun.sourceName,
             syncedAtMs: currentRun.syncedAtMs,
             historyComplete: currentRun.historyComplete,
-            earliestDate: minDateString(prev.earliestDate, currentRun.earliestDate),
-            latestDate: maxDateString(prev.latestDate, currentRun.latestDate),
+            earliestDate: minDateString(
+                sanitizeDateString(prev.earliestDate, maxValidDate: maxValidDate),
+                sanitizeDateString(currentRun.earliestDate, maxValidDate: maxValidDate)
+            ),
+            latestDate: maxDateString(
+                sanitizeDateString(prev.latestDate, maxValidDate: maxValidDate),
+                sanitizeDateString(currentRun.latestDate, maxValidDate: maxValidDate)
+            ),
             totalWrittenToHealthKit: totalHK,
             totalDirectSupplements: totalSupp,
             totalUnauthorizedSkipped: totalUnauth,
