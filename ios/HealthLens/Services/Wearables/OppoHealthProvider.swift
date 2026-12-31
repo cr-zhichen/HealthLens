@@ -1557,42 +1557,89 @@ enum OppoPayloadParser {
         return (daily, samples)
     }
 
+    private static func normalizeCelsius(_ raw: Double?) -> Double? {
+        guard let raw, raw.isFinite else { return nil }
+        if raw > 1000.0 && raw < 5000.0 { return raw / 100.0 }
+        if raw > 20.0 && raw < 50.0 { return raw }
+        return nil
+    }
+
     static func parseWristTemperature(_ items: [[String: Any]]) -> (daily: [DailyMetricPayload], sleepSupplements: [String: WearableSleepSupplement]) {
         let fmt = ymdFormatter()
-        var rawEntries: [(day: String, val: Double)] = []
+        struct RawEntry {
+            let day: String
+            let tempC: Double?
+            let baselineC: Double?
+            let directDelta: Double?
+        }
+
+        var rawEntries: [RawEntry] = []
         for item in items {
-            let tsMs = normalizeEpochMs(item["startTimestamp"] ?? item["statTime"] ?? item["dataCreatedTimestamp"] ?? item["modifiedTimestamp"])
-                ?? parseYmdStartMs(item["date"])
+            let tsMs = parseYmdStartMs(item["date"])
+                ?? normalizeEpochMs(item["startTimestamp"] ?? item["statTime"] ?? item["dataCreatedTimestamp"] ?? item["modifiedTimestamp"])
                 ?? 0
             guard tsMs > 0 else { continue }
-            guard let raw = doubleValue(
-                item["wristTemperatureValue"] ?? item["temperatureValue"] ?? item["temperatureDelta"]
-                    ?? item["tempDelta"] ?? item["avgWristTemperature"] ?? item["avgTemperature"]
-                    ?? item["wristTemperature"] ?? item["temperature"] ?? item["value"]
-            ) else { continue }
             let day = fmt.string(from: Date(timeIntervalSince1970: Double(tsMs) / 1000.0))
-            rawEntries.append((day, raw))
+
+            if let deltaVal = doubleValue(item["temperatureDelta"] ?? item["tempDelta"]),
+               deltaVal >= -5.0 && deltaVal <= 5.0 {
+                rawEntries.append(RawEntry(day: day, tempC: nil, baselineC: nil, directDelta: deltaVal))
+                continue
+            }
+
+            if let tempC = normalizeCelsius(doubleValue(
+                item["wristTemperature"] ?? item["wristTemperatureValue"] ?? item["temperatureValue"]
+                    ?? item["avgWristTemperature"] ?? item["avgTemperature"]
+                    ?? item["temperature"] ?? item["value"]
+            )) {
+                let baselineC = normalizeCelsius(doubleValue(
+                    item["dateBaseLineWristTemperature"] ?? item["baseLineWristTemperature"] ?? item["baselineWristTemperature"]
+                ))
+                rawEntries.append(RawEntry(day: day, tempC: tempC, baselineC: baselineC, directDelta: nil))
+                continue
+            }
+
+            if let nested = item["wristTemperatures"] as? [[String: Any]] {
+                var temps: [Double] = []
+                var baselines: [Double] = []
+                for sub in nested {
+                    if let conf = intValue(sub["confidence"]), conf <= 0 { continue }
+                    if let t = normalizeCelsius(doubleValue(sub["wristTemperature"])) {
+                        temps.append(t)
+                    }
+                    if let b = normalizeCelsius(doubleValue(sub["baseLineWristTemperature"])) {
+                        baselines.append(b)
+                    }
+                }
+                if !temps.isEmpty {
+                    let avgTemp = temps.reduce(0, +) / Double(temps.count)
+                    let avgBase = baselines.isEmpty ? nil : (baselines.reduce(0, +) / Double(baselines.count))
+                    rawEntries.append(RawEntry(day: day, tempC: avgTemp, baselineC: avgBase, directDelta: nil))
+                }
+            }
         }
         guard !rawEntries.isEmpty else { return ([], [:]) }
 
-        // 若源数据为绝对腕温（> 20°C），减去窗口个人均值得到相对温差；若已是相对温差（-5 ~ +5°C）则直接使用
-        let absoluteVals = rawEntries.map(\.val).filter { $0 > 20.0 }
-        let baselineMean = absoluteVals.isEmpty ? nil : (absoluteVals.reduce(0, +) / Double(absoluteVals.count))
+        // 优先使用 OPPO 官方基线 dateBaseLineWristTemperature；无基线时回退到同批次均值
+        let allTemps = rawEntries.compactMap(\.tempC)
+        let fallbackMean = allTemps.isEmpty ? nil : (allTemps.reduce(0, +) / Double(allTemps.count))
 
         var daily: [DailyMetricPayload] = []
         var supps: [String: WearableSleepSupplement] = [:]
         var seenDays = Set<String>()
         for entry in rawEntries.reversed() {
             guard !seenDays.contains(entry.day) else { continue }
-            seenDays.insert(entry.day)
-            let delta: Double
-            if entry.val > 20.0, let mean = baselineMean {
-                delta = ((entry.val - mean) * 100).rounded() / 100
-            } else if entry.val >= -5.0 && entry.val <= 5.0 {
-                delta = (entry.val * 100).rounded() / 100
+            let rawDelta: Double
+            if let d = entry.directDelta {
+                rawDelta = d
+            } else if let temp = entry.tempC, let base = entry.baselineC ?? fallbackMean {
+                rawDelta = temp - base
             } else {
                 continue
             }
+            guard rawDelta >= -5.0 && rawDelta <= 5.0 else { continue }
+            seenDays.insert(entry.day)
+            let delta = (rawDelta * 100).rounded() / 100
             daily.append(DailyMetricPayload(
                 date: entry.day,
                 metric: "sleeping_wrist_temperature",
@@ -2666,7 +2713,7 @@ final class OppoHealthProvider: WearableCloudProvider {
             phaseCursor += 1
             requiredDatasets.formUnion([
                 "sleep_status", "sleep_day_stat", "sleep_stat",
-                "wrist_temperature", "snore_osa_sum", "snore_stat", "sensor_osa",
+                "wrist_temperature_stat", "snore_osa_sum", "snore_stat", "sensor_osa",
             ])
             await emitProgress(phaseIndex: pIdx, subProgress: 0.05, title: "正在同步睡眠历史数据")
 
@@ -2775,20 +2822,70 @@ final class OppoHealthProvider: WearableCloudProvider {
                 stateStore.saveWearableCursorState(cursorState, providerId: descriptor.id)
             }
 
-            // 睡眠腕温（全量分页查询以保证相对个人均值基线稳定）
+            // 睡眠腕温（按版本分段拉取统计数据，每条记录自带官方基线）
             await emitProgress(phaseIndex: pIdx, subProgress: 0.72, title: "正在同步睡眠腕温与鼾声数据")
             do {
-                var wristRes = try await fetchVersionedStats(
-                    versionPath: "v4/c2s/health/wrist/temperature/queryWristTemperatureStatVersion",
-                    dataPath: "v5/c2s/health/wrist/temperature/pullStatVersionPageData",
-                    sinceMs: 0,
-                    includeQueryFlag: false,
+                let wristSince = effectiveSince(for: "wrist_temperature_stat")
+                let verRes = try await fetchVersions(
+                    path: "v4/c2s/health/wrist/temperature/queryWristTemperatureStatVersion",
+                    sinceMs: wristSince,
                     token: token,
                     tokenAuthId: tokenAuthId
                 )
-                pullOkCount += wristRes.okCount
-                if let err = wristRes.lastError { pullLastCloudError = err }
-                if wristRes.items.isEmpty {
+                pullOkCount += verRes.okCount
+                if let err = verRes.lastError { pullLastCloudError = err }
+
+                var wristItems: [[String: Any]] = []
+                var wristMaxVer: Int64? = verRes.versions.max()
+                var wristCompleted = verRes.okCount > 0 && verRes.lastError == nil
+
+                if !verRes.versions.isEmpty {
+                    let batchSize = 30
+                    var idx = 0
+                    while idx < verRes.versions.count {
+                        let endIdx = min(idx + batchSize, verRes.versions.count)
+                        let batch = verRes.versions[idx..<endIdx]
+                        let batchFirst = batch.first!
+                        let batchLast = batch.last!
+                        var start = max(0, batchFirst - 1)
+                        for _ in 0..<10 {
+                            if start > batchLast { break }
+                            let resp = try await postCloudRaw(
+                                path: "v5/c2s/health/wrist/temperature/pullStatVersionPageData",
+                                body: [
+                                    "startModifiedTimestamp": start,
+                                    "endModifiedTimestamp": batchLast,
+                                ],
+                                token: token,
+                                tokenAuthId: tokenAuthId
+                            )
+                            if OppoPayloadParser.isApiOk(response: resp) {
+                                pullOkCount += 1
+                            } else if let err = extractCloudError(resp) {
+                                pullLastCloudError = err
+                                wristCompleted = false
+                                break
+                            }
+                            let page = OppoPayloadParser.extractRecords(from: resp["body"])
+                            wristItems.append(contentsOf: page)
+                            let bodyDict = resp["body"] as? [String: Any]
+                            let hasMore = OppoPayloadParser.boolValue(bodyDict?["hasMore"])
+                            if !hasMore || page.isEmpty { break }
+                            let pageVersions: [Int64] = page.compactMap { row in
+                                if let n = row["modifiedTimestamp"] as? Int64 { return n }
+                                if let n = row["modifiedTimestamp"] as? NSNumber { return n.int64Value }
+                                if let n = row["modifiedTime"] as? Int64 { return n }
+                                if let n = row["modifiedTime"] as? NSNumber { return n.int64Value }
+                                return nil
+                            }
+                            guard let maxPageVer = pageVersions.max(), maxPageVer > start else { break }
+                            start = maxPageVer
+                        }
+                        idx = endIdx
+                    }
+                }
+
+                if wristItems.isEmpty && wristSince == 0 {
                     let detailVersions = try await fetchVersions(
                         path: "v4/c2s/health/wrist/temperature/queryWristTemperatureDetailVersion",
                         sinceMs: 0,
@@ -2807,10 +2904,12 @@ final class OppoHealthProvider: WearableCloudProvider {
                             maxConcurrency: Self.maxDetailConcurrency
                         )
                         pullOkCount += detailBatch.okCount
-                        wristRes = (detailBatch.items, detailVersions.versions.max(), detailBatch.okCount, detailBatch.lastError)
+                        wristItems = detailBatch.items
+                        wristMaxVer = wristMaxVer ?? detailVersions.versions.max()
                     }
                 }
-                let parsedWrist = OppoPayloadParser.parseWristTemperature(wristRes.items)
+
+                let parsedWrist = OppoPayloadParser.parseWristTemperature(wristItems)
                 supplementOutput.supplementDailyMetrics.append(contentsOf: parsedWrist.daily)
                 for (date, supp) in parsedWrist.sleepSupplements {
                     supplementOutput.supplementSleepFields[date] = mergeSleepSupplement(
@@ -2818,10 +2917,10 @@ final class OppoHealthProvider: WearableCloudProvider {
                         supp
                     )
                 }
-                if isFullRun || forceFullHistory {
+                if !parsedWrist.daily.isEmpty {
                     recordNewDates(parsedWrist.daily.map(\.date))
                 }
-                deferredPathBCompleted.insert("wrist_temperature")
+                recordDeferredPathB(datasetKey: "wrist_temperature_stat", result: (wristMaxVer, wristCompleted))
             } catch {
                 try handleSessionExpiredIfNeeded(error)
             }
@@ -3638,10 +3737,10 @@ final class OppoHealthProvider: WearableCloudProvider {
         // 2. 其他版本化详情数据集（仅拉最新 2 个版本）
         let detailSpecs: [(key: String, title: String, verPath: String, dataPath: String, queryFlag: Int?)] = [
             ("wrist_temperature_detail", "腕温明细", "v4/c2s/health/wrist/temperature/queryWristTemperatureDetailVersion", "v5/c2s/health/wrist/temperature/queryWristTemperatureDetailData", nil),
-            ("ecg", "心电图 ECG", "v3/c2s/health/cardiogram/queryCardiogramVersion", "v3/c2s/health/cardiogram/queryCardiogramData", nil),
+            ("ecg", "心电图 ECG", "v2/c2s/health/cardiogram/queryCardiogramDataVersion", "v3/c2s/health/cardiogram/queryCardiogramData", nil),
             ("sleep_status", "睡眠阶段明细", "v3/c2s/health/sleep/querySleepStatusVersionList", "v5/c2s/health/sleep/querySleepStatusData", nil),
             ("sleep_day_stat", "睡眠日统计", "v3/c2s/health/sleep/querySleepDayStatVersion", "v5/c2s/health/sleep/querySleepDayStatData", 1),
-            ("snore_osa_sum", "鼾声 OSA 汇总", "v5/c2s/health/snore/queryOsaModelSumVersion", "v5/c2s/health/snore/queryOsaModelSumData", nil),
+            ("snore_osa_sum", "鼾声 OSA 汇总", "v3/c2s/health/snore/queryOsaModelSumVersion", "v5/c2s/health/snore/queryOsaModelSumData", nil),
             ("snore_stat", "鼾声统计", "v5/c2s/health/snore/querySnoreStatVersion", "v5/c2s/health/snore/querySnoreStatData", nil),
             ("heart_rate_warning", "心率预警", "v3/c2s/health/heartRate/queryHeartRateWarningDetailVersionList", "v5/c2s/health/heartRate/queryHeartRateWarningDetailData", nil),
             ("atrial_fibril_warning", "房颤预警", "v1/c2s/health/atrialFibril/queryAtrialWarningDetailVersion", "v5/c2s/health/atrialFibril/queryAtrialWarningDetailData", nil),

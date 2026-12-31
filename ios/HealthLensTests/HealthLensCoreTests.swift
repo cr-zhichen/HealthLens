@@ -1391,4 +1391,53 @@ final class HealthLensCoreTests: XCTestCase {
         XCTAssertNil(store.aggregateFingerprints["d:2026-12-29:stress_score"])
         XCTAssertEqual(store.aggregateFingerprints["d:2026-12-29:hrv_rmssd"], "fp_hrv")
     }
+
+    func testOppoParseWristTemperatureCentiDegreesAndDetailFallback() {
+        // 1. 真实腕温统计结构：×100 摄氏度 + 官方基线 + date 优先于次日 modifiedTimestamp
+        let statItems: [[String: Any]] = [
+            [
+                "date": 20261230,
+                "modifiedTimestamp": 1_798_669_811_358, // UTC+8 为 2026-12-31 06:30，不应覆盖 date
+                "wristTemperature": 3451,
+                "dateBaseLineWristTemperature": 3403,
+                "confidence": 1,
+            ],
+            [
+                "date": 20261229,
+                "modifiedTimestamp": 1_798_583_400_000,
+                "wristTemperature": 0, // 无有效测量值应跳过
+                "dateBaseLineWristTemperature": 3403,
+                "confidence": 0,
+            ],
+        ]
+        let parsedStat = OppoPayloadParser.parseWristTemperature(statItems)
+        XCTAssertEqual(parsedStat.daily.count, 1)
+        XCTAssertEqual(parsedStat.daily.first?.date, "2026-12-30")
+        XCTAssertEqual(parsedStat.daily.first?.metric, "sleeping_wrist_temperature")
+        XCTAssertEqual(parsedStat.daily.first?.avg ?? -99, 0.48, accuracy: 0.001)
+        XCTAssertEqual(parsedStat.sleepSupplements["2026-12-30"]?.wristTempDelta ?? -99, 0.48, accuracy: 0.001)
+
+        // 2. 腕温明细嵌套结构（回退路径）：忽略 confidence <= 0，按同批次均值算相对温差
+        let detailItems: [[String: Any]] = [
+            [
+                "startTimestamp": 1_798_473_600_000, // 2026-12-29
+                "wristTemperatures": [
+                    ["wristTemperature": 3380, "baseLineWristTemperature": 0, "confidence": 1],
+                    ["wristTemperature": 3400, "baseLineWristTemperature": 0, "confidence": 1],
+                    ["wristTemperature": 3999, "baseLineWristTemperature": 0, "confidence": 0],
+                ],
+            ],
+            [
+                "startTimestamp": 1_798_560_000_000, // 2026-12-30
+                "wristTemperatures": [
+                    ["wristTemperature": 3430, "baseLineWristTemperature": 0, "confidence": 1],
+                ],
+            ],
+        ]
+        let parsedDetail = OppoPayloadParser.parseWristTemperature(detailItems)
+        XCTAssertEqual(parsedDetail.daily.count, 2)
+        // 两天均值：(33.90 + 34.30) / 2 = 34.10 -> -0.20 与 +0.20
+        XCTAssertEqual(parsedDetail.daily[0].avg ?? -99, -0.20, accuracy: 0.001)
+        XCTAssertEqual(parsedDetail.daily[1].avg ?? -99, 0.20, accuracy: 0.001)
+    }
 }
