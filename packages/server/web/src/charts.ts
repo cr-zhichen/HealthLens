@@ -79,6 +79,8 @@ interface ManagedChart {
 	el: HTMLElement;
 	instance: EChartsType;
 	buildOption: () => EChartsCoreOption;
+	lastWidth: number;
+	lastHeight: number;
 }
 
 const activeCharts = new Map<HTMLElement, ManagedChart>();
@@ -87,10 +89,21 @@ const chartResizeObserver =
 	typeof ResizeObserver !== "undefined"
 		? new ResizeObserver((entries) => {
 				for (const entry of entries) {
-					const managed = activeCharts.get(entry.target as HTMLElement);
-					if (managed && !managed.instance.isDisposed()) {
-						managed.instance.resize();
+					const target = entry.target as HTMLElement;
+					const managed = activeCharts.get(target);
+					if (!managed || managed.instance.isDisposed()) continue;
+					const width = Math.round(target.clientWidth);
+					const height = Math.round(target.clientHeight);
+					if (
+						width <= 0 ||
+						height <= 0 ||
+						(width === managed.lastWidth && height === managed.lastHeight)
+					) {
+						continue;
 					}
+					managed.lastWidth = width;
+					managed.lastHeight = height;
+					managed.instance.resize();
 				}
 			})
 		: null;
@@ -151,7 +164,13 @@ function mountChart(
 		return existing.instance;
 	}
 	const instance = echarts.init(el, undefined, { renderer: "svg" });
-	const managed: ManagedChart = { el, instance, buildOption };
+	const managed: ManagedChart = {
+		el,
+		instance,
+		buildOption,
+		lastWidth: Math.round(el.clientWidth),
+		lastHeight: Math.round(el.clientHeight),
+	};
 	activeCharts.set(el, managed);
 	chartResizeObserver?.observe(el);
 	instance.setOption(buildOption(), true);
@@ -213,7 +232,7 @@ export function mountTrendLineChart(
 		const yMax = Math.ceil((rawMax + pad) * 10) / 10;
 
 		return {
-			animationDuration: 220,
+			animation: false,
 			grid: compact
 				? { top: 10, right: 10, bottom: 24, left: 36 }
 				: { top: 16, right: 14, bottom: 28, left: 46 },
