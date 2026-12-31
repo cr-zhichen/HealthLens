@@ -206,9 +206,10 @@ export function mountTrendLineChart(
 		const rawMax = Math.max(...allNums);
 		const pad =
 			rawMin === rawMax
-				? Math.max(2, Math.abs(rawMax) * 0.12)
+				? Math.max(Math.abs(rawMax) < 5 ? 0.5 : 2, Math.abs(rawMax) * 0.12)
 				: (rawMax - rawMin) * 0.14;
-		const yMin = Math.max(0, Math.floor((rawMin - pad) * 10) / 10);
+		const flooredMin = Math.floor((rawMin - pad) * 10) / 10;
+		const yMin = rawMin < 0 ? flooredMin : Math.max(0, flooredMin);
 		const yMax = Math.ceil((rawMax + pad) * 10) / 10;
 
 		return {
